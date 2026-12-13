@@ -53,7 +53,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "font_test: font cannot rasterise 'A'\n");
         rc = 1;
     }
-    if (lr_font_can_render(f, 0x0E01)) { /* Thai: absent from this face */
+    /* Negative control: a private-use codepoint that no real font maps. */
+    if (lr_font_can_render(f, 0xE000)) {
         fprintf(stderr, "font_test: claims a glyph it does not have\n");
         rc = 1;
     }

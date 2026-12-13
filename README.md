@@ -52,8 +52,10 @@ src/touch.c                         evdev 触摸 → 手势
 src/probe.c                         P0 探针（保留，用于换机/换固件）
 src/stb_truetype.h                  单个头文件的 TrueType 实现（public domain）
 tests/text_test.c                   断行回归测试（host 上跑，无需字体）
+tests/font_test.c                   内置字体真的能栅格化中文（host 上跑）
 package/                            KUAL 安装包素材
   sample.txt                        本地样张（首次启动复制到数据目录）
+  fonts/wqy-microhei.ttc            内置中文 TrueType 字体（Apache-2.0，5 MB）
   extensions/lightreader/*.xml|json|sh
   config.ini.example
   INSTALL.txt
@@ -77,8 +79,10 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
 - [x] KUAL 安装包、启动脚本（屏保抑制、FAT 执行位兜底）
 - [x] **P1.0 阅读内核**：字体自动发现、中英混排断行、避头尾、两端对齐、分页、翻页、长按退出
 - [x] **刷新策略**：翻页用 DU 局部刷新，每 N 页一次 GC16 全屏清残影
-- [x] host 单测：`ctest` 跑断行不变量（行不超宽、行首无标点、页码单调递增）
-- [ ] 上机确认 P1.0：中文样张能正常显示、翻页不糊、残影可接受
+- [x] **上机第一轮**：排版/分页/翻页/页眉页脚全部正常；发现整屏方框 —— 固件自带中文字体是
+      OTF/CFF，stb_truetype 画不出来。现已内置 `wqy-microhei.ttc`，并改为“真的能栅格化”才算可用字体
+- [x] host 单测：`ctest` 跑断行不变量（行不超宽、行首无标点、页码单调递增）+ 内置字体可渲染中文
+- [ ] 上机确认 P1.0（第二轮）：中文正常显示、翻页不糊、残影可接受
 - [ ] P1.1：登录 → 书架 → 目录（SSE）→ 章节 HTML → 进度回写
 
 ## 怎么开始
@@ -108,7 +112,7 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
 | 阶段 | 内容 | 估算 |
 | --- | --- | --- |
 | P0 | 工具链、探针、KUAL 打包 | ✅ 真机通过 |
-| P1.0 | 本地文本：字体、断行、分页、翻页、刷新 | 代码就绪，待上机 |
+| P1.0 | 本地文本：字体、断行、分页、翻页、刷新 | 上机第一轮已过，字体问题已修，待第二轮 |
 | P1.1 | 登录、书架、目录、章节 HTML、进度 | 3–4 周 |
 | P2 | 书库/搜索、封面图片、主题排版、书签、刷新调优 | 3–4 周 |
 | P3 | PDF（MuPDF）、笔记、下载管理 | 3–4 周 |
