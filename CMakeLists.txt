@@ -27,6 +27,12 @@ target_compile_options(lightreader PRIVATE
     -Wall
     -Wextra
     -Wno-unused-parameter
+    # GCC 14 turned these three into errors. The Kindle toolchain already is
+    # GCC 14+, the CI host compiler may be older, so make them errors here too:
+    # the host job then catches what the cross build would reject.
+    -Werror=implicit-function-declaration
+    -Werror=incompatible-pointer-types
+    -Werror=int-conversion
     -ffunction-sections
     -fdata-sections
 )
@@ -46,5 +52,13 @@ if(LR_BUILD_TESTS)
     add_executable(lr_text_test tests/text_test.c src/text.c src/util.c)
     target_include_directories(lr_text_test PRIVATE src)
     target_link_libraries(lr_text_test PRIVATE m)
+    target_compile_options(lr_text_test PRIVATE
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+        -Werror=implicit-function-declaration
+        -Werror=incompatible-pointer-types
+        -Werror=int-conversion
+    )
     add_test(NAME text COMMAND lr_text_test)
 endif()

@@ -26,6 +26,7 @@ typedef struct {
     char title[128];
 
     int width;
+    int indent;
     int line_h;
     int ascent;
     int descent;
@@ -121,9 +122,25 @@ static void paint_page(rstate *st)
         size_t start = st->lay.lines[i].start;
         size_t end = st->lay.lines[i].end;
         int last_of_par = (end >= st->text_len) || (st->text[end] == '\n');
+        int new_par;
+        int indent;
+        int x;
 
-        lr_draw_run(c, f, mh, baseline, st->text, start, end,
-                    last_of_par ? 0 : st->width);
+        /* A line starts a paragraph when it is the first line of the page's
+         * text or the previous line ended with a hard newline. The layout
+         * reserved room for the indent, so the drawing has to start there. */
+        if (i == 0) {
+            new_par = 1;
+        } else {
+            size_t prev_end = st->lay.lines[i - 1].end;
+
+            new_par = prev_end < st->text_len && st->text[prev_end] == '\n';
+        }
+        indent = new_par ? st->indent : 0;
+        x = mh + indent;
+
+        lr_draw_run(c, f, x, baseline, st->text, start, end,
+                    last_of_par ? 0 : st->width - indent);
     }
 
     /* Footer. */
@@ -269,6 +286,7 @@ int lr_reader_run(const lr_config *cfg)
     {
         int indent = cfg->font_size * 2;
 
+        st.indent = indent;
         if (lr_layout_run(&st.lay, st.text, st.text_len, reader_advance,
                           st.font, st.width, st.line_h, st.body_h,
                           indent) != 0) {

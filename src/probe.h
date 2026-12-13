@@ -6,6 +6,8 @@
 #ifndef LR_PROBE_H
 #define LR_PROBE_H
 
+#include "lr.h"
+
 /* Prints kernel, framebuffer and input details. Returns 0 when usable. */
 int lr_probe_run(void);
 
