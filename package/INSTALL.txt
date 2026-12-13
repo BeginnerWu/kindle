@@ -41,8 +41,14 @@ On first launch the app copies sample.txt and config.ini.example into
     margin_h = 20
     margin_v = 40
     full_refresh_every = 8
-    font =              ; empty = auto-pick a CJK TrueType face
+    ; empty = auto-pick a CJK TrueType face
+    font =
     text_file = sample.txt
+
+Keep `font` empty unless you want a specific file; the app then scans
+/mnt/us/lightreader/fonts, /mnt/us/fonts and /usr/java/lib/fonts for a
+TrueType face that has both 中 and 文. Only .ttf/.ttc work: .otf uses CFF
+outlines, which the built-in rasteriser cannot read.
 
 [server] url/username/password are read but unused until 0.3.0.
 

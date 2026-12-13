@@ -50,6 +50,32 @@ static void free_slot(glyph_slot *s)
     memset(s, 0, sizeof(*s));
 }
 
+/* A .ttc (collection) can hold a dozen faces and index 0 is rarely the one
+ * with Chinese glyphs, so scan the collection and prefer a face that has both
+ * 中 and 文; fall back to face 0. */
+static int pick_face(const unsigned char *data, int nfonts)
+{
+    int i;
+    int first_any = stbtt_GetFontOffsetForIndex(data, 0);
+
+    for (i = 0; i < nfonts; i++) {
+        stbtt_fontinfo probe;
+        int off = stbtt_GetFontOffsetForIndex(data, i);
+
+        if (off < 0) {
+            continue;
+        }
+        if (!stbtt_InitFont(&probe, data, off)) {
+            continue;
+        }
+        if (stbtt_FindGlyphIndex(&probe, 0x4E2D) != 0 &&
+            stbtt_FindGlyphIndex(&probe, 0x6587) != 0) {
+            return off;
+        }
+    }
+    return first_any < 0 ? 0 : first_any;
+}
+
 lr_font *lr_font_open(const char *path, int px)
 {
     lr_font *f;
@@ -57,6 +83,7 @@ lr_font *lr_font_open(const char *path, int px)
     struct stat st;
     void *map;
     int offset = 0;
+    int nfonts;
 
     fd = open(path, O_RDONLY);
     if (fd < 0) {
@@ -81,8 +108,9 @@ lr_font *lr_font_open(const char *path, int px)
     f->map_len = (size_t)st.st_size;
     f->px = px;
 
-    if (stbtt_GetNumberOfFonts((const unsigned char *)map) > 1) {
-        offset = stbtt_GetFontOffsetForIndex((const unsigned char *)map, 0);
+    nfonts = stbtt_GetNumberOfFonts((const unsigned char *)map);
+    if (nfonts > 1) {
+        offset = pick_face((const unsigned char *)map, nfonts);
     }
     if (!stbtt_InitFont(&f->info, (const unsigned char *)map, offset)) {
         lr_log("font: not a usable TrueType font: %s", path);
