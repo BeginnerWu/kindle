@@ -3,7 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <time.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <linux/input.h>
@@ -13,14 +13,17 @@
 #define SWIPE_MIN_PX 90
 #define LONG_PRESS_MS 700
 
-static long now_ms(void)
+/* Not clock_gettime: the Kindle userland is glibc 2.12, where that lives in
+ * librt, and this binary deliberately depends on libc alone. long long, not
+ * long, because armel long is 32 bits and the result is ~1.7e12 ms. */
+static long long now_ms(void)
 {
-    struct timespec ts;
+    struct timeval tv;
 
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    if (gettimeofday(&tv, NULL) != 0) {
         return 0;
     }
-    return (long)ts.tv_sec * 1000L + (long)(ts.tv_nsec / 1000000L);
+    return (long long)tv.tv_sec * 1000LL + (long long)(tv.tv_usec / 1000);
 }
 
 int lr_touch_open(lr_touch *t, const char *path)
@@ -57,7 +60,7 @@ static void end_press(lr_touch *t, lr_touch_ev *ev)
     int dy;
     int adx;
     int ady;
-    long dur;
+    long long dur;
 
     t->down = 0;
     dx = t->cur_x - t->start_x;
@@ -89,7 +92,7 @@ static void end_press(lr_touch *t, lr_touch_ev *ev)
 int lr_touch_wait(lr_touch *t, int timeout_ms, lr_touch_ev *ev)
 {
     struct pollfd pfd;
-    long deadline = now_ms() + timeout_ms;
+    long long deadline = now_ms() + timeout_ms;
 
     for (;;) {
         int left = (int)(deadline - now_ms());
@@ -133,7 +136,10 @@ int lr_touch_wait(lr_touch *t, int timeout_ms, lr_touch_ev *ev)
                         t->cur_y = ie.value;
                     } else if (ie.code == ABS_MT_TRACKING_ID) {
                         if (ie.value >= 0) {
-                            begin_press(t);
+                            /* The contact id arrives before the first
+                             * coordinates, so the press is started on the
+                             * SYN_REPORT that closes the frame. */
+                            t->pending_begin = 1;
                         } else if (t->down) {
                             t->pending_release = 1;
                         }
@@ -145,15 +151,21 @@ int lr_touch_wait(lr_touch *t, int timeout_ms, lr_touch_ev *ev)
                 }
             } else if (ie.type == EV_KEY && ie.code == BTN_TOUCH) {
                 if (ie.value) {
-                    begin_press(t);
+                    t->pending_begin = 1;
                 } else if (t->down) {
                     t->pending_release = 1;
                 }
             } else if (ie.type == EV_SYN && ie.code == SYN_REPORT) {
+                if (t->pending_begin) {
+                    t->pending_begin = 0;
+                    begin_press(t);
+                }
                 if (t->pending_release) {
                     t->pending_release = 0;
-                    end_press(t, ev);
-                    return 1;
+                    if (t->down) {
+                        end_press(t, ev);
+                        return 1;
+                    }
                 }
             }
         }

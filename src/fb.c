@@ -38,8 +38,9 @@ struct mxcfb_update_data {
 };
 
 #define MXCFB_SEND_UPDATE _IOW('F', 0x2E, struct mxcfb_update_data)
-#define MXCFB_WAIT_FOR_UPDATE_COMPLETE \
-    _IOW('F', 0x2F, struct mxcfb_update_data)
+/* The real ABI takes a plain marker, not the big struct: FBInk uses the same
+ * call to serialize refreshes on mxcfb devices. */
+#define MXCFB_WAIT_FOR_UPDATE_COMPLETE _IOW('F', 0x2F, uint32_t)
 
 #define WAVEFORM_MODE_DU 1
 #define WAVEFORM_MODE_GC16 2
@@ -176,6 +177,21 @@ static int send_update(lr_fb *fb, int x, int y, int w, int h, uint32_t wave,
     return 0;
 }
 
+/* Waits for the panel to finish the last queued update. This is what makes
+ * consecutive page turns safe: writing pixels into the framebuffer while a
+ * refresh is in flight shows up as torn, half-drawn text. The ioctl is not
+ * supported by every frame buffer driver, so failure is not fatal - the
+ * caller falls back to a sleep. */
+static int wait_update(lr_fb *fb)
+{
+    uint32_t marker = fb->marker;
+
+    if (marker == 0) {
+        return -1;
+    }
+    return ioctl(fb->fd, MXCFB_WAIT_FOR_UPDATE_COMPLETE, &marker) == 0 ? 0 : -1;
+}
+
 int lr_fb_update(lr_fb *fb, int x, int y, int w, int h, int full)
 {
     if (w <= 0 || h <= 0) {
@@ -200,9 +216,18 @@ int lr_fb_update(lr_fb *fb, int x, int y, int w, int h, int full)
         return -1;
     }
 
-    /* No WAIT_FOR_UPDATE_COMPLETE: the ioctl ABI differs between models, and a
-     * short sleep is enough to avoid drawing into an in-flight refresh. */
-    sleep_ms(full ? 400 : 120);
+    /* Prefer blocking on the driver's completion marker; fall back to a fixed
+     * delay (timed from the panel specs) when the ioctl is unsupported. */
+    if (wait_update(fb) != 0) {
+        static int warned;
+
+        if (!warned) {
+            lr_log("fb: wait-for-complete unsupported: %s (using delays)",
+                   strerror(errno));
+            warned = 1;
+        }
+        sleep_ms(full ? 500 : 200);
+    }
     return 0;
 }
 

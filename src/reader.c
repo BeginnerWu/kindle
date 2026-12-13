@@ -160,7 +160,10 @@ static void paint_page(rstate *st)
 
 static void present(rstate *st, int full)
 {
-    int y = st->sep_top - 4;
+    /* Include the header: it carries the page counter, which changes on every
+     * turn. Keeping the region that small is still worth it - the title text
+     * is redrawn over itself, which ghosts far less than moving glyphs. */
+    int y = st->cfg->margin_v - 4;
 
     if (y < 0) {
         y = 0;

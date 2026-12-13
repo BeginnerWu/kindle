@@ -35,7 +35,8 @@ typedef struct {
     int down;
     int start_x;
     int start_y;
-    long start_ms;
+    long long start_ms;
+    int pending_begin;
     int pending_release;
 } lr_touch;
 
