@@ -20,7 +20,7 @@ jobs:
   host:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build tools
         run: |
@@ -51,7 +51,7 @@ jobs:
     needs: host
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build tools
         run: |
@@ -60,7 +60,7 @@ jobs:
             cmake ninja-build zstd file binutils ca-certificates
 
       - name: Cache Kindle toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ github.workspace }}/.toolchain
           key: koxtoolchain-${{ env.KO_VERSION }}-${{ env.KO_ASSET }}
@@ -138,7 +138,7 @@ jobs:
           tar -tzf "lightreader-kindlepw2-${GITHUB_SHA::8}.tar.gz"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lightreader-kindlepw2
           path: lightreader-kindlepw2-*.tar.gz
