@@ -53,6 +53,9 @@ jobs:
           ./build-host/lightreader --version
           ./build-host/lightreader --dryrun
           ./build-host/lightreader --help
+          # Exercises font discovery and the "can this face really draw 中文"
+          # check against the runner's own fonts; output is informational.
+          ./build-host/lightreader --fonts | head -n 15 || true
 
   kindle:
     needs: host
@@ -139,6 +142,10 @@ jobs:
              package/sample.txt \
              "$EXT/"
           cp package/config.ini.example package/INSTALL.txt "$EXT/"
+          # A stock Kindle's own CJK face is OTF/CFF, which stb_truetype cannot
+          # rasterise, so one TrueType face is bundled (Apache-2.0).
+          cp package/fonts/wqy-microhei.ttc "$EXT/assets/fonts/"
+          cp package/fonts/README.txt package/fonts/NOTICE.txt "$EXT/assets/fonts/"
           chmod 755 "$EXT/lightreader.sh" "$EXT/showfile.sh" "$EXT/probe.sh" \
                     "$EXT/fonts.sh"
           chmod 755 "$EXT/bin/lightreader"

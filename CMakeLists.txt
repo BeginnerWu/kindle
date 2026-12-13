@@ -49,6 +49,7 @@ install(TARGETS lightreader RUNTIME DESTINATION bin)
 option(LR_BUILD_TESTS "Build the host test binaries" OFF)
 if(LR_BUILD_TESTS)
     enable_testing()
+
     add_executable(lr_text_test tests/text_test.c src/text.c src/util.c)
     target_include_directories(lr_text_test PRIVATE src)
     target_link_libraries(lr_text_test PRIVATE m)
@@ -61,4 +62,20 @@ if(LR_BUILD_TESTS)
         -Werror=int-conversion
     )
     add_test(NAME text COMMAND lr_text_test)
+
+    # The font test runs against the font that actually ships, so a face whose
+    # outlines the rasteriser cannot read fails here instead of on the device.
+    add_executable(lr_font_test tests/font_test.c src/font.c src/text.c src/util.c)
+    target_include_directories(lr_font_test PRIVATE src)
+    target_link_libraries(lr_font_test PRIVATE m)
+    target_compile_options(lr_font_test PRIVATE
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+        -Werror=implicit-function-declaration
+        -Werror=incompatible-pointer-types
+        -Werror=int-conversion
+    )
+    add_test(NAME font
+             COMMAND lr_font_test ${CMAKE_SOURCE_DIR}/package/fonts/wqy-microhei.ttc)
 endif()

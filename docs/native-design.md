@@ -24,9 +24,16 @@ P0 已在真机（KPW3 / 5.16.2.1.1）验证通过：framebuffer 为 `1072x1448,
 | Gumbo 解析 HTML | 自写 HTML 子集解析（P1.1，`src/html.c`） | 服务端 HTML 由其自身生成，标签集可控 |
 | SQLite 存进度 | 先 JSON/ini 落盘（`/mnt/us/lightreader/state.*`） | 单机单用户，不需要数据库 |
 
-字体策略：不内置字体（中文字体 10–20 MB）。启动时按
-`/mnt/us/lightreader/fonts` → `/mnt/us/fonts` → `/usr/java/lib/fonts` 顺序扫描 `.ttf/.ttc`，
-优先选择含 `中`/`文` 字形的字体；`.otf`（CFF 轮廓）stb_truetype 无法渲染，会被跳过。
+字体策略（2026-12-13 修正）：**必须内置一个中文字体**。真机验证时发现，出厂
+固件里能用的中文面是 OTF/CFF 轮廓，stb_truetype 只能读 TrueType `glyf`，于是
+整本书渲染成方框。现在包内带一份 文泉驿微米黑（`wqy-microhei.ttc`，5 MB，
+Apache-2.0，见 `package/fonts/`），启动时按
+
+`/mnt/us/lightreader/fonts` → `/mnt/us/fonts` → `assets/fonts` → `/usr/java/lib/fonts`
+
+顺序扫描 `.ttf/.ttc`，并且不再只看“有没有这个字码”，而是真的去栅格化 `中` 和 `文`
+（`lr_font_can_render`）：有索引但画不出来的 CFF 字体会被识别并跳过；
+若一个能画的都没有，阅读器不再画方框，而是显示 “No Chinese font” 提示。
 
 ---
 

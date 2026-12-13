@@ -23,11 +23,17 @@ with:
     /mnt/us/extensions/lightreader/sample.txt
     /mnt/us/extensions/lightreader/config.ini.example
     /mnt/us/extensions/lightreader/bin/lightreader
+    /mnt/us/extensions/lightreader/assets/fonts/wqy-microhei.ttc
 
 Note: the tar.gz keeps the "extensions/" prefix on purpose.
 
 Overwriting an existing install is safe. Your data stays in /mnt/us/lightreader
 and is never touched by an upgrade.
+
+The bundled TTC (文泉驿微米黑, Apache-2.0) exists because a stock Kindle's own
+CJK face is OTF/CFF and the built-in rasteriser only reads TrueType outlines.
+To read with another face, drop a .ttf/.ttc into /mnt/us/lightreader/fonts -
+that directory is searched before the bundled one.
 
 
 2. CONFIGURE (optional for this build)
@@ -45,10 +51,11 @@ On first launch the app copies sample.txt and config.ini.example into
     font =
     text_file = sample.txt
 
-Keep `font` empty unless you want a specific file; the app then scans
-/mnt/us/lightreader/fonts, /mnt/us/fonts and /usr/java/lib/fonts for a
-TrueType face that has both 中 and 文. Only .ttf/.ttc work: .otf uses CFF
-outlines, which the built-in rasteriser cannot read.
+A stock Kindle's Chinese font is OTF/CFF, which stb_truetype cannot draw, so
+one TrueType face is bundled and chosen automatically when nothing better is
+present. The search order is /mnt/us/lightreader/fonts, /mnt/us/fonts,
+assets/fonts, /usr/java/lib/fonts: drop your own .ttf/.ttc in the first (or set
+`font =` to its full path) to read with a different face. Only .ttf/.ttc work.
 
 [server] url/username/password are read but unused until 0.3.0.
 
@@ -82,9 +89,14 @@ d) Taps near the left/right edge turn pages; a long press leaves the reader.
 If the screen stays white, plug the Kindle in and read
 /mnt/us/lightreader/logs/app.log - every startup step is logged there.
 
-If fonts.txt says "pick: ... NO-CJK", the firmware has no TrueType face with
-Chinese glyphs (the built-in CJK font may be OTF/CFF, which stb_truetype cannot
-rasterise). Copy any CJK .ttf to /mnt/us/lightreader/fonts/ and relaunch.
+If the reader shows "No Chinese font" instead of text, the bundled face did not
+survive the copy (or `font =` in config.ini points at something unusable). Copy
+any CJK .ttf/.ttc to /mnt/us/lightreader/fonts/ and relaunch; if it still
+complains, logs/fonts.txt lists every candidate with latin=/cjk= flags, and
+"(otf/cff)" marks faces whose outlines cannot be rasterised.
+
+Note that the first page of Chinese text is slower than the rest: glyph bitmaps
+are rasterised on demand and then cached, and the cache dies with the process.
 
 
 5. UNINSTALL

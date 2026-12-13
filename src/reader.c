@@ -248,12 +248,40 @@ int lr_reader_run(const lr_config *cfg)
     st.canvas = lr_xmalloc((size_t)st.fb.w * (size_t)st.fb.h);
     lr_canvas_init(&st.cv, st.canvas, st.fb.w, st.fb.h);
 
-    /* Font first: without it nothing else can be drawn, not even an error. */
+    /* Font first: without it nothing else can be drawn, not even an error.
+     * A face with Latin glyphs but no renderable Chinese is worse than none:
+     * it turns the whole book into boxes, so it is never used as a fallback. */
     if (!lr_font_find(cfg->font, 1, font_path, sizeof(font_path))) {
-        lr_log("reader: no TrueType font found");
+        lr_log("reader: no font can render 中文; looking for one to show a hint");
+        if (!lr_font_find(cfg->font, 0, font_path, sizeof(font_path))) {
+            lr_log("reader: no usable font at all");
+            free(st.canvas);
+            lr_fb_close(&st.fb);
+            return 2;
+        }
+        st.font = lr_font_open(font_path, cfg->font_size);
+        if (!st.font) {
+            free(st.canvas);
+            lr_fb_close(&st.fb);
+            return 2;
+        }
+        st.line_h = (int)((float)cfg->font_size * cfg->line_height + 0.5f);
+        compute_metrics(&st);
+        show_message(&st, "No Chinese font",
+                     "copy a .ttf to lightreader/fonts");
+        lr_log("reader: hint shown, font=%s", font_path);
+        if (lr_touch_open(&st.touch, cfg->touch_device) == 0) {
+            lr_touch_ev ev;
+
+            lr_touch_wait(&st.touch, 30000, &ev);
+            lr_touch_close(&st.touch);
+        } else {
+            sleep_ms(15000);
+        }
+        lr_font_close(st.font);
         free(st.canvas);
         lr_fb_close(&st.fb);
-        return 2;
+        return 6;
     }
     st.font = lr_font_open(font_path, cfg->font_size);
     if (!st.font) {
@@ -270,12 +298,14 @@ int lr_reader_run(const lr_config *cfg)
     st.text = lr_read_file(text_path, &st.text_len);
     if (!st.text) {
         lr_log("reader: cannot read %s", text_path);
-        show_message(&st, "找不到文本文件", text_path);
-        lr_touch_open(&st.touch, cfg->touch_device);
-        {
+        show_message(&st, "Cannot read text file", text_path);
+        if (lr_touch_open(&st.touch, cfg->touch_device) == 0) {
             lr_touch_ev ev;
+
             lr_touch_wait(&st.touch, 15000, &ev);
             lr_touch_close(&st.touch);
+        } else {
+            sleep_ms(15000);
         }
         lr_font_close(st.font);
         free(st.canvas);

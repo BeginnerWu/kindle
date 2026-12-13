@@ -255,6 +255,26 @@ int lr_font_has(lr_font *f, uint32_t cp)
     return idx != 0;
 }
 
+int lr_font_can_render(lr_font *f, uint32_t cp)
+{
+    int w = 0;
+    int h = 0;
+    int x0 = 0;
+    int y0 = 0;
+    unsigned char *bm;
+
+    if (!lr_font_has(f, cp)) {
+        return 0;
+    }
+    bm = stbtt_GetCodepointBitmap(&f->info, f->scale, f->scale, (int)cp, &w, &h,
+                                  &x0, &y0);
+    if (!bm) {
+        return 0; /* CFF outlines: valid index, nothing to rasterise */
+    }
+    stbtt_FreeBitmap(bm, NULL);
+    return w > 0 && h > 0;
+}
+
 /* ---- font discovery --------------------------------------------------- */
 
 #define LR_MAX_CAND 48
@@ -349,14 +369,15 @@ int lr_font_find(const char *explicit_path, int need_cjk, char *out,
         lr_font *f = lr_font_open(explicit_path, 16);
 
         if (f) {
-            int ok = !need_cjk || lr_font_has(f, 0x4E2D);
+            int ok = !need_cjk || (lr_font_can_render(f, 0x4E2D) &&
+                                   lr_font_can_render(f, 0x6587));
 
             lr_font_close(f);
             if (ok) {
                 snprintf(out, cap, "%s", explicit_path);
                 return 1;
             }
-            lr_log("font: %s has no CJK glyphs, looking for another",
+            lr_log("font: %s cannot render Chinese, looking for another",
                    explicit_path);
         } else {
             lr_log("font: %s unusable, searching", explicit_path);
@@ -369,10 +390,11 @@ int lr_font_find(const char *explicit_path, int need_cjk, char *out,
         if (!f) {
             continue;
         }
-        if (first_ascii < 0 && lr_font_has(f, 'A')) {
+        if (first_ascii < 0 && lr_font_can_render(f, 'A')) {
             first_ascii = i;
         }
-        if (first_cjk < 0 && lr_font_has(f, 0x4E2D) && lr_font_has(f, 0x6587)) {
+        if (first_cjk < 0 && lr_font_can_render(f, 0x4E2D) &&
+            lr_font_can_render(f, 0x6587)) {
             first_cjk = i;
         }
         lr_font_close(f);
@@ -382,9 +404,16 @@ int lr_font_find(const char *explicit_path, int need_cjk, char *out,
         }
     }
 
-    i = need_cjk ? (first_cjk >= 0 ? first_cjk : first_ascii) : first_ascii;
-    if (i < 0) {
-        return 0;
+    if (need_cjk) {
+        if (first_cjk < 0) {
+            return 0; /* never fall back to a font that shows boxes */
+        }
+        i = first_cjk;
+    } else {
+        i = first_ascii;
+        if (i < 0) {
+            return 0;
+        }
     }
     snprintf(out, cap, "%s", list[i].path);
     return 1;
@@ -401,17 +430,10 @@ void lr_font_list(void)
      * which clips every line to about 42 characters. */
     if (lr_font_find(NULL, 1, pick, sizeof(pick))) {
         const char *slash = strrchr(pick, '/');
-        lr_font *f = lr_font_open(pick, 16);
-        int cjk = 0;
 
-        if (f) {
-            cjk = lr_font_has(f, 0x4E2D);
-            lr_font_close(f);
-        }
-        printf("pick: %s%s\n", slash ? slash + 1 : pick,
-               cjk ? "" : "  NO-CJK");
+        printf("pick: %s\n", slash ? slash + 1 : pick);
     } else {
-        printf("pick: none (no CJK TrueType font found)\n");
+        printf("pick: none (no .ttf/.ttc can draw 中文)\n");
     }
 
     for (i = 0; i < count; i++) {
@@ -419,17 +441,21 @@ void lr_font_list(void)
         lr_font *f = lr_font_open(list[i].path, 16);
         int latin = 0;
         int cjk = 0;
+        int otf = 0;
 
         if (f) {
-            latin = lr_font_has(f, 'A');
-            cjk = lr_font_has(f, 0x4E2D);
+            latin = lr_font_can_render(f, 'A');
+            cjk = lr_font_can_render(f, 0x4E2D);
+            /* Has the glyph but cannot draw it: CFF/OTF outlines. */
+            otf = lr_font_has(f, 0x4E2D) && !cjk;
             lr_font_close(f);
         }
-        printf("font: %s %dk latin%d cjk%d\n", slash ? slash + 1 : list[i].path,
-               list[i].size / 1024, latin, cjk);
+        printf("font: %s %dk latin=%d cjk=%d%s\n",
+               slash ? slash + 1 : list[i].path, list[i].size / 1024, latin, cjk,
+               otf ? " (otf/cff)" : "");
     }
     if (count == 0) {
-        printf("font: nothing found; put a .ttf in\nlightreader/fonts\n");
+        printf("font: nothing found in the font dirs\n");
     }
 
     for (i = 0; i < (int)(sizeof(kFontDirs) / sizeof(kFontDirs[0])); i++) {

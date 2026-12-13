@@ -1,16 +1,6 @@
-# Shell scripts must stay LF: they run on the Kindle's busybox ash, and a
-# stray CR breaks `#!/bin/sh` with "not found".
-*.sh text eol=lf
-
-# Keep patches/diffs reviewable.
-*.c text
-*.h text
-*.md text
-*.yml text
-*.json text
-*.xml text
-
-# Binary assets
-*.png binary
+# Fonts are binaries: never let git touch their bytes.
 *.ttf binary
-*.otf binary
+*.ttc binary
+
+# These end up on a FAT partition and are executed by a shell that rejects CRLF.
+*.sh text eol=lf
