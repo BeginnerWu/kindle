@@ -22,6 +22,17 @@ mkdir -p "$DATA/logs" "$DATA/cache" "$DATA/tmp"
 [ -x "$DIR/bin/lightreader" ] || chmod 755 "$DIR/bin/lightreader" 2>/dev/null || true
 [ -x "$DIR/showfile.sh" ] || chmod 755 "$DIR/showfile.sh" 2>/dev/null || true
 
+# Seed the bundled sample so the reader has something to draw before the
+# server is configured. Never overwrite a file the user has edited.
+if [ ! -f "$DATA/sample.txt" ] && [ -f "$DIR/sample.txt" ]; then
+    cp "$DIR/sample.txt" "$DATA/sample.txt" 2>/dev/null || true
+fi
+
+# Same for config.ini: one-time copy, then the user owns it.
+if [ ! -f "$DATA/config.ini" ] && [ -f "$DIR/config.ini.example" ]; then
+    cp "$DIR/config.ini.example" "$DATA/config.ini" 2>/dev/null || true
+fi
+
 export LD_LIBRARY_PATH="$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export HOME="$DATA"
 export TMPDIR="$DATA/tmp"

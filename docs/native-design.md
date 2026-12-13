@@ -9,6 +9,27 @@
 
 ---
 
+## 0. 实现状态与偏差（2026-12-13 更新）
+
+P0 已在真机（KPW3 / 5.16.2.1.1）验证通过：framebuffer 为 `1072x1448, 8bpp, line_length=1088, mxc_epdc_fb`，
+触摸为 `/dev/input/event1`（`cyttsp4_mt`，坐标范围与屏幕一致，无需变换）。
+
+实际实现与下文设计有几处**有意偏差**，以本文档其余章节为准时要先替换成这些结论：
+
+| 原设计 | 实际实现 | 原因 |
+| --- | --- | --- |
+| FBInk 负责刷新 | 直接 `/dev/fb0` + `MXCFB_SEND_UPDATE`（`src/fb.c`） | 少一个 GPLv3 依赖；PW3 的 ioctl 结构已确认可用 |
+| FreeType 光栅化 | `stb_truetype.h` 单头文件（`src/font.c`） | 不需要交叉编译第三方库，CJK 在 22px 下质量够用 |
+| 运行期依赖 `.so`（freetype/curl/sqlite） | **单文件静态依赖仅 libc + libm** | `readelf` 只需校验 soft-float，无 `LD_LIBRARY_PATH` 问题 |
+| Gumbo 解析 HTML | 自写 HTML 子集解析（P1.1，`src/html.c`） | 服务端 HTML 由其自身生成，标签集可控 |
+| SQLite 存进度 | 先 JSON/ini 落盘（`/mnt/us/lightreader/state.*`） | 单机单用户，不需要数据库 |
+
+字体策略：不内置字体（中文字体 10–20 MB）。启动时按
+`/mnt/us/lightreader/fonts` → `/mnt/us/fonts` → `/usr/java/lib/fonts` 顺序扫描 `.ttf/.ttc`，
+优先选择含 `中`/`文` 字形的字体；`.otf`（CFF 轮廓）stb_truetype 无法渲染，会被跳过。
+
+---
+
 ## 1. 结论与边界
 
 ### 1.1 能实现什么

@@ -22,10 +22,14 @@
 ## 架构
 
 ```
-Kindle (C, armel)
-  UI Shell  ──  HTML 排版引擎（Gumbo + FreeType）──  FBInk / evdev
-                     │
-                     └── 现有 API：登录 / 书架 / 目录 / 章节 HTML / PDF / 进度
+Kindle (C11, armel, 无第三方库)
+  main ──┬─ reader   阅读界面（分页 / 翻页 / 刷新策略）
+         ├─ text     断行与分页（中英混排、避头尾）
+         ├─ font     stb_truetype 栅格化 + LRU 字形缓存（mmap 字体，不占内存）
+         ├─ ui       8bpp 灰度画布（字形混合、两端对齐）
+         ├─ fb       /dev/fb0 + MXCFB ioctl（DU / GL16 / GC16）
+         ├─ touch    /dev/input/event1（cyttsp4_mt → 点击 / 滑动 / 长按）
+         └─ 后续：http + json + html 子集解析 → 现有 API
 ```
 
 - 章节：`GET /api/books/{id}/chapter/{i}` 返回 HTML → 本地解析、断行、分页
@@ -38,13 +42,23 @@ Kindle (C, armel)
 ```
 CMakeLists.txt                      构建入口
 cmake/toolchain-kindlepw2.cmake     armel 交叉编译工具链
-src/main.c                          P0 探针（内核 / framebuffer / 触摸设备）
+src/main.c                          命令行入口（阅读器 / 探针 / 字体 / 自检）
+src/reader.c                        阅读界面：排版、翻页、刷新策略
+src/text.c                          断行与分页（不依赖字体，可单测）
+src/font.c                          stb_truetype 封装、字形缓存、字体发现
+src/ui.c                            画布与文字绘制
+src/fb.c                            framebuffer 与 e-ink 波形
+src/touch.c                         evdev 触摸 → 手势
+src/probe.c                         P0 探针（保留，用于换机/换固件）
+src/stb_truetype.h                  单个头文件的 TrueType 实现（public domain）
+tests/text_test.c                   断行回归测试（host 上跑，无需字体）
 package/                            KUAL 安装包素材
+  sample.txt                        本地样张（首次启动复制到数据目录）
   extensions/lightreader/*.xml|json|sh
   config.ini.example
   INSTALL.txt
 tools/fetch-sample.ps1              抓取真实 toc / chapter / progress 样本
-.github/workflows/build.yml         CI：host 自检 + 交叉编译 + 打包
+.github/workflows/build.yml         CI：host 自检与单测 + 交叉编译 + 打包
 docs/native-design.md               主设计：设备约束、模块、排版、刷新、里程碑
 docs/install.md                     从 Windows 到 KPW3 的构建与安装
 docs/jailbreak.md                   KPW3 越狱备忘（WinterBreak / LanguageBreak + KUAL）
@@ -52,21 +66,25 @@ docs/apk-analysis.md                APK / HarmonyOS 工程拆解、功能与 API
 docs/design.md                      备选方案（KOReader），仅作对照
 ```
 
-## 当前进度（P0 代码就绪，待上机验证）
+## 当前进度（P0 通过，P1.0 待上机）
 
-- [x] 交叉编译链路：CMake + `kindlepw2` 工具链 + GitHub Actions（首次构建需你推送到自己的仓库）
-- [x] 探针程序：打印内核、framebuffer（1072×1448 / 8bpp / `mxc_epdc_fb`）、触摸输入设备
-- [x] KUAL 安装包结构与启动脚本（`lightreader.sh`，含屏保抑制与恢复）
-- [x] 无 GUI 时用 `eips` 把探针结果画到屏幕上（`showfile.sh`）
-- [x] 数据目录 `/mnt/us/lightreader/`，升级不覆盖配置与缓存
-- [ ] 在真机上确认 `result: ok`（等你的 `probe.txt`）
+P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_length=1088 / mxc_epdc_fb`，
+触摸 `event1 = cyttsp4_mt`，坐标范围与屏幕一致（不需要坐标变换）。
 
-下一步是 P1：登录 → 书架 → 目录 → 章节 HTML → 排版 → 翻页 → 进度回写。
+- [x] 交叉编译链路 + CI（`kindlepw2`，soft-float；`readelf` 校验 ABI）
+- [x] 探针程序与 `eips` 结果回显
+- [x] KUAL 安装包、启动脚本（屏保抑制、FAT 执行位兜底）
+- [x] **P1.0 阅读内核**：字体自动发现、中英混排断行、避头尾、两端对齐、分页、翻页、长按退出
+- [x] **刷新策略**：翻页用 DU 局部刷新，每 N 页一次 GC16 全屏清残影
+- [x] host 单测：`ctest` 跑断行不变量（行不超宽、行首无标点、页码单调递增）
+- [ ] 上机确认 P1.0：中文样张能正常显示、翻页不糊、残影可接受
+- [ ] P1.1：登录 → 书架 → 目录（SSE）→ 章节 HTML → 进度回写
 
 ## 怎么开始
 
 1. 看 [docs/install.md](docs/install.md)：推到 GitHub、下载 Actions 产物、拷进 Kindle。
-2. 在 Kindle 上跑「设备探针」，把 `probe.txt` 的内容发我 —— 用来确认 ABI、framebuffer 与触摸设备编号。
+2. 在 Kindle 上依次运行 KUAL 里的「字体列表」和「打开阅读器（本地文本）」，
+   把 **`/mnt/us/lightreader/logs/fonts.txt`** 和屏幕效果反馈给我。
 3. 在能访问服务器的 Windows 上抓一份真实样本（脱敏后再提交）：
 
    ```powershell
@@ -75,15 +93,16 @@ docs/design.md                      备选方案（KOReader），仅作对照
    ```
 
    产出 `docs\samples\<bookId>\`：`toc.json`、`chapter0.html`、`progress.json`。
-   这三个文件决定 P1 里 HTML 解析器与进度映射的真实需求。
-4. 之后进入 P1，先做「打开一本书 → 连续读 30 分钟 → 进度与手机端一致」。
+   这三个文件决定 HTML 解析器与进度映射的真实需求。
+4. 然后进入 P1.1，验收标准是「打开一本书 → 连续读 30 分钟 → 进度与手机端一致」。
 
 ## 里程碑
 
 | 阶段 | 内容 | 估算 |
 | --- | --- | --- |
-| P0 | 工具链、探针、KUAL 打包 | 代码就绪，待上机 |
-| P1 | 登录、书架、目录、章节排版、翻页、进度 | 3–4 周 |
+| P0 | 工具链、探针、KUAL 打包 | ✅ 真机通过 |
+| P1.0 | 本地文本：字体、断行、分页、翻页、刷新 | 代码就绪，待上机 |
+| P1.1 | 登录、书架、目录、章节 HTML、进度 | 3–4 周 |
 | P2 | 书库/搜索、封面图片、主题排版、书签、刷新调优 | 3–4 周 |
 | P3 | PDF（MuPDF）、笔记、下载管理 | 3–4 周 |
 | P4 | 开机直达（可选，含恢复脚本） | 1 周 |

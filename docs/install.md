@@ -58,7 +58,9 @@ tar -tzf .\lightreader-kindlepw2-xxxxxxxx.tar.gz
 ./extensions/lightreader/menu.json
 ./extensions/lightreader/lightreader.sh
 ./extensions/lightreader/probe.sh
+./extensions/lightreader/fonts.sh
 ./extensions/lightreader/showfile.sh
+./extensions/lightreader/sample.txt
 ./extensions/lightreader/bin/lightreader
 ./extensions/lightreader/INSTALL.txt
 ./extensions/lightreader/config.ini.example
@@ -98,13 +100,18 @@ E:\extensions\lightreader\
     config.xml
     menu.json
     lightreader.sh
+    probe.sh
+    fonts.sh
     showfile.sh
+    sample.txt
+    config.ini.example
+    INSTALL.txt
     bin\lightreader
-    assets\
-E:\extensions\lightreader\...
 ```
 
 ### 2.2 建数据目录与配置
+
+首次启动时程序会自动把 `sample.txt` 和 `config.ini.example` 复制到 `/mnt/us/lightreader/`，也可以手动提前放好：
 
 ```powershell
 New-Item -ItemType Directory -Force "E:\lightreader\logs" | Out-Null
@@ -112,7 +119,9 @@ Copy-Item "E:\extensions\lightreader\config.ini.example" "E:\lightreader\config.
 notepad "E:\lightreader\config.ini"
 ```
 
-填 `[server]` 的 `url`、`username`、`password`。`url` 用局域网 IP（`http://192.168.1.10:8000`），不要写 `lr.local`——Kindle 的 DNS 可能解析不了。
+`[reader]` 段可以调字号与行距；`font` 留空表示自动挑一个带中文的 TrueType 字体。
+`[server]` 的 `url`、`username`、`password` 现在会被读取但不使用（0.3.0 才联网）。
+`url` 用局域网 IP（`http://192.168.1.10:8000`），不要写 `lr.local`——Kindle 的 DNS 可能解析不了。
 
 ### 2.3 安全弹出
 
@@ -124,13 +133,16 @@ KUAL → 轻阅读：
 
 | 菜单项 | 作用 |
 | --- | --- |
-| 启动轻阅读 | 跑 `lightreader.sh`（0.1.0 里还是探针，屏幕不变） |
+| 打开阅读器（本地文本） | 全屏绘制 `sample.txt`：点右侧翻页、点左侧回退、长按约 1 秒退出 |
 | 设备探针（写入日志） | 跑探针，写 `probe.txt`，并把前 22 行直接画到屏幕上 |
+| 字体列表（写入日志） | 列出可用的 TrueType 字体与自动选中的那一个，写 `fonts.txt` |
 | 清空缓存 | 删 `cache/*` 和 `state.db` |
 
 ---
 
-## 3. 验收标准（P0）
+## 3. 验收标准
+
+### 3.1 P0：设备探针
 
 “设备探针”画到屏幕上的内容应包含：
 
@@ -151,6 +163,36 @@ result: ok
 | 屏幕无显示但日志有内容 | `eips` 不可用或被占用 | 退出阅读器/关闭屏保后重试；或改看 `probe.txt` |
 | `no touch device found` | 触摸设备编号不同 | 把 `probe.txt` 发我，按实际设备改探测范围 |
 | `Syntax error: "..." unexpected` | `.sh` 被存成 CRLF | 用仓库里的包（CI 已做 `sed 's/\r$//'`），不要用记事本另存 |
+
+### 3.2 P1.0：本地文本阅读
+
+先跑「字体列表」，屏幕（以及 `/mnt/us/lightreader/logs/fonts.txt`）第一行应当是：
+
+```
+pick: <字体文件名>
+```
+
+若显示 `pick: ... NO-CJK`，说明固件里没有 stb_truetype 能用的中文 TrueType 字体（内置中文字体可能是 OTF/CFF）。
+此时把一个中文 `.ttf` 拷到 `/mnt/us/lightreader/fonts/` 再启动即可，程序会自动优先选它。
+
+再跑「打开阅读器（本地文本）」，应当看到 `sample.txt` 的中文样张：
+
+| 检查项 | 期望 | 不符合时 |
+| --- | --- | --- |
+| 文字出现 | 中文正常、没有方框（缺字） | 字体问题，看 `fonts.txt` |
+| 断行 | 行末对齐（段末一行除外），行首不出现 `。，、）」` | 把该页截图/拍照发我 |
+| 翻页 | 点右侧 60% 前进、左侧 40% 后退，响应 < 1 秒 | 看 `app.log` 里的 `touch:` 行 |
+| 残影 | 每 8 页整屏闪一下（清残影），其余翻页无闪烁 | 调 `full_refresh_every` |
+| 退出 | 长按约 1 秒回到 KUAL，屏幕清成白色 | 侧键强制退出，日志会留着 |
+
+`app.log` 里每一步都有记录，例如：
+
+```
+fb: 1072x1448 8bpp line_length=1088 id=mxc_epdc_fb
+reader: font=/usr/java/lib/fonts/xxx.ttf size=22
+reader: text=/mnt/us/lightreader/sample.txt (3140 bytes)
+reader: 96 lines, 4 pages, 25 lines/page
+```
 
 ---
 

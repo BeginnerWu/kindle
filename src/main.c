@@ -1,169 +1,187 @@
 /*
- * lightreader 0.1.0 — P0 bring-up probe
+ * lightreader — a native reader for the Kindle Paperwhite 3.
  *
- * This is intentionally small: it proves that the cross-compiled binary runs on
- * the Kindle, that the framebuffer is reachable, and that we can find the touch
- * input device. The reader UI replaces this entry point in P1.
- *
- *   lightreader --version   print version, exit 0
- *   lightreader --probe     probe kernel / framebuffer / input (default)
+ *   lightreader              open the reader (KUAL entry point)
+ *   lightreader --probe      kernel / framebuffer / touch diagnostics
+ *   lightreader --fonts      list font candidates the app can use
+ *   lightreader --selftest   exercise the e-ink refresh modes
  */
 
 #define _GNU_SOURCE
 
-#include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
-#include <sys/utsname.h>
 #include <unistd.h>
 
-#include <linux/fb.h>
-#include <linux/input.h>
+#include "config.h"
+#include "fb.h"
+#include "font.h"
+#include "lr.h"
+#include "probe.h"
+#include "reader.h"
+#include "text.h"
 
-#define APP_NAME    "lightreader"
-#define APP_VERSION "0.1.0"
-
-static void probe_kernel(void)
+static void usage(void)
 {
-    struct utsname u;
-
-    if (uname(&u) == 0) {
-        printf("kernel: %s %s %s\n", u.sysname, u.release, u.machine);
-    } else {
-        printf("kernel: unavailable (%s)\n", strerror(errno));
-    }
+    printf("usage: %s [option]\n"
+           "  (none)        open the reader\n"
+           "  --probe       kernel/framebuffer/touch diagnostics\n"
+           "  --fonts       list usable font files\n"
+           "  --dryrun      lay out a built-in sample without a font\n"
+           "  --selftest    e-ink waveform self test\n"
+           "  --version     print version\n"
+           "  --help        this text\n",
+           LR_APP_NAME);
 }
 
-static int probe_framebuffer(const char *path)
+/* Monospace stand-in for a font, so the line breaker can be exercised on any
+ * machine (including CI) with no font file at all. */
+static int mono_advance(void *ctx, uint32_t cp)
 {
-    int fd;
-    struct fb_fix_screeninfo fix;
-    struct fb_var_screeninfo var;
+    int em = *(int *)ctx;
 
-    fd = open(path, O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        printf("fb: open %s failed: %s\n", path, strerror(errno));
-        return -1;
-    }
-
-    memset(&fix, 0, sizeof(fix));
-    memset(&var, 0, sizeof(var));
-
-    if (ioctl(fd, FBIOGET_FSCREENINFO, &fix) != 0) {
-        printf("fb: FBIOGET_FSCREENINFO failed: %s\n", strerror(errno));
-        close(fd);
-        return -1;
-    }
-
-    if (ioctl(fd, FBIOGET_VSCREENINFO, &var) != 0) {
-        printf("fb: FBIOGET_VSCREENINFO failed: %s\n", strerror(errno));
-        close(fd);
-        return -1;
-    }
-
-    printf("fb: %ux%u, %ubpp, line_length=%u, id=%s\n",
-           var.xres, var.yres, var.bits_per_pixel, fix.line_length, fix.id);
-    printf("fb: rotate=%u, grayscale=%u, smem_len=%u\n",
-           var.rotate, var.grayscale, fix.smem_len);
-
-    close(fd);
-    return 0;
+    return lr_is_cjk(cp) ? em : (em + 1) / 2;
 }
 
-static int test_bit(const unsigned long *bits, int bit)
+static int dryrun(void)
 {
-    return (bits[bit / (int)(8 * sizeof(long))] >> (bit % (int)(8 * sizeof(long)))) & 1UL;
+    static const char text[] =
+        "轻阅读排版自检。第一段：中文字符之间可以断行，标点不能出现在行首，"
+        "例如“引号”、（括号）和句号。\n\n"
+        "Second paragraph mixes latin words with CJK characters so the "
+        "breaker has to fall back to spaces and hyphens, e.g. a well-known "
+        "compound-word hyphen break.\n\n"
+        "第三段用来确认分页：重复的句子。重复的句子。重复的句子。重复的句子。"
+        "重复的句子。重复的句子。重复的句子。重复的句子。重复的句子。重复的句子。"
+        "重复的句子。重复的句子。重复的句子。重复的句子。重复的句子。\n";
+    lr_layout lay;
+    int em = 20;
+    int i;
+    int rc = 0;
+
+    if (lr_layout_run(&lay, text, sizeof(text) - 1, mono_advance, &em, 1000, 40,
+                      800, 40) != 0) {
+        printf("dryrun: layout rejected its arguments\n");
+        return 1;
+    }
+
+    printf("dryrun: lines=%d pages=%d\n", lay.nlines, lay.npages);
+
+    if (lay.npages < 1) {
+        printf("dryrun: FAIL no pages\n");
+        rc = 1;
+    }
+    if (lay.pages[0] != 0) {
+        printf("dryrun: FAIL first page does not start at line 0\n");
+        rc = 1;
+    }
+    for (i = 0; i < lay.nlines; i++) {
+        if (lay.lines[i].start > lay.lines[i].end) {
+            printf("dryrun: FAIL line %d has inverted range\n", i);
+            rc = 1;
+        }
+        if (i > 0 && lay.lines[i].start < lay.lines[i - 1].start) {
+            printf("dryrun: FAIL line %d goes backwards\n", i);
+            rc = 1;
+        }
+    }
+    for (i = 1; i < lay.npages; i++) {
+        if (lay.pages[i] <= lay.pages[i - 1] || lay.pages[i] >= lay.nlines) {
+            printf("dryrun: FAIL page %d boundary is %d\n", i, lay.pages[i]);
+            rc = 1;
+        }
+    }
+
+    /* A line must never begin with closing punctuation: that is the whole
+     * point of lr_no_line_start. */
+    for (i = 1; i < lay.nlines; i++) {
+        size_t at = lay.lines[i].start;
+        size_t j = at;
+        uint32_t cp;
+
+        if (at >= sizeof(text) - 1) {
+            break;
+        }
+        if (!lr_utf8_next(text, sizeof(text) - 1, &j, &cp)) {
+            break;
+        }
+        if (lr_no_line_start(cp)) {
+            printf("dryrun: FAIL line %d starts with U+%04X\n", i,
+                   (unsigned)cp);
+            rc = 1;
+        }
+    }
+
+    lr_layout_free(&lay);
+    printf("dryrun: %s\n", rc == 0 ? "ok" : "failed");
+    return rc;
 }
 
-static void probe_input(void)
+static void init_env(void)
 {
-    char path[64];
-    int found = 0;
+    const char *data = getenv("LR_DATA");
+    const char *root = getenv("LR_ROOT");
 
-    for (int i = 0; i < 8; i++) {
-        int fd;
-        char name[64] = {0};
-        unsigned long ev_bits[(EV_MAX + 8 * sizeof(long)) / (8 * sizeof(long))] = {0};
-        unsigned long abs_bits[(ABS_MAX + 8 * sizeof(long)) / (8 * sizeof(long))] = {0};
-        int has_touch = 0;
-        int has_mt = 0;
-
-        snprintf(path, sizeof(path), "/dev/input/event%d", i);
-        fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            continue;
-        }
-
-        if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) < 0) {
-            snprintf(name, sizeof(name), "(unnamed)");
-        }
-
-        if (ioctl(fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits) < 0) {
-            close(fd);
-            continue;
-        }
-
-        if (test_bit(ev_bits, EV_ABS)) {
-            if (ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) >= 0) {
-                has_mt = test_bit(abs_bits, ABS_MT_POSITION_X) &&
-                         test_bit(abs_bits, ABS_MT_POSITION_Y);
-                has_touch = has_mt ||
-                            (test_bit(abs_bits, ABS_X) && test_bit(abs_bits, ABS_Y));
-            }
-        }
-
-        printf("input: %s name=\"%s\" abs=%d mt=%d\n",
-               path, name, has_touch, has_mt);
-
-        if (has_touch) {
-            struct input_absinfo ax, ay;
-            int code_x = has_mt ? ABS_MT_POSITION_X : ABS_X;
-            int code_y = has_mt ? ABS_MT_POSITION_Y : ABS_Y;
-
-            if (ioctl(fd, EVIOCGABS(code_x), &ax) == 0 &&
-                ioctl(fd, EVIOCGABS(code_y), &ay) == 0) {
-                printf("input: %s x=[%d..%d] y=[%d..%d]\n",
-                       path, ax.minimum, ax.maximum, ay.minimum, ay.maximum);
-            }
-            found++;
-        }
-
-        close(fd);
-    }
-
-    if (found == 0) {
-        printf("input: no touch device found (need root? check /dev/input)\n");
-    }
+    lr_paths_init(data, root);
+    lr_mkdir_p(lr_data_dir());
+    lr_mkdir_p(lr_data_path("logs"));
+    lr_mkdir_p(lr_data_path("cache"));
+    lr_mkdir_p(lr_data_path("tmp"));
+    lr_log_init(lr_data_path("logs/app.log"));
 }
 
 int main(int argc, char **argv)
 {
-    int fb_ok;
+    const char *cmd = argc > 1 ? argv[1] : NULL;
+    lr_config cfg;
+    int rc;
 
-    if (argc > 1 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
-        printf("%s %s\n", APP_NAME, APP_VERSION);
+    if (cmd && (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-V") == 0)) {
+        printf("%s %s\n", LR_APP_NAME, LR_APP_VERSION);
+        return 0;
+    }
+    if (cmd && (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0)) {
+        usage();
         return 0;
     }
 
-    if (argc > 1 && strcmp(argv[1], "--help") == 0) {
-        printf("usage: %s [--probe|--version|--help]\n", APP_NAME);
-        return 0;
+    init_env();
+    lr_log("=== %s %s ===", LR_APP_NAME, LR_APP_VERSION);
+
+    if (cmd && strcmp(cmd, "--probe") == 0) {
+        printf("%s %s\n", LR_APP_NAME, LR_APP_VERSION);
+        rc = lr_probe_run();
+        goto done;
+    }
+    if (cmd && strcmp(cmd, "--fonts") == 0) {
+        lr_font_list();
+        rc = 0;
+        goto done;
+    }
+    if (cmd && strcmp(cmd, "--dryrun") == 0) {
+        rc = dryrun();
+        goto done;
+    }
+    if (cmd && strcmp(cmd, "--selftest") == 0) {
+        rc = lr_fb_selftest("/dev/fb0");
+        goto done;
+    }
+    if (cmd && cmd[0] == '-') {
+        usage();
+        rc = 64;
+        goto done;
     }
 
-    printf("%s %s\n", APP_NAME, APP_VERSION);
-    probe_kernel();
+    lr_config_load(&cfg, lr_data_path("config.ini"));
+    lr_log("config: server=%s user=%s font=%s size=%d",
+           cfg.server[0] ? cfg.server : "(unset)",
+           cfg.user[0] ? cfg.user : "(unset)",
+           cfg.font[0] ? cfg.font : "(auto)", cfg.font_size);
 
-    fb_ok = probe_framebuffer("/dev/fb0");
-    probe_input();
+    rc = lr_reader_run(&cfg);
 
-    if (fb_ok != 0) {
-        printf("result: framebuffer probe failed\n");
-        return 1;
-    }
-
-    printf("result: ok\n");
-    return 0;
+done:
+    lr_log("exit %d", rc);
+    lr_log_close();
+    return rc;
 }

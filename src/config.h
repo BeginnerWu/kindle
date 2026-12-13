@@ -1,0 +1,45 @@
+/*
+ * config.h — a tiny ini reader. The Kindle has no keyboard worth using, so the
+ * whole first-run setup lives in /mnt/us/lightreader/config.ini.
+ */
+
+#ifndef LR_CONFIG_H
+#define LR_CONFIG_H
+
+#include "lr.h"
+
+typedef struct {
+    /* [server] — unused until P1.1 */
+    char server[256];
+    char user[128];
+    char pass[128];
+    int insecure_tls;
+    int connect_timeout;
+    int read_timeout;
+
+    /* [reader] */
+    char font[256];      /* explicit TTF/TTC path; empty = scan fonts/ */
+    int font_size;       /* px */
+    float line_height;   /* multiplier of font_size */
+    int margin_h;
+    int margin_v;
+    char align[16];
+    char theme[32];
+    int full_refresh_every;
+
+    /* [device] */
+    char touch_device[64];
+    int flip_touch;
+
+    /* [sync] — unused until P1.1 */
+    int progress_debounce;
+
+    /* P1.0 source of text, relative to the data dir unless absolute. */
+    char text_file[256];
+} lr_config;
+
+void lr_config_defaults(lr_config *c);
+/* Missing file is not an error: defaults are kept. Returns 0 always. */
+int lr_config_load(lr_config *c, const char *path);
+
+#endif /* LR_CONFIG_H */

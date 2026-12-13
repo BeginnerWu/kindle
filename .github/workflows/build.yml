@@ -39,13 +39,20 @@ jobs:
           PY
 
       - name: Configure
-        run: cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Debug
+        run: cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Debug -DLR_BUILD_TESTS=ON
 
       - name: Build
         run: cmake --build build-host --verbose
 
+      - name: Test
+        run: ctest --test-dir build-host --output-on-failure
+
       - name: Smoke test
-        run: ./build-host/lightreader --version
+        run: |
+          set -eux
+          ./build-host/lightreader --version
+          ./build-host/lightreader --dryrun
+          ./build-host/lightreader --help
 
   kindle:
     needs: host
@@ -127,10 +134,13 @@ jobs:
              package/extensions/lightreader/menu.json \
              package/extensions/lightreader/lightreader.sh \
              package/extensions/lightreader/probe.sh \
+             package/extensions/lightreader/fonts.sh \
              package/extensions/lightreader/showfile.sh \
+             package/sample.txt \
              "$EXT/"
           cp package/config.ini.example package/INSTALL.txt "$EXT/"
-          chmod 755 "$EXT/lightreader.sh" "$EXT/showfile.sh" "$EXT/probe.sh"
+          chmod 755 "$EXT/lightreader.sh" "$EXT/showfile.sh" "$EXT/probe.sh" \
+                    "$EXT/fonts.sh"
           chmod 755 "$EXT/bin/lightreader"
           # Normalise line endings: the launcher must stay LF-only.
           find "$EXT" -name '*.sh' -exec sed -i 's/\r$//' {} +

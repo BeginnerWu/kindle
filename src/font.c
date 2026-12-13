@@ -1,0 +1,416 @@
+#include "font.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <math.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "stb_truetype.h"
+
+#define LR_GLYPH_CACHE 4096
+
+typedef struct {
+    uint32_t cp;
+    unsigned char *bm;
+    int w;
+    int h;
+    int x0;
+    int y0;
+    int advance;
+    uint32_t used;
+} glyph_slot;
+
+struct lr_font {
+    stbtt_fontinfo info;
+    float scale;
+    int px;
+    int ascent;
+    int descent;
+    int line_gap;
+
+    void *map;
+    size_t map_len;
+
+    glyph_slot cache[LR_GLYPH_CACHE];
+    uint32_t tick;
+};
+
+static uint32_t hash_cp(uint32_t cp)
+{
+    return (cp * 2654435761u) % LR_GLYPH_CACHE;
+}
+
+static void free_slot(glyph_slot *s)
+{
+    free(s->bm);
+    memset(s, 0, sizeof(*s));
+}
+
+lr_font *lr_font_open(const char *path, int px)
+{
+    lr_font *f;
+    int fd;
+    struct stat st;
+    void *map;
+    int offset = 0;
+
+    fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        lr_log("font: cannot open %s", path);
+        return NULL;
+    }
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        lr_log("font: cannot stat %s", path);
+        close(fd);
+        return NULL;
+    }
+    map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) {
+        lr_log("font: mmap failed for %s", path);
+        return NULL;
+    }
+
+    f = lr_xmalloc(sizeof(*f));
+    memset(f, 0, sizeof(*f));
+    f->map = map;
+    f->map_len = (size_t)st.st_size;
+    f->px = px;
+
+    if (stbtt_GetNumberOfFonts((const unsigned char *)map) > 1) {
+        offset = stbtt_GetFontOffsetForIndex((const unsigned char *)map, 0);
+    }
+    if (!stbtt_InitFont(&f->info, (const unsigned char *)map, offset)) {
+        lr_log("font: not a usable TrueType font: %s", path);
+        munmap(f->map, f->map_len);
+        free(f);
+        return NULL;
+    }
+
+    f->scale = stbtt_ScaleForPixelHeight(&f->info, (float)px);
+    {
+        int asc = 0;
+        int desc = 0;
+        int gap = 0;
+        stbtt_GetFontVMetrics(&f->info, &asc, &desc, &gap);
+        f->ascent = (int)lroundf((float)asc * f->scale);
+        f->descent = (int)lroundf((float)desc * f->scale);
+        f->line_gap = (int)lroundf((float)gap * f->scale);
+    }
+
+    lr_log("font: %s px=%d ascent=%d descent=%d gap=%d", path, px, f->ascent,
+           f->descent, f->line_gap);
+    return f;
+}
+
+void lr_font_close(lr_font *f)
+{
+    int i;
+
+    if (!f) {
+        return;
+    }
+    for (i = 0; i < LR_GLYPH_CACHE; i++) {
+        free_slot(&f->cache[i]);
+    }
+    if (f->map) {
+        munmap(f->map, f->map_len);
+    }
+    free(f);
+}
+
+int lr_font_px(const lr_font *f)
+{
+    return f->px;
+}
+
+int lr_font_ascent(const lr_font *f)
+{
+    return f->ascent;
+}
+
+int lr_font_descent(const lr_font *f)
+{
+    return -f->descent;
+}
+
+int lr_font_line_gap(const lr_font *f)
+{
+    return f->line_gap;
+}
+
+static glyph_slot *slot_for(lr_font *f, uint32_t cp)
+{
+    uint32_t idx = hash_cp(cp);
+    glyph_slot *victim = NULL;
+    int probes;
+
+    for (probes = 0; probes < 16; probes++) {
+        glyph_slot *s = &f->cache[(idx + (uint32_t)probes) % LR_GLYPH_CACHE];
+
+        if (s->cp == cp && s->advance > 0) {
+            s->used = ++f->tick;
+            return s;
+        }
+        if (!victim || s->used < victim->used) {
+            victim = s;
+        }
+        if (s->cp == 0) {
+            return s;
+        }
+    }
+
+    /* Table pressure: recycle the least recently used candidate. */
+    free_slot(victim);
+    return victim;
+}
+
+static glyph_slot *slot_get(lr_font *f, uint32_t cp)
+{
+    glyph_slot *s = slot_for(f, cp);
+    int adv = 0;
+    int lsb = 0;
+    unsigned char *bm;
+    int w = 0;
+    int h = 0;
+    int x0 = 0;
+    int y0 = 0;
+
+    if (s->cp == cp && s->advance > 0) {
+        return s;
+    }
+
+    stbtt_GetCodepointHMetrics(&f->info, (int)cp, &adv, &lsb);
+    bm = stbtt_GetCodepointBitmap(&f->info, f->scale, f->scale, (int)cp, &w, &h,
+                                  &x0, &y0);
+
+    s->cp = cp;
+    s->w = w;
+    s->h = h;
+    s->x0 = x0;
+    s->y0 = y0;
+    s->advance = (int)lroundf((float)adv * f->scale);
+    if (s->advance <= 0) {
+        s->advance = 1;
+    }
+    s->bm = bm; /* stb allocates with malloc; we free with free() */
+    s->used = ++f->tick;
+    return s;
+}
+
+int lr_font_advance(lr_font *f, uint32_t cp)
+{
+    return slot_get(f, cp)->advance;
+}
+
+int lr_font_bitmap(lr_font *f, uint32_t cp, lr_bitmap *out)
+{
+    glyph_slot *s = slot_get(f, cp);
+
+    out->bm = s->bm;
+    out->w = s->w;
+    out->h = s->h;
+    out->x0 = s->x0;
+    out->y0 = s->y0;
+    out->advance = s->advance;
+    return 0;
+}
+
+int lr_font_has(lr_font *f, uint32_t cp)
+{
+    int idx = stbtt_FindGlyphIndex(&f->info, (int)cp);
+
+    return idx != 0;
+}
+
+/* ---- font discovery --------------------------------------------------- */
+
+#define LR_MAX_CAND 48
+
+typedef struct {
+    char path[512];
+    int size;
+} font_cand;
+
+static int is_font_name(const char *name)
+{
+    const char *dot = strrchr(name, '.');
+    char ext[8];
+    size_t n;
+    int i;
+
+    if (!dot) {
+        return 0;
+    }
+    n = strlen(dot + 1);
+    if (n >= sizeof(ext)) {
+        return 0;
+    }
+    memcpy(ext, dot + 1, n + 1);
+    for (i = 0; ext[i]; i++) {
+        ext[i] = (char)tolower((unsigned char)ext[i]);
+    }
+    /* stb_truetype reads TrueType outlines only: .otf (CFF) is out. */
+    return strcmp(ext, "ttf") == 0 || strcmp(ext, "ttc") == 0;
+}
+
+static int scan_dir(const char *dir, font_cand *list, int count)
+{
+    DIR *d;
+    struct dirent *de;
+    int added = 0;
+
+    d = opendir(dir);
+    if (!d) {
+        return 0;
+    }
+    while ((de = readdir(d)) != NULL && count + added < LR_MAX_CAND) {
+        font_cand *c;
+        struct stat st;
+
+        if (de->d_name[0] == '.' || !is_font_name(de->d_name)) {
+            continue;
+        }
+        c = &list[count + added];
+        snprintf(c->path, sizeof(c->path), "%s/%s", dir, de->d_name);
+        if (stat(c->path, &st) != 0 || st.st_size < 1024) {
+            continue;
+        }
+        c->size = (int)st.st_size;
+        added++;
+    }
+    closedir(d);
+    return added;
+}
+
+static const char *const kFontDirs[] = {
+    "/mnt/us/lightreader/fonts",
+    "/mnt/us/fonts",
+    "/mnt/us/extensions/lightreader/assets/fonts",
+    "/usr/java/lib/fonts",
+    "/usr/share/fonts",
+    "/usr/share/fonts/truetype",
+    "/usr/local/share/fonts",
+};
+
+static int collect_fonts(font_cand *list)
+{
+    size_t i;
+    int count = 0;
+
+    for (i = 0; i < sizeof(kFontDirs) / sizeof(kFontDirs[0]); i++) {
+        count += scan_dir(kFontDirs[i], list, count);
+    }
+    return count;
+}
+
+int lr_font_find(const char *explicit_path, int need_cjk, char *out,
+                 size_t cap)
+{
+    font_cand list[LR_MAX_CAND];
+    int first_ascii = -1;
+    int first_cjk = -1;
+    int count = collect_fonts(list);
+    int i;
+
+    if (explicit_path && explicit_path[0]) {
+        lr_font *f = lr_font_open(explicit_path, 16);
+
+        if (f) {
+            int ok = !need_cjk || lr_font_has(f, 0x4E2D);
+
+            lr_font_close(f);
+            if (ok) {
+                snprintf(out, cap, "%s", explicit_path);
+                return 1;
+            }
+            lr_log("font: %s has no CJK glyphs, looking for another",
+                   explicit_path);
+        } else {
+            lr_log("font: %s unusable, searching", explicit_path);
+        }
+    }
+
+    for (i = 0; i < count; i++) {
+        lr_font *f = lr_font_open(list[i].path, 16);
+
+        if (!f) {
+            continue;
+        }
+        if (first_ascii < 0 && lr_font_has(f, 'A')) {
+            first_ascii = i;
+        }
+        if (first_cjk < 0 && lr_font_has(f, 0x4E2D) && lr_font_has(f, 0x6587)) {
+            first_cjk = i;
+        }
+        lr_font_close(f);
+
+        if ((need_cjk && first_cjk >= 0) || (!need_cjk && first_ascii >= 0)) {
+            break;
+        }
+    }
+
+    i = need_cjk ? (first_cjk >= 0 ? first_cjk : first_ascii) : first_ascii;
+    if (i < 0) {
+        return 0;
+    }
+    snprintf(out, cap, "%s", list[i].path);
+    return 1;
+}
+
+void lr_font_list(void)
+{
+    font_cand list[LR_MAX_CAND];
+    int count = collect_fonts(list);
+    char pick[512] = "";
+    int i;
+
+    /* The pick goes first: on the Kindle this output is shown through `eips`,
+     * which clips every line to about 42 characters. */
+    if (lr_font_find(NULL, 1, pick, sizeof(pick))) {
+        const char *slash = strrchr(pick, '/');
+        lr_font *f = lr_font_open(pick, 16);
+        int cjk = 0;
+
+        if (f) {
+            cjk = lr_font_has(f, 0x4E2D);
+            lr_font_close(f);
+        }
+        printf("pick: %s%s\n", slash ? slash + 1 : pick,
+               cjk ? "" : "  NO-CJK");
+    } else {
+        printf("pick: none (no CJK TrueType font found)\n");
+    }
+
+    for (i = 0; i < count; i++) {
+        const char *slash = strrchr(list[i].path, '/');
+        lr_font *f = lr_font_open(list[i].path, 16);
+        int latin = 0;
+        int cjk = 0;
+
+        if (f) {
+            latin = lr_font_has(f, 'A');
+            cjk = lr_font_has(f, 0x4E2D);
+            lr_font_close(f);
+        }
+        printf("font: %s %dk latin%d cjk%d\n", slash ? slash + 1 : list[i].path,
+               list[i].size / 1024, latin, cjk);
+    }
+    if (count == 0) {
+        printf("font: nothing found; put a .ttf in\nlightreader/fonts\n");
+    }
+
+    for (i = 0; i < (int)(sizeof(kFontDirs) / sizeof(kFontDirs[0])); i++) {
+        DIR *d = opendir(kFontDirs[i]);
+
+        if (d) {
+            closedir(d);
+        }
+        printf("dir: %s %s\n", kFontDirs[i], d ? "yes" : "missing");
+    }
+}
+

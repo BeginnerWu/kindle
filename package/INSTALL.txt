@@ -1,8 +1,12 @@
-lightreader 0.1.0 - P0 bring-up build (KUAL)
-============================================
+lightreader 0.2.0 - P1.0 reading kernel (KUAL)
+==============================================
 
-Tested target: Kindle Paperwhite 3 (KPW3, 7th gen), armel, firmware 5.16.2.1.1
+Target: Kindle Paperwhite 3 (KPW3, 7th gen), armel, firmware 5.16.2.1.1
 Requires: jailbreak + KUAL. Nothing here touches the system partition.
+
+0.2.0 replaces the probe-only binary with a real reader that draws a bundled
+sample text. There is no network code yet: the point of this build is to check
+fonts, line breaking, page turning and e-ink refresh on the actual panel.
 
 
 1. COPY TO THE KINDLE
@@ -14,48 +18,67 @@ with:
     /mnt/us/extensions/lightreader/menu.json
     /mnt/us/extensions/lightreader/lightreader.sh
     /mnt/us/extensions/lightreader/probe.sh
+    /mnt/us/extensions/lightreader/fonts.sh
     /mnt/us/extensions/lightreader/showfile.sh
+    /mnt/us/extensions/lightreader/sample.txt
+    /mnt/us/extensions/lightreader/config.ini.example
     /mnt/us/extensions/lightreader/bin/lightreader
-    /mnt/us/extensions/lightreader/assets/
 
 Note: the tar.gz keeps the "extensions/" prefix on purpose.
 
+Overwriting an existing install is safe. Your data stays in /mnt/us/lightreader
+and is never touched by an upgrade.
 
-2. CONFIGURE
-------------
-    mkdir /mnt/us/lightreader
-    cp /mnt/us/extensions/lightreader/config.ini.example ^
-       /mnt/us/lightreader/config.ini
 
-Edit config.ini over USB and fill in [server] url/username/password.
-Use the LAN IP of the server, not "lr.local".
+2. CONFIGURE (optional for this build)
+--------------------------------------
+On first launch the app copies sample.txt and config.ini.example into
+/mnt/us/lightreader/ if they are not there yet. Edit that config.ini over USB:
+
+    [reader]
+    font_size = 22
+    line_height = 1.8
+    margin_h = 20
+    margin_v = 40
+    full_refresh_every = 8
+    font =              ; empty = auto-pick a CJK TrueType face
+    text_file = sample.txt
+
+[server] url/username/password are read but unused until 0.3.0.
 
 
 3. RUN
 ------
-KUAL -> 轻阅读 -> "设备探针（写入日志）"
-  Runs the probe, writes /mnt/us/lightreader/logs/probe.txt and paints the first
-  lines of it on the screen.
+KUAL -> 轻阅读 -> "字体列表（写入日志）"
+  Lists TrueType candidates in /usr/java/lib/fonts and /mnt/us/lightreader/fonts,
+  and which one the app would pick. Writes logs/fonts.txt and shows it.
 
-KUAL -> 轻阅读 -> "启动轻阅读"
-  Runs the launcher (lightreader.sh). In 0.1.0 the binary is still the probe, so
-  the screen will not change; check /mnt/us/lightreader/logs/app.log.
+KUAL -> 轻阅读 -> "打开阅读器（本地文本）"
+  Draws sample.txt. Tap the right 60% to go forward, the left 40% to go back,
+  swipe left/right for the same, hold your finger for ~1 s to quit.
+
+KUAL -> 轻阅读 -> "设备探针（写入日志）"
+  The P0 probe, still useful after a firmware update.
+
+KUAL -> 轻阅读 -> "清空缓存"
+  Removes cache/ and state.db. Does not touch logs/ or config.ini.
 
 
 4. WHAT TO CHECK
 ----------------
-probe.txt should contain something like:
+a) Text appears at all, in Chinese, without tofu boxes (missing glyphs).
+b) Lines are flush on the right (justified) except the last line of a
+   paragraph, and no line begins with 、。，）」 etc.
+c) Page turns are fast and the image does not smear; every 8th turn flashes
+   the whole screen (that is the ghosting cleanup, not a bug).
+d) Taps near the left/right edge turn pages; a long press leaves the reader.
 
-    lightreader 0.1.0
-    kernel: Linux 3.0.35-lab126 armv7l
-    fb: 1072x1448, 8bpp, line_length=1088, id=mxc_epdc_fb
-    fb: rotate=3, grayscale=16, smem_len=6782976
-    input: /dev/input/event1 name="..." abs=1 mt=1
-    input: /dev/input/event1 x=[0..1071] y=[0..1447]
-    result: ok
+If the screen stays white, plug the Kindle in and read
+/mnt/us/lightreader/logs/app.log - every startup step is logged there.
 
-If the framebuffer probe fails, the binary is either not running as root or the
-ABI is wrong (rebuild with the kindlepw2 toolchain, soft-float).
+If fonts.txt says "pick: ... NO-CJK", the firmware has no TrueType face with
+Chinese glyphs (the built-in CJK font may be OTF/CFF, which stb_truetype cannot
+rasterise). Copy any CJK .ttf to /mnt/us/lightreader/fonts/ and relaunch.
 
 
 5. UNINSTALL

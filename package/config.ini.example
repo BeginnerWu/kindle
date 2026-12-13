@@ -28,9 +28,13 @@ align = justify
 theme = e_ink
 ; pages between full (GC16) refreshes; 0 disables
 full_refresh_every = 8
+; empty = pick the first TrueType face with CJK coverage
+font =
+; text drawn by the local reader (P1.0); relative to /mnt/us/lightreader/
+text_file = sample.txt
 
 [device]
-; leave empty to auto-detect the touch device
+; leave empty for auto-detect (KPW3: /dev/input/event1, cyttsp4_mt)
 touch_device =
 ; 0 = normal, 1 = rotate 180 (some units report mirrored axes)
 flip_touch = 0
