@@ -57,6 +57,7 @@ package/                            KUAL 安装包素材
   extensions/lightreader/*.xml|json|sh
   config.ini.example
   INSTALL.txt
+tools/download-build.ps1            取最新 CI 产物并解到 dist\
 tools/fetch-sample.ps1              抓取真实 toc / chapter / progress 样本
 .github/workflows/build.yml         CI：host 自检与单测 + 交叉编译 + 打包
 docs/native-design.md               主设计：设备约束、模块、排版、刷新、里程碑
@@ -82,7 +83,13 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
 
 ## 怎么开始
 
-1. 看 [docs/install.md](docs/install.md)：推到 GitHub、下载 Actions 产物、拷进 Kindle。
+1. 一条命令取最新构建并解到 `dist\`：
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File tools\download-build.ps1
+   ```
+
+   把 `dist\extensions\` 拷进 Kindle 根目录（覆盖旧版本即可），详见 [docs/install.md](docs/install.md)。
 2. 在 Kindle 上依次运行 KUAL 里的「字体列表」和「打开阅读器（本地文本）」，
    把 **`/mnt/us/lightreader/logs/fonts.txt`** 和屏幕效果反馈给我。
 3. 在能访问服务器的 Windows 上抓一份真实样本（脱敏后再提交）：

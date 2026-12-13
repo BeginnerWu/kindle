@@ -38,6 +38,18 @@ git push -u origin main
 
 ### 1.2 取产物
 
+一条命令版（推荐）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\download-build.ps1
+```
+
+它会找最近一次成功的 `build-kindle`，下载 artifact，解到 `dist\`，然后列出一份可直接拷进 Kindle 的文件清单。
+要指定某次提交：`-Sha 2d5a9a0`；要解到别处：`-Out G:\`（直接解到 Kindle 盘符，见 §2.1）。
+下载 artifact 需要 token，脚本会自动从 `git` 的凭据里取（也就是 `git push` 用的那个）。
+
+手动版：
+
 1. 打开仓库 → **Actions** → `build-kindle`。
 2. 等 `host`（本机编译自检）和 `kindle`（交叉编译）都变绿。
 3. 页面底部 **Artifacts** → 下载 `lightreader-kindlepw2.zip`。
@@ -81,16 +93,17 @@ ELF 32-bit LSB executable, ARM, EABI5 version 1 (SYSV), dynamically linked ...
 
 ### 2.1 解包到 U 盘
 
-Kindle 用 USB 连电脑后会挂载成一个盘符（假设 `E:\`）：
+Kindle 用 USB 连电脑后会挂载成一个盘符（假设 `E:\`）。最省事的方式是让脚本直接解到盘符：
 
 ```powershell
-# 解压到临时目录
-mkdir "$env:TEMP\lr" -Force | Out-Null
-tar -xzf .\lightreader-kindlepw2-xxxxxxxx.tar.gz -C "$env:TEMP\lr"
+powershell -ExecutionPolicy Bypass -File tools\download-build.ps1 -Out E:\
+```
 
-# 复制 extensions 目录（覆盖式合并，不影响其它 KUAL 插件）
+或者先解到 `dist\`（默认），再复制：
+
+```powershell
 New-Item -ItemType Directory -Force "E:\extensions" | Out-Null
-Copy-Item "$env:TEMP\lr\extensions\*" -Destination "E:\extensions\" -Recurse -Force
+Copy-Item "dist\extensions\*" -Destination "E:\extensions\" -Recurse -Force
 ```
 
 结果：
