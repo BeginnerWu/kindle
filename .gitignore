@@ -1,0 +1,22 @@
+# build output
+build/
+build-host/
+build-*/
+dist/
+
+# CI toolchain cache
+.toolchain/
+
+# APK unpack artifacts (large, not part of the project)
+.ref_apk/
+
+# real book samples captured by tools/fetch-sample.ps1
+docs/samples/
+
+# editor / OS noise
+*.user
+*.suo
+.vs/
+.vscode/
+Thumbs.db
+desktop.ini

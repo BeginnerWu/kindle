@@ -1,0 +1,145 @@
+name: build-kindle
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  KO_VERSION: "2026.08"
+  KO_ASSET: "kindlepw2.tar.zst"
+  TOOLCHAIN_PREFIX: "arm-kindlepw2-linux-gnueabi"
+
+jobs:
+  # Fast feedback: the same sources must compile with the host compiler before
+  # we spend time on the cross build.
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y cmake ninja-build gcc libc6-dev file
+
+      - name: Lint packaged assets
+        run: |
+          set -eux
+          for f in package/extensions/lightreader/*.sh; do sh -n "$f"; done
+          python3 - <<'PY'
+          import json, xml.etree.ElementTree as ET
+          json.load(open("package/extensions/lightreader/menu.json"))
+          ET.parse("package/extensions/lightreader/config.xml")
+          print("menu.json / config.xml ok")
+          PY
+
+      - name: Configure
+        run: cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Build
+        run: cmake --build build-host --verbose
+
+      - name: Smoke test
+        run: ./build-host/lightreader --version
+
+  kindle:
+    needs: host
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            cmake ninja-build zstd file binutils ca-certificates
+
+      - name: Cache Kindle toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.toolchain
+          key: koxtoolchain-${{ env.KO_VERSION }}-${{ env.KO_ASSET }}
+
+      - name: Download Kindle toolchain
+        run: |
+          set -eux
+          mkdir -p .toolchain
+
+          find_gcc() {
+            find .toolchain -path "*/x-tools/*/bin/${TOOLCHAIN_PREFIX}-gcc" -print 2>/dev/null | head -n 1
+          }
+
+          GCC=$(find_gcc || true)
+          if [ -z "${GCC:-}" ]; then
+            curl -fL --retry 3 --retry-delay 2 -o toolchain.tar.zst \
+              "https://github.com/koreader/koxtoolchain/releases/download/${KO_VERSION}/${KO_ASSET}"
+            zstd -d -q toolchain.tar.zst -o toolchain.tar
+            tar -xf toolchain.tar -C .toolchain
+            rm -f toolchain.tar toolchain.tar.zst
+            GCC=$(find_gcc || true)
+          fi
+
+          if [ -z "${GCC:-}" ]; then
+            echo "toolchain layout unexpected:" >&2
+            find .toolchain -maxdepth 4 -type d >&2
+            exit 1
+          fi
+          echo "compiler: $GCC"
+          dirname "$GCC" >> "$GITHUB_PATH"
+
+      - name: Check toolchain
+        run: |
+          set -eux
+          command -v "${TOOLCHAIN_PREFIX}-gcc"
+          "${TOOLCHAIN_PREFIX}-gcc" --version | head -n 1
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-kindlepw2.cmake \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --verbose
+
+      - name: Inspect binary
+        run: |
+          set -eux
+          file build/lightreader
+          readelf -h build/lightreader
+          # Must be an ARM ELF without hard-float ABI tags.
+          readelf -A build/lightreader | grep -E 'Tag_CPU_arch|Tag_ABI_VFP_args|Tag_FP_arch' || true
+          ! readelf -A build/lightreader | grep -q 'Tag_ABI_VFP_args: VFP registers'
+
+      - name: Package
+        run: |
+          set -eux
+          EXT=dist/extensions/lightreader
+          rm -rf dist
+          mkdir -p "$EXT/bin" "$EXT/lib" "$EXT/assets/fonts"
+          cp build/lightreader "$EXT/bin/"
+          cp package/extensions/lightreader/config.xml \
+             package/extensions/lightreader/menu.json \
+             package/extensions/lightreader/lightreader.sh \
+             package/extensions/lightreader/probe.sh \
+             package/extensions/lightreader/showfile.sh \
+             "$EXT/"
+          cp package/config.ini.example package/INSTALL.txt "$EXT/"
+          chmod 755 "$EXT/lightreader.sh" "$EXT/showfile.sh" "$EXT/probe.sh"
+          chmod 755 "$EXT/bin/lightreader"
+          # Normalise line endings: the launcher must stay LF-only.
+          find "$EXT" -name '*.sh' -exec sed -i 's/\r$//' {} +
+          tar -czf "lightreader-kindlepw2-${GITHUB_SHA::8}.tar.gz" -C dist .
+          tar -tzf "lightreader-kindlepw2-${GITHUB_SHA::8}.tar.gz"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lightreader-kindlepw2
+          path: lightreader-kindlepw2-*.tar.gz
+          if-no-files-found: error

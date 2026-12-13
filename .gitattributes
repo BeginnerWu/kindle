@@ -1,0 +1,16 @@
+# Shell scripts must stay LF: they run on the Kindle's busybox ash, and a
+# stray CR breaks `#!/bin/sh` with "not found".
+*.sh text eol=lf
+
+# Keep patches/diffs reviewable.
+*.c text
+*.h text
+*.md text
+*.yml text
+*.json text
+*.xml text
+
+# Binary assets
+*.png binary
+*.ttf binary
+*.otf binary

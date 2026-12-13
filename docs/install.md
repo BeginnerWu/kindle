@@ -1,0 +1,177 @@
+# 从 Windows 到 KPW3：构建与安装
+
+本文对应已确定的条件：**KPW3 + Windows 开发 + GitHub Actions 交叉编译 + 先与原生系统共存（KUAL 启动）**。
+
+---
+
+## 0. 前置条件（只需一次）
+
+| 项 | 要求 | 怎么确认 |
+| --- | --- | --- |
+| 机型 | Kindle Paperwhite 3（KPW3，第 7 代） | 设置 → 设备选项 → 设备信息 |
+| 固件 | ≤ 5.16.2.1.1 | 同上；KPW3 最终版就是 5.16.2.1.1 |
+| 越狱 | 已越狱 | 能装 KUAL 即已越狱 |
+| KUAL | 已安装 | 书库里能看到 KUAL 图标 |
+| 服务器 | 局域网内可访问的轻阅读服务 | 电脑浏览器能打开登录页 |
+
+越狱与 KUAL 的安装步骤整理在 [jailbreak.md](jailbreak.md)。KPW3 的 5.16.2.1.1 可用 LanguageBreak / WinterBreak 一类方案，具体步骤与支持范围以 kindlemodding.org 当次说明为准；**越狱前先备份**，KPW3 固件已停更，没有官方恢复渠道。
+
+---
+
+## 1. 构建：Windows 上不需要装编译器
+
+仓库已带 `.github/workflows/build.yml`，用 KOReader 官方的 `koxtoolchain` 预编译工具链（`kindlepw2`，对应 armel/soft-float），在 GitHub 的 Ubuntu 机器上交叉编译。
+
+### 1.1 推到 GitHub
+
+```powershell
+cd F:\opencode\kindle
+git init
+git add .
+git commit -m "lightreader: P0 bring-up"
+git branch -M main
+git remote add origin https://github.com/<你>/<仓库>.git
+git push -u origin main
+```
+
+> 仓库里 `.ref_apk/` 已加入 `.gitignore`，不会上传 600 MB 的 APK 解包内容。
+
+### 1.2 取产物
+
+1. 打开仓库 → **Actions** → `build-kindle`。
+2. 等 `host`（本机编译自检）和 `kindle`（交叉编译）都变绿。
+3. 页面底部 **Artifacts** → 下载 `lightreader-kindlepw2.zip`。
+4. 解压得到 `lightreader-kindlepw2-<sha>.tar.gz`。
+
+### 1.3 本地验证产物（可选）
+
+Windows 自带 `tar`，可以先看包内结构：
+
+```powershell
+tar -tzf .\lightreader-kindlepw2-xxxxxxxx.tar.gz
+```
+
+应当看到：
+
+```
+./extensions/lightreader/config.xml
+./extensions/lightreader/menu.json
+./extensions/lightreader/lightreader.sh
+./extensions/lightreader/probe.sh
+./extensions/lightreader/showfile.sh
+./extensions/lightreader/bin/lightreader
+./extensions/lightreader/INSTALL.txt
+./extensions/lightreader/config.ini.example
+...
+```
+
+CI 里还会打印 `file` 与 `readelf` 结果，用于确认产物是 **ARM、soft-float**：
+
+```
+ELF 32-bit LSB executable, ARM, EABI5 version 1 (SYSV), dynamically linked ...
+```
+
+如果出现 `Tag_ABI_VFP_args: VFP registers`，说明用错了硬浮点工具链（应用 `kindlepw2`，不是 `kindlehf`）。
+
+---
+
+## 2. 安装到 Kindle
+
+### 2.1 解包到 U 盘
+
+Kindle 用 USB 连电脑后会挂载成一个盘符（假设 `E:\`）：
+
+```powershell
+# 解压到临时目录
+mkdir "$env:TEMP\lr" -Force | Out-Null
+tar -xzf .\lightreader-kindlepw2-xxxxxxxx.tar.gz -C "$env:TEMP\lr"
+
+# 复制 extensions 目录（覆盖式合并，不影响其它 KUAL 插件）
+New-Item -ItemType Directory -Force "E:\extensions" | Out-Null
+Copy-Item "$env:TEMP\lr\extensions\*" -Destination "E:\extensions\" -Recurse -Force
+```
+
+结果：
+
+```
+E:\extensions\lightreader\
+    config.xml
+    menu.json
+    lightreader.sh
+    showfile.sh
+    bin\lightreader
+    assets\
+E:\extensions\lightreader\...
+```
+
+### 2.2 建数据目录与配置
+
+```powershell
+New-Item -ItemType Directory -Force "E:\lightreader\logs" | Out-Null
+Copy-Item "E:\extensions\lightreader\config.ini.example" "E:\lightreader\config.ini"
+notepad "E:\lightreader\config.ini"
+```
+
+填 `[server]` 的 `url`、`username`、`password`。`url` 用局域网 IP（`http://192.168.1.10:8000`），不要写 `lr.local`——Kindle 的 DNS 可能解析不了。
+
+### 2.3 安全弹出
+
+Windows 任务栏“安全删除硬件”后拔线。**不要直接拔**，否则 `.sh` 可能被写坏。
+
+### 2.4 运行
+
+KUAL → 轻阅读：
+
+| 菜单项 | 作用 |
+| --- | --- |
+| 启动轻阅读 | 跑 `lightreader.sh`（0.1.0 里还是探针，屏幕不变） |
+| 设备探针（写入日志） | 跑探针，写 `probe.txt`，并把前 22 行直接画到屏幕上 |
+| 清空缓存 | 删 `cache/*` 和 `state.db` |
+
+---
+
+## 3. 验收标准（P0）
+
+“设备探针”画到屏幕上的内容应包含：
+
+```
+lightreader 0.1.0
+kernel: Linux 3.0.35-lab126 armv7l
+fb: 1072x1448, 8bpp, line_length=1088, id=mxc_epdc_fb
+fb: rotate=3, grayscale=16, smem_len=6782976
+input: /dev/input/event1 name="..." abs=1 mt=1
+input: /dev/input/event1 x=[0..1071] y=[0..1447]
+result: ok
+```
+
+| 现象 | 含义 | 处理 |
+| --- | --- | --- |
+| `fb: open /dev/fb0 failed: Permission denied` | 不是 root | 通过 KUAL 启动，不要用其它方式 |
+| `fb: ... failed: Invalid argument` | framebuffer 驱动/ABI 不符 | 确认用 `kindlepw2` 工具链重编 |
+| 屏幕无显示但日志有内容 | `eips` 不可用或被占用 | 退出阅读器/关闭屏保后重试；或改看 `probe.txt` |
+| `no touch device found` | 触摸设备编号不同 | 把 `probe.txt` 发我，按实际设备改探测范围 |
+| `Syntax error: "..." unexpected` | `.sh` 被存成 CRLF | 用仓库里的包（CI 已做 `sed 's/\r$//'`），不要用记事本另存 |
+
+---
+
+## 4. 后续阶段怎么装
+
+P1 之后，`bin/lightreader` 变成真正的阅读器，安装方式不变：**替换 `extensions/lightreader/`，保留 `/mnt/us/lightreader/`**（配置、缓存、进度都在数据目录里，不会被升级覆盖）。
+
+开机直达（P4）会额外改启动脚本，届时单独提供 `enable-autostart.sh` / `disable-autostart.sh`，并且先备份原文件。
+
+---
+
+## 5. 常见问题
+
+**Q：我要不要装 WSL / Docker？**
+不需要。CI 负责编译；Windows 只用来编辑配置和拷文件。真要本地编译也可以，但那是可选项，不是前置条件。
+
+**Q：能不能不越狱？**
+不能。KPW3 只能运行亚马逊签名的程序；不越狱无法执行自编译二进制。
+
+**Q：会不会把 Kindle 变砖？**
+本方案只写 `/mnt/us`（用户分区），不碰系统分区、不改引导。最坏情况是删掉 `extensions/lightreader` 恢复原状。真正的风险在越狱步骤本身，不在这个程序。
+
+**Q：为什么登录要用配置文件？**
+KPW3 没有实体键盘，墨水屏上做软键盘又慢又难用。MVP 用 USB 改 `config.ini` 最稳；P2 再考虑屏内键盘或“手机扫码配对页”。

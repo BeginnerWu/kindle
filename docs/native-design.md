@@ -1,0 +1,768 @@
+# 轻阅读 Kindle 原生版 · 技术设计
+
+版本：v0.1（2026-12-13）
+路线：**从零写原生阅读器（C/C++）**
+设备假设：**Kindle Paperwhite 3（KPW3，第 7 代，2015）**，固件 **5.16.2.1.1**
+服务端：**不能改**，只适配现有 HTTP API
+
+> “KW3”我按 KPW3 理解；如果你指的是 Kindle Keyboard 3（K3）或其他机型，结论会差很多，需先确认。
+
+---
+
+## 1. 结论与边界
+
+### 1.1 能实现什么
+
+在 KPW3 上做一个独立的原生阅读程序：
+
+- 登录现有「轻阅读」账号，拉取书架/书库
+- 按章节拉取服务端解析好的 HTML，在本地排版、分页、翻页
+- PDF 通过 `/pdf_stream` 下载后本地渲染
+- 阅读进度与现有 App 双向兼容（章节 + 章节百分比 + 全局百分比）
+- 中文排版、字号/行距/边距、主题、目录、书签
+- 电子墨水刷新控制、休眠/唤醒、低内存运行
+- 通过 KUAL 启动；可选的“开机直达”作为后期功能
+
+### 1.2 不能实现 / 不建议
+
+| 目标 | 结论 | 原因 |
+| --- | --- | --- |
+| 直接装 APK | ❌ | KPW3 是 ARM Linux，不是 Android |
+| 改服务端加 OPDS/kosync | ❌（本轮） | 你已确认服务端不能改 |
+| 解析 EPUB 原文件 | ❌（不需要） | 服务端只给章节 HTML，没有原文件下载接口 |
+| 真正替换 Kindle 固件 | ⚠️ 不建议 | 签名/驱动闭源；只能“接管日常界面” |
+| 复刻 App 的 TTS/AI 聊天/管理后台 | ❌ | 无扬声器、输入困难、墨水屏不适合 |
+
+### 1.3 最重要的架构判断
+
+**不要做 EPUB 解析器。**
+
+现有 API 的阅读链路是：
+
+```
+GET /api/books/{id}/toc?stream=true          → 章节列表（title/href/line）
+GET /api/books/{id}/chapter/{i}?href=...     → 该章 HTML（或按行号的纯文本）
+GET /api/books/{id}/image?path=...           → 章节内图片
+GET /api/books/{id}/pdf_stream               → PDF 原始流（Range）
+GET/PUT /api/books/{id}/progress             → 进度
+```
+
+也就是说，服务端已经完成 EPUB/TXT 的解析、分章、图片重写。Kindle 端只需要一个**HTML 子集排版引擎**，而不是 ZIP/OPF/NCX/CSS 全套 EPUB 引擎。这能把工作量从“写一个阅读器”降到“写一个章节渲染器”。
+
+代价：
+
+- 排版效果由我们控制，不保证与 App 完全一致（通常可以更好）。
+- 章节 HTML 的结构需要真实样本验证；需要容错解析。
+- 不能离线保存“原书”，只能缓存章节 HTML（可接受）。
+
+---
+
+## 2. 设备约束（KPW3）
+
+| 项 | 值 | 影响 |
+| --- | --- | --- |
+| SoC | i.MX6 SoloLite，Cortex-A9 单核 ~1 GHz，NEON | 单线程为主；避免重 CPU 任务 |
+| RAM | 512 MB（系统占用后约 200 MB 可用） | 图片/PDF 必须限制缓存 |
+| 屏幕 | 6"，1072×1448，300 PPI，16 级灰度 | 8bpp framebuffer，灰度渲染 |
+| Framebuffer | `mxc_epdc_fb`，8bpp，line length 1088，rotation 3 | 用 FBInk 或直接 ioctl |
+| 刷新 | A2 快刷有残影；GC16/GL16 质量高但慢 | 翻页 A2，每 8 页全刷 |
+| 系统 | Linux 3.0.35-lab126，armel（soft-float），glibc 较旧 | 交叉编译需匹配 ABI |
+| 输入 | 电容触摸，无实体键盘 | 手势 + 配置文件中登录 |
+| 网络 | Wi-Fi，HTTP/HTTPS | libcurl；注意 `lr.local` 解析 |
+| 存储 | 用户分区约 3 GB | 缓存可控 |
+| 固件 | 5.16.2.1.1（最终版，停更） | 越狱稳定；KOReader 用 `kindlepw2` 包 |
+
+越狱：KPW3 + 5.16.2.1.1 可用 LanguageBreak / WinterBreak2 等；装 KUAL 后可运行自制程序。
+
+> 关键：`kindlepw2` 对应 **armel/soft-float**。不要用 armhf 工具链，否则 `ELF interpreter` 或浮点 ABI 不匹配。
+
+---
+
+## 3. 总体架构
+
+```
+┌──────────────────────────── KPW3（Linux 3.0.35 / armel）────────────────────────────┐
+│                                                                                     │
+│  ┌────────────────────────────── app ──────────────────────────────────────────┐    │
+│  │                                                                              │    │
+│  │  UI Shell                 Document Engine                 Services           │    │
+│  │  ┌──────────────┐        ┌──────────────────┐          ┌────────────────┐   │    │
+│  │  │ Home/Shelf   │        │ HTML parser      │          │ API client     │   │    │
+│  │  │ Library      │        │ (Gumbo)          │          │ (libcurl)      │   │    │
+│  │  │ Detail       │        │ Block/Inline     │          │ JSON (cJSON)   │   │    │
+│  │  │ Reader       │        │ layout + pages   │          │ SSE parser     │   │    │
+│  │  │ TOC/Settings │        │ PDF (MuPDF)      │          │ cache/store    │   │    │
+│  │  └──────┬───────┘        └────────┬─────────┘          └───────┬────────┘   │    │
+│  │         │                         │                            │            │    │
+│  │  ┌──────┴─────────────────────────┴────────────────────────────┴─────────┐  │    │
+│  │  │ Platform: FBInk refresh / evdev touch / powerd / fonts / files        │  │    │
+│  │  └───────────────────────────────────────────────────────────────────────┘  │    │
+│  └──────────────────────────────────────────────────────────────────────────────┘    │
+│                                                                                     │
+└──────────────────────────────────────┬──────────────────────────────────────────────┘
+                                       │ HTTP（现有 API，不改）
+┌──────────────────────────────────────┴──────────────────────────────────────────────┐
+│ 轻阅读服务端                                                                         │
+│ /api/auth/login  /api/books  /api/books/:id/toc  /api/books/:id/chapter/:i           │
+│ /api/books/:id/image  /api/books/:id/pdf_stream  /api/books/:id/progress             │
+│ /api/books/:id/bookmarks  /api/notes/:id  /api/books/:id/cover                       │
+└─────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+分层原则：
+
+1. **Platform** 只依赖 Linux/FBInk/evdev，可在桌面模拟。
+2. **Document** 不依赖网络，输入是 HTML 字符串，输出是页面/行。
+3. **Services** 不依赖 UI，负责 API/缓存/SQLite。
+4. **UI** 只做状态机 + 绘制，不直接发 HTTP。
+
+---
+
+## 4. 模块设计
+
+### 4.1 目录结构
+
+```
+kindle-native/
+├── CMakeLists.txt
+├── cmake/
+│   ├── toolchain-kindle.cmake
+│   └── deps.cmake
+├── src/
+│   ├── main.c
+│   ├── app.c / app.h              -- 应用状态机
+│   ├── platform/
+│   │   ├── fb.c / fb.h            -- FBInk 初始化、刷新、脏区
+│   │   ├── input.c / input.h      -- evdev 触摸、按键
+│   │   ├── power.c / power.h      -- 防休眠、电量、Wi-Fi 状态
+│   │   └── time.c
+│   ├── gfx/
+│   │   ├── canvas.c / canvas.h    -- 8bpp 画布、矩形、灰度
+│   │   ├── font.c / font.h        -- FreeType、glyph cache
+│   │   ├── text.c / text.h        -- UTF-8、断行、绘制
+│   │   └── image.c / image.h      -- stb_image、缩放、抖动
+│   ├── doc/
+│   │   ├── html.c / html.h        -- Gumbo → block/inline
+│   │   ├── layout.c / layout.h    -- 行盒、分页
+│   │   ├── page.c / page.h        -- 页面缓存、进度映射
+│   │   └── pdf.c / pdf.h          -- MuPDF
+│   ├── net/
+│   │   ├── http.c / http.h        -- libcurl 封装
+│   │   ├── api.c / api.h          -- 轻阅读 API
+│   │   ├── sse.c / sse.h          -- 目录流解析
+│   │   └── json.c                 -- cJSON 辅助
+│   ├── store/
+│   │   ├── db.c / db.h            -- SQLite
+│   │   ├── cache.c / cache.h      -- 章节/封面/图片
+│   │   └── config.c / config.h    -- ini 配置
+│   └── ui/
+│       ├── ui.c / ui.h            -- 通用控件
+│       ├── home.c
+│       ├── library.c
+│       ├── detail.c
+│       ├── reader.c
+│       ├── toc.c
+│       ├── settings.c
+│       └── dialog.c
+├── third_party/                   -- 固定版本、可复现构建
+│   ├── fbink/
+│   ├── freetype/
+│   ├── libcurl/
+│   ├── openssl/ 或 mbedtls/
+│   ├── sqlite/
+│   ├── cjson/
+│   ├── gumbo/
+│   ├── mupdf/
+│   └── stb/
+├── assets/
+│   ├── fonts/                     -- 思源宋体 / 霞鹜文楷（按授权）
+│   └── icons/
+├── tests/
+│   ├── test_html.c
+│   ├── test_layout.c
+│   └── golden/
+├── tools/
+│   ├── host_sim.c                 -- 桌面模拟器：PPM 输出 + 脚本输入
+│   └── fetch_sample.py            -- 抓取样本（可选）
+└── package/
+    ├── lightreader.sh
+    ├── menu.json                  -- KUAL 入口
+    └── install.sh
+```
+
+### 4.2 核心数据结构
+
+```c
+typedef struct {
+    char *text;          // UTF-8，块内文本（已合并 inline）
+    int   len;
+    uint8_t style;       // BOLD | ITALIC | UNDERLINE | SUP | SUB
+    int   font_size;     // 相对基准的 pt/px
+    int   align;         // LEFT / JUSTIFY / CENTER / RIGHT
+    float indent_em;
+    float margin_top_em;
+    float margin_bottom_em;
+} Block;
+
+typedef struct {
+    int    block;        // 属于哪个 block
+    int    start;        // 字节偏移
+    int    end;
+    int    width;        // 像素
+    int    baseline;
+    int    flags;        // 行首/行尾/图片/分页
+} Line;
+
+typedef struct {
+    int chapter_index;
+    int first_line;
+    int line_count;
+} Page;
+```
+
+排版流程：
+
+```
+HTML → Gumbo → 遍历 DOM → Block[]（段落/标题/图片/分隔线）
+Block[] → 逐字/逐词断行 → Line[]
+Line[] → 按可视高度切分 → Page[]
+Page → 绘制当前页（只画可见行）
+```
+
+### 4.3 HTML 解析
+
+使用 **Gumbo**（HTML5，容错好，C，Apache-2.0）。只处理：
+
+| 元素 | 处理 |
+| --- | --- |
+| `p`, `div`, `section` | 段落块 |
+| `h1`–`h6` | 标题块（字号 1.15–1.6 倍，粗体） |
+| `br` | 强制换行 |
+| `blockquote` | 左右缩进 |
+| `ul/ol/li` | 项目符号 / 序号 |
+| `hr` | 分隔线 |
+| `img` | 图片块；解析 `src`，相对路径按 `/api/books/{id}/image` 处理 |
+| `b/strong`, `i/em`, `u`, `sub/sup` | inline 样式 |
+| `a` | 保留文字，忽略链接 |
+| `ruby/rt` | 可选：注音 |
+| `table` | MVP 降级为纯文本（P2 再支持） |
+| `script/style/iframe` | 丢弃 |
+
+样式来源：
+
+1. 标签默认样式（内置表）。
+2. `style="..."` 里的 `font-weight`、`font-style`、`text-decoration`、`text-align`、`text-indent`、`margin`。
+3. 忽略 `class`/`id`/外部 CSS（服务端 `buildHtml` 已剥离 `<link>`）。
+
+实体：`&nbsp;`、`&amp;`、`&#x...;` 解码；UTF-8 校验；非法字节替换为 `U+FFFD`。
+
+### 4.4 断行与排版
+
+中文断行规则（简化但足够）：
+
+- 任意两个汉字之间可断。
+- 行首禁止：`，。、；：？！）》」』】〕…—·,.;:?!)]}` 等。
+- 行尾禁止：`（《「『【〔([{` 等。
+- 数字/英文单词整体不断；超长单词强制断。
+- 连续空格折叠；`&nbsp;` 不折叠。
+- 段落首行缩进 2em；标题不缩进。
+- 对齐：默认两端对齐；标点悬挂可选（P1）。
+- 行高：`font_size * line_height`，默认 1.8。
+- 上下边距：默认 40px；左右 20px（与 App 默认一致，6 寸可调 16）。
+
+英文字体度量用 FreeType 的 `advance`；中文按方形 advance。每个 glyph 缓存：
+
+```c
+typedef struct {
+    uint32_t codepoint;
+    int      font_id;
+    int      bitmap_w, bitmap_h;
+    int      bearing_x, bearing_y;
+    int      advance;
+    uint8_t *bitmap;   // 8bpp alpha
+} Glyph;
+```
+
+缓存上限：2048–4096 个 glyph；LRU 淘汰。字体文件用 `mmap`，避免整份读入。
+
+### 4.5 页面与进度
+
+- 章节加载后一次性排版（章节通常 5–50 页，内存可接受）。
+- `Page[]` 只存行号范围，不存位图。
+- `chapter_percent = current_page / max(1, total_pages) * 100`。
+- `progress_percent = (chapter_index + chapter_percent/100) / chapter_count * 100`（与 App 的 `updateGlobalPercent` 一致）。
+- 恢复：`chapter_index` + `chapter_percent` → `page = round(percent/100 * total_pages)`。
+- `scroll_top` 固定 0（App 也传 0）。
+- 进度上报节流：翻页后 3 秒或退出/休眠时。
+
+### 4.6 渲染与电子墨水
+
+- 画布：1072×1448，8bpp 灰度，约 1.5 MB。
+- 绘制：白底 → 文本/图片 → 输出到 framebuffer。
+- FBInk 初始化后，用 `fbink_print_raw_data()` 输出整屏或脏区；或用 `fbink_refresh()` 刷新。
+- 刷新策略（参考 KPW3 实测）：
+
+| 场景 | 波形 | 说明 |
+| --- | --- | --- |
+| 翻页 | A2（快） | 残影可接受 |
+| 每 8 页 | GC16 全刷 | 清残影 |
+| 打开菜单/目录 | GL16 局刷 + 必要时全刷 | 保证可读 |
+| 章节切换 | 全刷 | 清除上一章残影 |
+| 图片 | GC16 | 灰度层次 |
+| 输入/设置 | 局刷 | 避免闪烁 |
+
+- PW3 的 `MXCFB_SEND_UPDATE` 是 72 字节结构；直接 ioctl 时要匹配，否则 `EINVAL`。用 FBInk 可避开这个坑。
+- 夜间模式：不建议硬件反色（KPW3 支持有限）；用深灰底 + 浅灰字，减少残影。
+- 禁止：动画、渐变、阴影、圆角、实时模糊。
+
+### 4.7 输入
+
+- 扫描 `/dev/input/event*`，用 `EVIOCGBIT` 找带 `ABS_MT_POSITION_X` + `BTN_TOUCH` 的设备。
+- 支持 multitouch protocol B；单点即可满足 MVP。
+- 手势：
+  - 左侧 25% 点按：上一页
+  - 右侧 25% 点按：下一页
+  - 中间 50% 点按：菜单
+  - 左滑/右滑：翻页
+  - 长按：选中词（P2）
+  - 从顶部下滑：目录（P1）
+- 触摸坐标需要按 framebuffer rotation 变换；用 FBInk 的 state 或实测校准。
+- 按键：`KEY_POWER` 用于熄屏/唤醒（由系统处理）；`KEY_HOME`（如有）返回首页。
+
+### 4.8 网络与 API 适配
+
+libcurl easy 接口 + cJSON。所有请求带：
+
+```
+Authorization: Bearer <token>
+User-Agent: LightReader-Kindle/0.1
+Accept: application/json
+```
+
+接口封装：
+
+```c
+int api_login(const char *server, const char *user, const char *pass, char **token);
+int api_shelf(BookList *out);
+int api_latest(BookList *out, int offset, int limit);
+int api_detail(int book_id, Book *out);
+int api_toc(int book_id, Toc *out);              // 解析 SSE
+int api_chapter(int book_id, int idx, const char *href,
+                int start, int end, char **html);
+int api_progress_get(int book_id, Progress *out);
+int api_progress_put(int book_id, const Progress *p);
+int api_cover(int book_id, const char *dest);
+int api_image(int book_id, const char *path, const char *dest);
+int api_pdf(int book_id, const char *dest);      // Range 续传
+```
+
+注意：
+
+- `getToc` 用 `?stream=true`，返回 `data: {...}\n\n` 事件流；需要逐块解析，`type=progress/complete/error`。
+- 章节请求：
+  - `format=epub` 且 `href` 非空：`?href=<urlencoded>`
+  - 其他：`?start=<line>&end=<next_line>`；最后一章 `end=total_lines`。
+- 图片 URL：优先用章节 HTML 里的 `src`；若为相对路径，拼 `/api/books/{id}/image?path=...&token=...`。
+- 封面：`/api/books/{id}/cover?token=...`；缓存为 300×400 灰度。
+- HTTPS：内置 CA 或提供 `insecure=1` 配置；`lr.local` 在 Kindle 上可能无法解析，建议直接填 IP。
+- 超时：连接 10s，读 30s；失败重试 2 次。
+- 401：清除 token，进入登录引导。
+
+### 4.9 存储
+
+根目录：`/mnt/us/lightreader/`
+
+```
+config.ini
+state.db            SQLite：token、设置、进度队列、书签
+cache/
+  covers/<book_id>.raw
+  chapters/<book_id>/<idx>.html
+  images/<book_id>/<hash>.raw
+  pdf/<book_id>.pdf
+fonts/
+logs/
+```
+
+SQLite 表：
+
+```sql
+books(id INTEGER PRIMARY KEY, title, author, cover, format, mtime, last_read, progress);
+toc(book_id, idx, title, href, line);
+progress_queue(book_id, chapter_index, chapter_title, chapter_percent, progress_percent, scroll_top, updated_at);
+bookmarks(id, book_id, chapter_index, chapter_title, chapter_percent, text_preview, created_at);
+settings(key TEXT PRIMARY KEY, value TEXT);
+```
+
+缓存失效：TOC 的 `mtime` 变化时清空该书章节缓存。
+
+### 4.10 配置与登录
+
+MVP 不做屏幕键盘。首次使用通过 USB 编辑 `config.ini`：
+
+```ini
+[server]
+url = http://192.168.1.10:8000
+username = yourname
+password = yourpass
+insecure_tls = 0
+
+[reader]
+font_size = 22
+line_height = 1.8
+margin_h = 20
+margin_v = 40
+theme = e_ink
+```
+
+启动流程：
+
+1. 读配置；缺省则显示“请通过 USB 配置服务器”，并给出路径。
+2. `POST /api/auth/login`；成功后 token 存 SQLite。
+3. 拉书架；进入首页。
+4. 后续启动用 token 校验；失败再登录。
+
+P2 可选：屏幕键盘（QWERTY + 拼音？）或二维码配对（Kindle 无摄像头，不可行）。更现实的是“手机端生成配置二维码 → Kindle 浏览器打开配对页”？但浏览器路径不可靠。配置文件是最稳的。
+
+### 4.11 PDF
+
+- 下载：`GET /api/books/{id}/pdf_stream`，支持 Range；保存 `.part`，完成后重命名。
+- 渲染：MuPDF `fz_open_document` → `fz_load_page` → `fz_run_page` 到 1072×1448 的 pixmap（灰度）。
+- 页面缓存：当前页 ±1；翻页时释放远端页。
+- 缩放：适合宽度 / 适合页面 / 手动缩放；裁边（P1）。
+- 进度：`page / page_count * 100`，映射到 `chapter_index=0`、`chapter_percent`。
+- 内存：MuPDF 上下文 + 页面位图约 10–30 MB；在 512 MB 上可行，但要避免同时缓存多页大图。
+- 许可：MuPDF 是 **AGPLv3**；自用无碍，分发需开源或商业授权。可替换为 PDFium（BSD）但体积更大。
+
+### 4.12 电源与系统集成
+
+- 启动时：
+  ```
+  lipc-set-prop com.lab126.powerd preventScreenSaver 1
+  ```
+  防止阅读时弹出屏保。
+- 退出时恢复原值。
+- 空闲休眠：MVP 不做主动休眠；依赖系统电源键。唤醒后收到输入事件，重绘当前页。
+- 电量：`lipc-get-prop com.lab126.powerd status` 或 `/sys/class/power_supply/...`。
+- 时间：`time()` + 本地时区。
+- Wi-Fi：由系统管理；同步前检查 `lipc-get-prop com.lab126.wifid enable`。
+- 不要停止 `cvm`/`framework`：MVP 与原生系统共存，风险最低。
+- “开机直达”：P4 可选，用 upstart 任务或替换启动脚本；必须提供恢复方法。
+
+### 4.13 构建与工具链
+
+目标 ABI：`arm-kindlepw2-linux-gnueabi`（armv7，soft-float / armel，与 KPW3 系统 glibc 匹配）。
+
+已实现（仓库现状）：
+
+- 工具链来自 `koreader/koxtoolchain` 的预编译包 `kindlepw2.tar.zst`（2026.08），不是 `kindlehf`——后者用于固件 ≥ 5.16.3。
+- 开发机是 Windows，**不本地编译**；`.github/workflows/build.yml` 在 `ubuntu-24.04` 上跑：
+  1. `host` job：用本机 gcc 编一遍（快速暴露语法错误），并跑 `lightreader --version`。
+  2. `kindle` job：下载/缓存工具链 → CMake 交叉编译 → `file`/`readelf` 校验 → 打 KUAL 包 → 上传 artifact。
+- 工具链定位容错：解包后 `find` 出 `*-gcc` 所在目录加入 `PATH`，避免压缩包层级变化导致 CI 失败。
+
+`cmake/toolchain-kindlepw2.cmake` 关键内容：
+
+```cmake
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR arm)
+set(TOOLCHAIN_PREFIX "arm-kindlepw2-linux-gnueabi")
+set(CMAKE_C_COMPILER "${TOOLCHAIN_PREFIX}-gcc")
+set(CMAKE_C_FLAGS_INIT "-march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp")
+```
+
+编译选项：
+
+```
+-march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp
+-O2 -ffunction-sections -fdata-sections -Wl,--gc-sections
+```
+
+依赖策略：
+
+- 优先静态链接自有代码和小库（cJSON、gumbo、stb）。
+- FreeType/libcurl/OpenSSL/SQLite 可动态链接，随包携带 `.so`，用 `LD_LIBRARY_PATH` 指定。
+- 避免依赖 Kindle 系统里没有的新符号；用旧 glibc 工具链。
+- 产物体积目标：< 20 MB（不含字体/PDF 库）。
+
+宿主模拟器：
+
+- 计划中：`-DLR_PLATFORM=host` 输出 PPM/PNG，读取脚本化输入；用于排版/UI 回归测试。
+- 不依赖 FBInk/evdev；平台层用桩实现。
+- P0 阶段先用 `host` job 做编译自检，模拟器在 P1 排版引擎落地时补上。
+
+### 4.14 安装与启动（已实现）
+
+代码与数据分离，升级只替换代码目录：
+
+```
+/mnt/us/extensions/lightreader/     ← 代码，随版本替换
+├── config.xml                      KUAL 描述
+├── menu.json                       菜单项
+├── lightreader.sh                  启动器
+├── probe.sh                        P0 探针 + 屏幕显示
+├── showfile.sh                     用 eips 把文本画到屏上
+├── bin/lightreader
+├── lib/*.so                        （P1 起）
+└── assets/fonts/                   （P1 起）
+
+/mnt/us/lightreader/                ← 数据，升级不动
+├── config.ini
+├── state.db
+├── cache/
+├── logs/app.log  logs/probe.txt
+└── tmp/
+```
+
+启动器要点：
+
+- 用 `$(dirname "$0")` 定位自身，不依赖 KUAL 的 cwd。
+- `LD_LIBRARY_PATH`、`HOME`、`TMPDIR`、`LR_DATA`、`LR_ROOT` 全部指向数据目录。
+- 启动前 `lipc-set-prop com.lab126.powerd preventScreenSaver 1`，退出时恢复原值（`trap ... EXIT`）。
+- FAT 分区不保留执行位，脚本会 `chmod 755` 一次兜底。
+- 崩溃时用 `showfile.sh` 把日志尾部画到屏幕上——没有 SSH 也能看到原因。
+
+KUAL `menu.json`：
+
+```json
+{
+  "items": [
+    { "name": "启动轻阅读", "priority": 1, "action": "sh ./lightreader.sh", "status": "enabled" },
+    { "name": "设备探针（写入日志）", "priority": 2, "action": "sh ./probe.sh", "status": "enabled" },
+    { "name": "清空缓存", "priority": 3, "action": "sh -c 'rm -rf /mnt/us/lightreader/cache/* /mnt/us/lightreader/state.db'", "status": "enabled" }
+  ]
+}
+```
+
+P0 探针输出（KPW3 预期值）：
+
+```
+lightreader 0.1.0
+kernel: Linux 3.0.35-lab126 armv7l
+fb: 1072x1448, 8bpp, line_length=1088, id=mxc_epdc_fb
+fb: rotate=3, grayscale=16, smem_len=6782976
+input: /dev/input/event1 name="..." abs=1 mt=1
+input: /dev/input/event1 x=[0..1071] y=[0..1447]
+result: ok
+```
+
+调试：
+
+- 先跑「设备探针」，屏幕会直接显示结果；完整日志在 `logs/probe.txt`。
+- 需要交互调试时再装 USBNetwork + SSH。
+- `fbink -i` 可查看 framebuffer 信息（若已随 KOReader 装上）。
+- 日志一律写文件：KUAL 启动的进程 stdout 会阻塞。
+
+---
+
+## 5. UI 设计（原生版）
+
+### 5.1 首页
+
+```
+┌──────────────────────────────────┐
+│ 轻阅读                  12:34 82%│
+├──────────────────────────────────┤
+│ 继续阅读                          │
+│ ┌──────┐  书名                    │
+│ │ 封面 │  第 12 章 · 36%          │
+│ └──────┘  ▓▓▓▓▓▓░░░░░░            │
+│                                  │
+│ 书架                              │
+│ ┌──────┐ ┌──────┐ ┌──────┐       │
+│ │      │ │      │ │      │       │
+│ └──────┘ └──────┘ └──────┘       │
+│  书名     书名     书名           │
+├──────────────────────────────────┤
+│   书架        书库        我的    │
+└──────────────────────────────────┘
+```
+
+### 5.2 阅读页
+
+```
+┌──────────────────────────────────┐
+│ 书名                    第二章 12%│
+│                                  │
+│     正文第一段…………………………      │
+│     …………………………………………          │
+│                                  │
+│ 12/326                   20:15 78%│
+└──────────────────────────────────┘
+```
+
+### 5.3 菜单
+
+底部抽屉：目录 / 进度 / 排版 / 主题 / 书签 / 同步 / 设置。
+
+### 5.4 视觉规范
+
+- 只使用黑白灰；1px 边框；无圆角/阴影/动画。
+- 正文默认：字号 22、行高 1.8、左右 20、上下 40、两端对齐。
+- 主题：墨白、米黄、羊皮纸、护眼绿、夜间（5 套足够）。
+- 图标：24×24 线性，2px 描边。
+- 点击区 ≥ 48px。
+
+### 5.5 关键界面状态
+
+- 首次启动：配置引导（显示 `config.ini` 路径与示例）。
+- 登录失败：错误码 + “重试” + “查看日志”。
+- 书架为空：一句话 + “刷新”。
+- 章节加载：静态文字 + 细进度条（不用旋转动画）。
+- 网络失败：已缓存章节可继续读；顶部提示“离线”。
+
+---
+
+## 6. 里程碑（按 1 人、业余时间估算）
+
+### P0 · 骨架与可行性（1–2 周）
+
+- CMake + 工具链 + 交叉编译 Hello World 上机
+- FBInk 初始化、清屏、显示文字、局部刷新
+- evdev 读取触摸，打印坐标
+- 配置文件、日志、SQLite 打开
+
+**验收**：KPW3 上运行，点击屏幕有坐标日志，屏幕能局部刷新。
+
+### P1 · 阅读闭环（3–4 周）
+
+- 登录、书架列表、详情
+- TOC（SSE）、章节 HTML 拉取
+- HTML → Block → Line → Page
+- 中文断行、字号/行距/边距
+- 翻页、进度恢复/保存
+- 缓存章节、离线阅读
+
+**验收**：不依赖手机，从书架打开一本书，连续阅读 30 分钟，退出重进回到原页；App 端能看到相同进度。
+
+### P2 · 体验完善（3–4 周）
+
+- 书库/搜索/文件夹
+- 封面、图片、目录抽屉
+- 主题、排版设置、状态栏
+- 书签；笔记/划线（P2 后半）
+- 刷新策略调优、残影处理
+- 错误恢复、下载管理
+
+**验收**：日常使用无需 KOReader；连续翻页残影可接受；图片书可读。
+
+### P3 · PDF 与增强（3–4 周）
+
+- PDF 下载/续传、MuPDF 渲染、缩放/裁边
+- 阅读统计（本地）
+- 服务端笔记同步
+- 可选：开机直达、KPM 打包
+
+**验收**：50 MB PDF 可打开、翻页 < 1.5 s；休眠唤醒正常。
+
+### P4 · 可选“接管系统”（风险项）
+
+- upstart 自启、隐藏原厂首页、恢复脚本
+- OTA 屏蔽
+- 安装包/升级机制
+
+**验收**：开机 10 秒内进入轻阅读；可一键恢复原系统。
+
+总工期：**2.5–4 个月**（业余），其中 P1 是关键路径。
+
+---
+
+## 7. 风险与对策
+
+| 风险 | 影响 | 对策 |
+| --- | --- | --- |
+| 章节 HTML 结构未知 | 解析/排版错乱 | 先抓 3 本书样本（EPUB/TXT/图片书），做 golden test |
+| 旧工具链/glibc | 二进制无法启动 | 用 kindlepw2 工具链；先跑 Hello World 验证 ABI |
+| 512 MB 内存 | PDF/大章节 OOM | 限制缓存；逐页渲染；监控 RSS |
+| 单核 CPU | 翻页慢 | 预排版当前章；避免重复布局；A2 刷新 |
+| 触摸坐标/旋转 | 点击错位 | 用 FBInk state + 校准配置；打印原始坐标 |
+| 屏保/休眠 | 阅读中被系统打断 | `preventScreenSaver`；监听唤醒重绘 |
+| 无键盘 | 登录/搜索难 | MVP 用配置文件；P2 再做键盘 |
+| 服务端不可改 | 无法 OPDS/原文件 | 适配章节 HTML + pdf_stream；缓存章节 |
+| 版权/许可 | 分发受限 | FBInk GPLv3、MuPDF AGPLv3；自用或开源 |
+| 字体授权 | 不能随意分发 | 思源/霞鹜按许可证；保留 LICENSE |
+
+---
+
+## 8. 已确认 / 仍待确认
+
+已确认（2026-12-13）：
+
+1. **机型**：Kindle Paperwhite 3（KPW3，第 7 代），1072×1448，512 MB RAM，固件 5.16.2.1.1。
+2. **构建环境**：只有 Windows，编译交给 GitHub Actions（`kindlepw2` 工具链）。
+3. **MVP 优先级**：文字章节 + 进度同步优先；PDF 放 P3。
+4. **接管程度**：先与原生系统共存（KUAL 启动），P4 再讨论开机直达。
+
+仍待确认：
+
+1. **越狱/KUAL 状态**：是否已越狱并装好 KUAL？没越狱则连 P0 都无法上机验证。
+2. **样本**：一本书的 `/toc`、一章 `/chapter` 返回（脱敏）+ 一张 App 阅读页截图。这决定 HTML 解析器的第一版。
+3. **P0 探针结果**：`logs/probe.txt` 的实际内容（framebuffer 是否 1072×1448/8bpp、触摸设备编号）。
+
+---
+
+## 附录 A：现有 API 适配表
+
+| 接口 | 用途 | 备注 |
+| --- | --- | --- |
+| `POST /api/auth/login` | 登录 | `{username,password}` → `{token,user}` |
+| `GET /api/auth/verify` | 启动校验 | 401 重新登录 |
+| `GET /api/books?in_bookshelf=1&limit=1000` | 书架 | `BookItem[]` |
+| `GET /api/books?latest=1&limit=&offset=` | 最近 | 分页 |
+| `GET /api/books/{id}/detail` | 详情 | `BookItem` |
+| `GET /api/books/{id}/toc?stream=true` | 目录 | SSE：progress/complete/error |
+| `GET /api/books/{id}/chapter/{i}` | 章节 | `{content}` HTML |
+| `GET /api/books/{id}/image?path=` | 章节图片 | `token` 查询参数 |
+| `GET /api/books/{id}/pdf_stream` | PDF | Range |
+| `GET /api/books/{id}/progress` | 读进度 | `BookProgress` |
+| `PUT /api/books/{id}/progress` | 写进度 | 见下 |
+| `GET /api/books/{id}/bookmarks` | 书签 | P2 |
+| `POST /api/books/{id}/bookmarks` | 加书签 | P2 |
+| `GET /api/notes/{bookId}` | 笔记 | P2 |
+| `GET /api/books/{id}/cover` | 封面 | `token` |
+| `GET /api/preferences/reader/settings/mobile` | 默认排版 | 可选 |
+| `POST /api/ai/explain` | AI 释义 | 可选，不推荐 MVP |
+
+进度请求体（与 App 一致）：
+
+```json
+{
+  "chapter_index": 12,
+  "chapter_title": "第二章",
+  "chapter_percent": 36.5,
+  "progress_percent": 12.3,
+  "scroll_top": 0
+}
+```
+
+## 附录 B：章节 HTML 解析清单
+
+- [ ] `<p>` / `<div>` 段落
+- [ ] `<br>` 换行
+- [ ] `<h1>`–`<h6>` 标题
+- [ ] `<b>/<strong>` 粗体
+- [ ] `<i>/<em>` 斜体
+- [ ] `<u>` 下划线
+- [ ] `<blockquote>` 缩进
+- [ ] `<ul>/<ol>/<li>` 列表
+- [ ] `<hr>` 分隔线
+- [ ] `<img src>` 图片（含相对路径）
+- [ ] `style="text-align/text-indent/font-size/font-weight"`
+- [ ] HTML 实体
+- [ ] 非法/未知标签降级
+- [ ] 超长章节分段加载
+
+## 附录 C：开机直达（P4）思路
+
+1. 保留 KUAL 与 SSH，确保可恢复。
+2. 新增 `/etc/init/lightreader.conf`：
+   ```
+   start on started framework
+   respawn
+   exec /mnt/us/lightreader/lightreader.sh
+   ```
+3. 或在原厂启动脚本末尾追加（先备份）。
+4. 提供 `uninstall.sh` / 恢复镜像说明。
+5. 不要修改引导分区；不要停 `cvm`（除非确认电源/Wi-Fi 管理方案）。
+
+> 注意：KPW3 系统分区只剩几十 MB，且固件已停更；任何 rootfs 修改都要先备份。

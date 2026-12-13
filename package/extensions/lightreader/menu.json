@@ -1,0 +1,22 @@
+{
+  "items": [
+    {
+      "name": "启动轻阅读",
+      "priority": 1,
+      "action": "sh ./lightreader.sh",
+      "status": "enabled"
+    },
+    {
+      "name": "设备探针（写入日志）",
+      "priority": 2,
+      "action": "sh ./probe.sh",
+      "status": "enabled"
+    },
+    {
+      "name": "清空缓存",
+      "priority": 3,
+      "action": "sh -c 'rm -rf /mnt/us/lightreader/cache/* /mnt/us/lightreader/state.db'",
+      "status": "enabled"
+    }
+  ]
+}

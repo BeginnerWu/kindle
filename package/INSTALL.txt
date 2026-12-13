@@ -1,0 +1,64 @@
+lightreader 0.1.0 - P0 bring-up build (KUAL)
+============================================
+
+Tested target: Kindle Paperwhite 3 (KPW3, 7th gen), armel, firmware 5.16.2.1.1
+Requires: jailbreak + KUAL. Nothing here touches the system partition.
+
+
+1. COPY TO THE KINDLE
+---------------------
+Extract this archive to /mnt/us (the USB drive "Kindle"), so that you end up
+with:
+
+    /mnt/us/extensions/lightreader/config.xml
+    /mnt/us/extensions/lightreader/menu.json
+    /mnt/us/extensions/lightreader/lightreader.sh
+    /mnt/us/extensions/lightreader/probe.sh
+    /mnt/us/extensions/lightreader/showfile.sh
+    /mnt/us/extensions/lightreader/bin/lightreader
+    /mnt/us/extensions/lightreader/assets/
+
+Note: the tar.gz keeps the "extensions/" prefix on purpose.
+
+
+2. CONFIGURE
+------------
+    mkdir /mnt/us/lightreader
+    cp /mnt/us/extensions/lightreader/config.ini.example ^
+       /mnt/us/lightreader/config.ini
+
+Edit config.ini over USB and fill in [server] url/username/password.
+Use the LAN IP of the server, not "lr.local".
+
+
+3. RUN
+------
+KUAL -> 轻阅读 -> "设备探针（写入日志）"
+  Runs the probe, writes /mnt/us/lightreader/logs/probe.txt and paints the first
+  lines of it on the screen.
+
+KUAL -> 轻阅读 -> "启动轻阅读"
+  Runs the launcher (lightreader.sh). In 0.1.0 the binary is still the probe, so
+  the screen will not change; check /mnt/us/lightreader/logs/app.log.
+
+
+4. WHAT TO CHECK
+----------------
+probe.txt should contain something like:
+
+    lightreader 0.1.0
+    kernel: Linux 3.0.35-lab126 armv7l
+    fb: 1072x1448, 8bpp, line_length=1088, id=mxc_epdc_fb
+    fb: rotate=3, grayscale=16, smem_len=6782976
+    input: /dev/input/event1 name="..." abs=1 mt=1
+    input: /dev/input/event1 x=[0..1071] y=[0..1447]
+    result: ok
+
+If the framebuffer probe fails, the binary is either not running as root or the
+ABI is wrong (rebuild with the kindlepw2 toolchain, soft-float).
+
+
+5. UNINSTALL
+------------
+Delete /mnt/us/extensions/lightreader and /mnt/us/lightreader. Nothing else is
+modified.

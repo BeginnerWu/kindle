@@ -1,0 +1,40 @@
+# lightreader config
+#
+# Copy to /mnt/us/lightreader/config.ini and edit over USB (or with scp).
+# The reader never needs an on-screen keyboard for the MVP: everything the app
+# needs at first start is here.
+
+[server]
+; Base URL of your 轻阅读 server. Use the LAN IP, not "lr.local":
+; the Kindle's resolver may not know that name.
+url = http://192.168.1.10:8000
+username =
+password =
+; 1 = skip TLS certificate checks (self-signed HTTPS)
+insecure_tls = 0
+; seconds
+connect_timeout = 10
+read_timeout = 30
+
+[reader]
+; Matches the app defaults where it matters on a 6" screen.
+font_size = 22
+line_height = 1.8
+margin_h = 20
+margin_v = 40
+; left | justify
+align = justify
+; theme name, see docs/native-design.md
+theme = e_ink
+; pages between full (GC16) refreshes; 0 disables
+full_refresh_every = 8
+
+[device]
+; leave empty to auto-detect the touch device
+touch_device =
+; 0 = normal, 1 = rotate 180 (some units report mirrored axes)
+flip_touch = 0
+
+[sync]
+; seconds of idle after a page turn before the progress is pushed
+progress_debounce = 3
