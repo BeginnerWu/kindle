@@ -179,6 +179,11 @@ result: ok
 
 ### 3.2 P1.0：本地文本阅读
 
+> 升级提示：`config.ini` 只生成一次，不会被新包覆盖。若你已运行过旧版本，
+> 把 `/mnt/us/lightreader/config.ini` 里 `[reader]` 的 `font_size`、`line_height`、
+> `margin_h`、`margin_v` 改成 32 / 1.65 / 56 / 52（或删掉整个文件让它按新默认重建，
+> 服务器账号信息会一起丢）。
+
 先跑「字体列表」，屏幕（以及 `/mnt/us/lightreader/logs/fonts.txt`）第一行应当是：
 
 ```
@@ -186,23 +191,25 @@ pick: wqy-microhei.ttc
 ```
 
 下面的 `font:` 行给出每个候选的真实能力，`cjk=1` 表示**真的能栅格化**中文，
-`(otf/cff)` 表示有该字码但轮廓是 CFF、stb_truetype 画不出来：
+`(unrenderable)` 表示有该字码但画不出位图：
 
 ```
 font: wqy-microhei.ttc 5056k latin=1 cjk=1
-font: CJKFont.ttf 12000k latin=1 cjk=0 (otf/cff)
+font: CJKFont.otf 12000k latin=1 cjk=0 (unrenderable)
 dir: /usr/java/lib/fonts yes
 ```
 
 若 `pick: none`，说明连内置字体都没找到（包没解全，或 `assets/fonts/` 被误删）；
-重新解压安装包即可。想换字体就放一个中文 `.ttf`/`.ttc` 到 `/mnt/us/lightreader/fonts/`，
-它会被优先选中；也可以在 `config.ini` 里用 `font = 完整路径` 指定。
+重新解压安装包即可。想换字体就放一个中文 `.ttf`/`.ttc`/`.otf` 到 `/mnt/us/lightreader/fonts/`，
+它会被优先选中；也可以在 `config.ini` 里用 `font = 完整路径` 指定。固件自带的中文面
+如果排在候选 48 个之后（真机第一轮就是这样漏掉的），现在会把整个目录扫完再找。
 
 再跑「打开阅读器（本地文本）」，应当看到 `sample.txt` 的中文样张：
 
 | 检查项 | 期望 | 不符合时 |
 | --- | --- | --- |
 | 文字出现 | 中文正常、没有方框（缺字） | 字体问题，看 `fonts.txt` |
+| 字号 | 一行约 30 字，不太挤也不太松 | 调 `config.ini` 的 `font_size`/`margin_h` |
 | 首屏速度 | 第一页略慢（逐字栅格化并缓存），之后翻页更快 | 属正常；若每页都慢请看 `app.log` |
 | 断行 | 行末对齐（段末一行除外），行首不出现 `。，、）」` | 把该页截图/拍照发我 |
 | 翻页 | 点右侧 60% 前进、左侧 40% 后退，响应 < 1 秒 | 看 `app.log` 里的 `touch:` 行 |
@@ -213,7 +220,7 @@ dir: /usr/java/lib/fonts yes
 
 ```
 fb: 1072x1448 8bpp line_length=1088 id=mxc_epdc_fb
-reader: font=/mnt/us/extensions/lightreader/assets/fonts/wqy-microhei.ttc size=22
+reader: font=/mnt/us/extensions/lightreader/assets/fonts/wqy-microhei.ttc size=32
 reader: text=/mnt/us/lightreader/sample.txt (3943 bytes)
 reader: 96 lines, 4 pages, 25 lines/page
 ```

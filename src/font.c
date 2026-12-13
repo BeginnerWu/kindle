@@ -269,7 +269,7 @@ int lr_font_can_render(lr_font *f, uint32_t cp)
     bm = stbtt_GetCodepointBitmap(&f->info, f->scale, f->scale, (int)cp, &w, &h,
                                   &x0, &y0);
     if (!bm) {
-        return 0; /* CFF outlines: valid index, nothing to rasterise */
+        return 0; /* broken/absent outline table: index but no bitmap */
     }
     stbtt_FreeBitmap(bm, NULL);
     return w > 0 && h > 0;
@@ -277,7 +277,12 @@ int lr_font_can_render(lr_font *f, uint32_t cp)
 
 /* ---- font discovery --------------------------------------------------- */
 
-#define LR_MAX_CAND 48
+/* Big enough for the firmware's whole font directory: the first device run
+ * showed the list being cut at 48 candidates, which hid every face whose name
+ * sorts after "Kindle". */
+#define LR_MAX_CAND 192
+/* Directory levels below each root: /usr/java/lib/fonts/<locale>/<face>.otf. */
+#define LR_SCAN_DEPTH 2
 
 typedef struct {
     char path[512];
@@ -302,11 +307,14 @@ static int is_font_name(const char *name)
     for (i = 0; ext[i]; i++) {
         ext[i] = (char)tolower((unsigned char)ext[i]);
     }
-    /* stb_truetype reads TrueType outlines only: .otf (CFF) is out. */
-    return strcmp(ext, "ttf") == 0 || strcmp(ext, "ttc") == 0;
+    /* stb_truetype decodes both TrueType (glyf) and CFF/Type2 (.otf), so both
+     * are worth scanning; whether a face can actually be rasterised is checked
+     * by lr_font_can_render(), not by the extension. */
+    return strcmp(ext, "ttf") == 0 || strcmp(ext, "ttc") == 0 ||
+           strcmp(ext, "otf") == 0 || strcmp(ext, "otc") == 0;
 }
 
-static int scan_dir(const char *dir, font_cand *list, int count)
+static int scan_dir(const char *dir, font_cand *list, int count, int depth)
 {
     DIR *d;
     struct dirent *de;
@@ -319,15 +327,25 @@ static int scan_dir(const char *dir, font_cand *list, int count)
     while ((de = readdir(d)) != NULL && count + added < LR_MAX_CAND) {
         font_cand *c;
         struct stat st;
+        char path[512];
 
-        if (de->d_name[0] == '.' || !is_font_name(de->d_name)) {
+        if (de->d_name[0] == '.') {
+            continue;
+        }
+        snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+
+        if (!is_font_name(de->d_name)) {
+            /* d_type is DT_UNKNOWN on the FAT data partition, so stat. */
+            if (depth > 0 && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+                added += scan_dir(path, list, count + added, depth - 1);
+            }
+            continue;
+        }
+        if (stat(path, &st) != 0 || st.st_size < 1024) {
             continue;
         }
         c = &list[count + added];
-        snprintf(c->path, sizeof(c->path), "%s/%s", dir, de->d_name);
-        if (stat(c->path, &st) != 0 || st.st_size < 1024) {
-            continue;
-        }
+        snprintf(c->path, sizeof(c->path), "%s", path);
         c->size = (int)st.st_size;
         added++;
     }
@@ -341,7 +359,6 @@ static const char *const kFontDirs[] = {
     "/mnt/us/extensions/lightreader/assets/fonts",
     "/usr/java/lib/fonts",
     "/usr/share/fonts",
-    "/usr/share/fonts/truetype",
     "/usr/local/share/fonts",
 };
 
@@ -351,7 +368,7 @@ static int collect_fonts(font_cand *list)
     int count = 0;
 
     for (i = 0; i < sizeof(kFontDirs) / sizeof(kFontDirs[0]); i++) {
-        count += scan_dir(kFontDirs[i], list, count);
+        count += scan_dir(kFontDirs[i], list, count, LR_SCAN_DEPTH);
     }
     return count;
 }
@@ -441,18 +458,18 @@ void lr_font_list(void)
         lr_font *f = lr_font_open(list[i].path, 16);
         int latin = 0;
         int cjk = 0;
-        int otf = 0;
+        int broken = 0;
 
         if (f) {
             latin = lr_font_can_render(f, 'A');
             cjk = lr_font_can_render(f, 0x4E2D);
-            /* Has the glyph but cannot draw it: CFF/OTF outlines. */
-            otf = lr_font_has(f, 0x4E2D) && !cjk;
+            /* Has the codepoint but produces no bitmap. */
+            broken = lr_font_has(f, 0x4E2D) && !cjk;
             lr_font_close(f);
         }
         printf("font: %s %dk latin=%d cjk=%d%s\n",
                slash ? slash + 1 : list[i].path, list[i].size / 1024, latin, cjk,
-               otf ? " (otf/cff)" : "");
+               broken ? " (unrenderable)" : "");
     }
     if (count == 0) {
         printf("font: nothing found in the font dirs\n");

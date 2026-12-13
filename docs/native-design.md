@@ -19,21 +19,22 @@ P0 已在真机（KPW3 / 5.16.2.1.1）验证通过：framebuffer 为 `1072x1448,
 | 原设计 | 实际实现 | 原因 |
 | --- | --- | --- |
 | FBInk 负责刷新 | 直接 `/dev/fb0` + `MXCFB_SEND_UPDATE`（`src/fb.c`） | 少一个 GPLv3 依赖；PW3 的 ioctl 结构已确认可用 |
-| FreeType 光栅化 | `stb_truetype.h` 单头文件（`src/font.c`） | 不需要交叉编译第三方库，CJK 在 22px 下质量够用 |
+| FreeType 光栅化 | `stb_truetype.h` 单头文件（`src/font.c`） | 不需要交叉编译第三方库，CJK 在 28–34px 下质量够用 |
 | 运行期依赖 `.so`（freetype/curl/sqlite） | **单文件静态依赖仅 libc + libm** | `readelf` 只需校验 soft-float，无 `LD_LIBRARY_PATH` 问题 |
 | Gumbo 解析 HTML | 自写 HTML 子集解析（P1.1，`src/html.c`） | 服务端 HTML 由其自身生成，标签集可控 |
 | SQLite 存进度 | 先 JSON/ini 落盘（`/mnt/us/lightreader/state.*`） | 单机单用户，不需要数据库 |
 
-字体策略（2026-12-13 修正）：**必须内置一个中文字体**。真机验证时发现，出厂
-固件里能用的中文面是 OTF/CFF 轮廓，stb_truetype 只能读 TrueType `glyf`，于是
-整本书渲染成方框。现在包内带一份 文泉驿微米黑（`wqy-microhei.ttc`，5 MB，
-Apache-2.0，见 `package/fonts/`），启动时按
+字体策略（2026-12-14 修正）：**内置一份中文字体，同时把发现逻辑修对**。真机第一轮
+满屏方框，原因不是“CFF 画不出来”（stb_truetype 1.13 起就能解 Type2/CFF 轮廓），
+而是当时只扫 `.ttf/.ttc`、候选上限 48 个，`/usr/java/lib/fonts` 里按字母序排在
+`Kindle_*` 之后的中文面根本没被看到，最后回退到了西文字体。现在包内带一份
+文泉驿微米黑（`wqy-microhei.ttc`，5 MB，Apache-2.0，见 `package/fonts/`），并且：
 
-`/mnt/us/lightreader/fonts` → `/mnt/us/fonts` → `assets/fonts` → `/usr/java/lib/fonts`
-
-顺序扫描 `.ttf/.ttc`，并且不再只看“有没有这个字码”，而是真的去栅格化 `中` 和 `文`
-（`lr_font_can_render`）：有索引但画不出来的 CFF 字体会被识别并跳过；
-若一个能画的都没有，阅读器不再画方框，而是显示 “No Chinese font” 提示。
+- 扫描 `.ttf/.ttc/.otf/.otc`，候选上限 192，每个根目录向下 2 层（`.otf` 常在子目录）；
+- 顺序：`/mnt/us/lightreader/fonts` → `/mnt/us/fonts` → `assets/fonts`（内置）→
+  `/usr/java/lib/fonts` → `/usr/share/fonts`；
+- 判定用 `lr_font_can_render`（真的栅格化一次 `中`/`文`），不只查 cmap；
+- 若一个能画的都没有，阅读器显示 “No Chinese font” 提示，而不是满屏方框。
 
 ---
 
@@ -295,8 +296,8 @@ Page → 绘制当前页（只画可见行）
 - 连续空格折叠；`&nbsp;` 不折叠。
 - 段落首行缩进 2em；标题不缩进。
 - 对齐：默认两端对齐；标点悬挂可选（P1）。
-- 行高：`font_size * line_height`，默认 1.8。
-- 上下边距：默认 40px；左右 20px（与 App 默认一致，6 寸可调 16）。
+- 行高：`font_size * line_height`，默认 1.65。
+- 上下边距：默认 52px；左右 56px（真机第一轮 22px/20px 时一行 46 字，太挤）。
 
 英文字体度量用 FreeType 的 `advance`；中文按方形 advance。每个 glyph 缓存：
 
@@ -436,10 +437,10 @@ password = yourpass
 insecure_tls = 0
 
 [reader]
-font_size = 22
-line_height = 1.8
-margin_h = 20
-margin_v = 40
+font_size = 32
+line_height = 1.65
+margin_h = 56
+margin_v = 52
 theme = e_ink
 ```
 
@@ -626,7 +627,7 @@ result: ok
 ### 5.4 视觉规范
 
 - 只使用黑白灰；1px 边框；无圆角/阴影/动画。
-- 正文默认：字号 22、行高 1.8、左右 20、上下 40、两端对齐。
+- 正文默认：字号 32、行高 1.65、左右 56、上下 52、两端对齐（一行约 30 字）。
 - 主题：墨白、米黄、羊皮纸、护眼绿、夜间（5 套足够）。
 - 图标：24×24 线性，2px 描边。
 - 点击区 ≥ 48px。

@@ -17,11 +17,12 @@ connect_timeout = 10
 read_timeout = 30
 
 [reader]
-; Matches the app defaults where it matters on a 6" screen.
-font_size = 22
-line_height = 1.8
-margin_h = 20
-margin_v = 40
+; Tuned on a 1072 px wide KPW3: 32 px ~ 7.7 pt, gives ~30 characters a line.
+; Lower font_size or raise the margins to fit more, raise it to read larger.
+font_size = 32
+line_height = 1.65
+margin_h = 56
+margin_v = 52
 ; left | justify
 align = justify
 ; theme name, see docs/native-design.md

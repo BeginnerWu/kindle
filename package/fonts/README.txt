@@ -1,9 +1,10 @@
 WenQuanYi Micro Hei / 文泉驿微米黑
 ==================================
 
-wqy-microhei.ttc ships with lightreader so that Chinese text has a real face on
-a stock Kindle, whose own CJK font is OTF/CFF and therefore unusable by the
-bundled rasteriser (stb_truetype reads TrueType 'glyf' outlines only).
+wqy-microhei.ttc ships with lightreader so that Chinese text always has a face
+on a stock Kindle: its own CJK face is not reliably found by a third-party app,
+and the first device build fell back to a Latin font and drew every character as
+a box. stb_truetype does handle CFF/OTF outlines, it just never saw the file.
 
 License: Apache License 2.0 (the upstream project offers a choice of
 Apache-2.0 or GPL-3+ with font exception; lightreader uses Apache-2.0).
@@ -29,10 +30,11 @@ The Apache-2.0 text is at https://www.apache.org/licenses/LICENSE-2.0
 
 Usage in lightreader: the reader scans, in order,
 
-  /mnt/us/lightreader/fonts          (drop your own .ttf/.ttc here)
+  /mnt/us/lightreader/fonts          (drop your own .ttf/.ttc/.otf here)
   /mnt/us/fonts
   /mnt/us/extensions/lightreader/assets/fonts   (this font)
   /usr/java/lib/fonts               (firmware)
+  /usr/share/fonts
 
 and picks the first face that can actually rasterise both 中 and 文. Setting
 `font = /mnt/us/lightreader/fonts/whatever.ttf` in config.ini overrides it.

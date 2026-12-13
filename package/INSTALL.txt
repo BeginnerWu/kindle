@@ -30,10 +30,11 @@ Note: the tar.gz keeps the "extensions/" prefix on purpose.
 Overwriting an existing install is safe. Your data stays in /mnt/us/lightreader
 and is never touched by an upgrade.
 
-The bundled TTC (文泉驿微米黑, Apache-2.0) exists because a stock Kindle's own
-CJK face is OTF/CFF and the built-in rasteriser only reads TrueType outlines.
-To read with another face, drop a .ttf/.ttc into /mnt/us/lightreader/fonts -
-that directory is searched before the bundled one.
+The bundled TTC (文泉驿微米黑, Apache-2.0) is there because a stock Kindle does
+not reliably expose its Chinese face to a third-party app: the scan sees the
+Amazon/Bookerly families and, before this build, stopped after 48 candidates.
+To read with another face, drop a .ttf/.ttc/.otf into /mnt/us/lightreader/fonts
+- that directory is searched before the bundled one.
 
 
 2. CONFIGURE (optional for this build)
@@ -42,20 +43,22 @@ On first launch the app copies sample.txt and config.ini.example into
 /mnt/us/lightreader/ if they are not there yet. Edit that config.ini over USB:
 
     [reader]
-    font_size = 22
-    line_height = 1.8
-    margin_h = 20
-    margin_v = 40
+    font_size = 32
+    line_height = 1.65
+    margin_h = 56
+    margin_v = 52
     full_refresh_every = 8
-    ; empty = auto-pick a CJK TrueType face
+    ; empty = auto-pick a CJK face
     font =
     text_file = sample.txt
 
-A stock Kindle's Chinese font is OTF/CFF, which stb_truetype cannot draw, so
-one TrueType face is bundled and chosen automatically when nothing better is
-present. The search order is /mnt/us/lightreader/fonts, /mnt/us/fonts,
-assets/fonts, /usr/java/lib/fonts: drop your own .ttf/.ttc in the first (or set
-`font =` to its full path) to read with a different face. Only .ttf/.ttc work.
+A stock Kindle does not reliably expose its Chinese face to a third-party app:
+the scan sees Amazon Ember, Bookerly and friends, and earlier builds gave up
+after 48 candidates. One Chinese face (WenQuanYi Micro Hei) is bundled and used
+unless you provide a better one. Search order: /mnt/us/lightreader/fonts,
+/mnt/us/fonts, assets/fonts, /usr/java/lib/fonts, /usr/share/fonts. Drop your own
+.ttf/.ttc/.otf in the first directory (or set `font =` to its full path) to read
+with a different face.
 
 [server] url/username/password are read but unused until 0.3.0.
 
@@ -63,8 +66,8 @@ assets/fonts, /usr/java/lib/fonts: drop your own .ttf/.ttc in the first (or set
 3. RUN
 ------
 KUAL -> 轻阅读 -> "字体列表（写入日志）"
-  Lists TrueType candidates in /usr/java/lib/fonts and /mnt/us/lightreader/fonts,
-  and which one the app would pick. Writes logs/fonts.txt and shows it.
+  Lists font candidates in the searched directories and which one the app would
+  pick. Writes logs/fonts.txt and shows it.
 
 KUAL -> 轻阅读 -> "打开阅读器（本地文本）"
   Draws sample.txt. Tap the right 60% to go forward, the left 40% to go back,
@@ -91,9 +94,9 @@ If the screen stays white, plug the Kindle in and read
 
 If the reader shows "No Chinese font" instead of text, the bundled face did not
 survive the copy (or `font =` in config.ini points at something unusable). Copy
-any CJK .ttf/.ttc to /mnt/us/lightreader/fonts/ and relaunch; if it still
+any CJK .ttf/.ttc/.otf to /mnt/us/lightreader/fonts/ and relaunch; if it still
 complains, logs/fonts.txt lists every candidate with latin=/cjk= flags, and
-"(otf/cff)" marks faces whose outlines cannot be rasterised.
+"(unrenderable)" marks a face that has the codepoint but produces no bitmap.
 
 Note that the first page of Chinese text is slower than the rest: glyph bitmaps
 are rasterised on demand and then cached, and the cache dies with the process.

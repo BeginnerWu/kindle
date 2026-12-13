@@ -38,18 +38,18 @@ int lr_font_bitmap(lr_font *f, uint32_t cp, lr_bitmap *out);
 /* 1 when the font actually has a glyph for cp (not .notdef). */
 int lr_font_has(lr_font *f, uint32_t cp);
 
-/* 1 when cp can be *rasterised*: the font has the glyph and its outlines are
- * TrueType (glyf). A CFF/OTF face reports the glyph index but stb_truetype
- * cannot draw it, and 中 then comes out as a blank or a box. */
+/* 1 when cp can be *rasterised*: the font has the glyph and a bitmap comes
+ * out. Trusting the cmap alone is not enough - a face with a broken or absent
+ * outline table still reports an index, and drawing it gives boxes. */
 int lr_font_can_render(lr_font *f, uint32_t cp);
 
-/* Picks a usable TrueType font: `explicit_path` when it loads, otherwise the
- * best candidate from the usual Kindle locations. Fills out/cap and returns 1
- * on success. need_cjk requires a face that can render 中 and 文 - a font
- * without them is useless to a Chinese reader, so it is not a fallback.
+/* Picks a usable font: `explicit_path` when it loads, otherwise the best
+ * candidate from the usual Kindle locations. Fills out/cap and returns 1 on
+ * success. need_cjk requires a face that can render 中 和 文 - a font without
+ * them is useless to a Chinese reader, so it is not used as a fallback.
  *
- * The app bundles one font (see assets/fonts); the firmware's own CJK face is
- * often OTF/CFF, which stb_truetype cannot rasterise. */
+ * One font ships with the app (assets/fonts) because a stock Kindle keeps its
+ * Chinese face in .otf form or outside the scanned directories. */
 int lr_font_find(const char *explicit_path, int need_cjk, char *out,
                  size_t cap);
 /* Debug dump of every font candidate, for `lightreader --fonts`. */

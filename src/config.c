@@ -39,10 +39,13 @@ void lr_config_defaults(lr_config *c)
     c->connect_timeout = 10;
     c->read_timeout = 30;
 
-    c->font_size = 22;
-    c->line_height = 1.8f;
-    c->margin_h = 20;
-    c->margin_v = 40;
+    /* Tuned on a 1072 px wide KPW3: 32 px is about 7.7 pt, and the 56 px
+     * margins leave 30 characters per line - the first device round showed
+     * 22 px / 20 px margins gave 46 cramped characters. */
+    c->font_size = 32;
+    c->line_height = 1.65f;
+    c->margin_h = 56;
+    c->margin_v = 52;
     copy_str(c->align, sizeof(c->align), "justify");
     copy_str(c->theme, sizeof(c->theme), "e_ink");
     c->full_refresh_every = 8;
