@@ -131,7 +131,8 @@ static void read_request(fake_server *s, int fd)
         const char *l = strstr(buf, "Content-Length: ");
 
         if (a && a < buf + head) {
-            sscanf(a + 15, "%127s", s->auth);
+            /* "Bearer <token>" contains a space, so %s would stop early. */
+            sscanf(a + 15, "%127[^\r\n]", s->auth);
         }
         if (c && c < buf + head) {
             sscanf(c + 14, "%63s", s->ctype);
@@ -147,6 +148,12 @@ static void read_request(fake_server *s, int fd)
         if (want > sizeof(s->body) - 1) {
             want = sizeof(s->body) - 1;
         }
+        if (have > want) {
+            have = want;
+        }
+        /* Headers and body often arrive in the same recv: copy what is
+         * already buffered before reading the rest. */
+        memcpy(s->body, buf + head, have);
         while (have < want) {
             ssize_t got = recv(fd, s->body + have, want - have, 0);
 
@@ -154,13 +161,6 @@ static void read_request(fake_server *s, int fd)
                 break;
             }
             have += (size_t)got;
-        }
-        if (have < want) {
-            memcpy(s->body, buf + head, len - head);
-            have = len - head;
-            if (have > want) {
-                have = want;
-            }
         }
         s->body[have] = '\0';
     }
@@ -326,6 +326,9 @@ int main(void)
         expect(strstr(r.body, "method=POST") != NULL, "method sent");
         expect(strstr(r.body, "path=/echo") != NULL, "path sent");
         expect(strstr(r.body, "auth=Bearer tok123") != NULL, "bearer sent");
+        if (!strstr(r.body, "auth=Bearer tok123")) {
+            printf("echo response: [%s]\n", r.body);
+        }
         expect(strstr(r.body, "ctype=application/json") != NULL,
                "content type sent");
         expect(strstr(r.body, "body={\"a\":1}") != NULL, "body sent");

@@ -106,7 +106,8 @@ static void read_request(fake *s, int fd)
     }
     a = strstr(buf, "Authorization: ");
     if (a && a < buf + head) {
-        sscanf(a + 15, "%127s", s->auth);
+        /* "Bearer <token>" contains a space, so %s would stop early. */
+        sscanf(a + 15, "%127[^\r\n]", s->auth);
     }
     l = strstr(buf, "Content-Length: ");
     if (l && l < buf + head) {
@@ -350,7 +351,7 @@ int main(void)
            "progress put");
     expect(strcmp(srv.method, "POST") == 0, "progress put is a POST");
     expect(strstr(srv.body, "\"chapter_index\":1") != NULL, "put chapter");
-    expect(strstr(srv.body, "\"chapter_percent\":40.00") != NULL,
+    expect(strstr(srv.body, "\"chapter_percent\":40.0000") != NULL,
            "put chapter percent");
     expect(strstr(srv.body, "\"scroll_top\":0") != NULL, "put scroll_top");
 
