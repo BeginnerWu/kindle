@@ -119,7 +119,13 @@ lr_font *lr_font_open(const char *path, int px)
         return NULL;
     }
 
-    f->scale = stbtt_ScaleForPixelHeight(&f->info, (float)px);
+    /* px is the size of one em, like CSS font-size, not the distance from the
+     * ascender to the descender. With ScaleForPixelHeight a 32 px request came
+     * out as a 27 px character on WQY (hhea spans 2401 units for a 2048 em),
+     * which is why the first device rounds read smaller than the number said.
+     * Em-sized characters are also what CJK layout assumes: one hanzi is one
+     * em wide, so 960 px of text at 40 px is 24 characters. */
+    f->scale = stbtt_ScaleForMappingEmToPixels(&f->info, (float)px);
     {
         int asc = 0;
         int desc = 0;

@@ -41,5 +41,9 @@ typedef struct {
 void lr_config_defaults(lr_config *c);
 /* Missing file is not an error: defaults are kept. Returns 0 always. */
 int lr_config_load(lr_config *c, const char *path);
+/* Rewrites just the [reader] font_size value, keeping the rest of the file
+ * (comments, server settings) intact. Used when the size is changed on the
+ * device, so it survives a restart without a USB round trip. */
+int lr_config_save_font_size(const char *path, int px);
 
 #endif /* LR_CONFIG_H */

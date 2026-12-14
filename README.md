@@ -50,9 +50,11 @@ src/ui.c                            画布与文字绘制
 src/fb.c                            framebuffer 与 e-ink 波形
 src/touch.c                         evdev 触摸 → 手势
 src/probe.c                         P0 探针（保留，用于换机/换固件）
+src/config.c                        config.ini 读取与单行写回（字号）
 src/stb_truetype.h                  单个头文件的 TrueType 实现（public domain）
 tests/text_test.c                   断行回归测试（host 上跑，无需字体）
 tests/font_test.c                   内置字体真的能栅格化中文（host 上跑）
+tests/config_test.c                 config.ini 只改 font_size，注释与服务器配置不丢（host 上跑）
 package/                            KUAL 安装包素材
   sample.txt                        本地样张（首次启动复制到数据目录）
   fonts/wqy-microhei.ttc            内置中文 TrueType 字体（Apache-2.0，5 MB）
@@ -78,17 +80,18 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
 - [x] 探针程序与 `eips` 结果回显
 - [x] KUAL 安装包、启动脚本（屏保抑制、FAT 执行位兜底）
 - [x] **P1.0 阅读内核**：字体自动发现、中英混排断行、避头尾、两端对齐、分页、翻页、长按退出
-- [x] **刷新策略**：翻页用 DU 局部刷新，每 N 页一次 GC16 全屏清残影
+- [x] **刷新策略**：翻页用 DU 波形整屏刷新（`UPDATE_MODE_FULL`），每 N 页一次 GC16 全屏清残影
 - [x] **上机第一轮**：排版/分页/翻页/页眉页脚全部正常；但满屏方框。真因不是字体轮廓，
       而是候选扫描只认 `.ttf/.ttc`、48 个就停，固件里按字母序靠后的中文面根本没被看到，
       最后回退到西文字体。现已内置 `wqy-microhei.ttc`、扫 `.otf`、扫完整个目录，
       并改为“真的能栅格化”才算可用字体
-- [x] **上机第二轮**：中文正常显示，排版正确；字号偏小偏挤（一行 46 字），
-      默认改为 32px / 1.65 / 左右 56 / 上下 52（一行约 30 字）
+- [x] **上机第二轮**：中文正常显示，排版正确；字号偏小偏挤（一行 46 字）→ 32px / 1.65
+- [x] **上机第三轮反馈**：32px 仍偏小 → 默认 40px（一行约 24 字）；并在阅读器里加
+      上下滑实时调字号（4px 一步，24..72），新值写回 `config.ini`，不用再插 USB
 - [x] **屏幕独占**：真机第二轮翻页与主页/商城混图、局部刷新不完整 —— 启动器改为运行期间
       停掉 `lab126_gui`，翻页改为整屏重写 + `UPDATE_MODE_FULL`，退出时恢复系统 UI
-- [x] host 单测：`ctest` 跑断行不变量（行不超宽、行首无标点、页码单调递增）+ 内置字体可渲染中文
-- [ ] 上机确认 P1.0（第三轮）：新字号观感、翻页不糊、残影可接受
+- [x] host 单测：`ctest` 跑断行不变量（行不超宽、行首无标点、页码单调递增）+ 内置字体可渲染中文 + `config.ini` 只改一行
+- [ ] 上机确认 P1.0（第三轮）：40px 观感、滑动调字号、翻页不糊、残影可接受
 - [ ] P1.1：登录 → 书架 → 目录（SSE）→ 章节 HTML → 进度回写
 
 ## 怎么开始
@@ -100,8 +103,8 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
    ```
 
    把 `dist\extensions\` 拷进 Kindle 根目录（覆盖旧版本即可），详见 [docs/install.md](docs/install.md)。
-   已有 `config.ini` 不会被覆盖，需手动把 `[reader]` 的 `font_size`/`line_height`/
-   `margin_h`/`margin_v` 改成 32 / 1.65 / 56 / 52。
+   已有 `config.ini` 不会被覆盖：把 `[reader]` 的 `font_size` 改成 40（其余保持原样），
+   或者进阅读器后向上滑调大好，程序会自己写回那一行。
 2. 在 Kindle 上依次运行 KUAL 里的「字体列表」和「打开阅读器（本地文本）」，
    把 **`/mnt/us/lightreader/logs/fonts.txt`** 和屏幕效果反馈给我。
 3. 在能访问服务器的 Windows 上抓一份真实样本（脱敏后再提交）：

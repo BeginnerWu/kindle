@@ -297,8 +297,12 @@ Page → 绘制当前页（只画可见行）
 - 连续空格折叠；`&nbsp;` 不折叠。
 - 段落首行缩进 2em；标题不缩进。
 - 对齐：默认两端对齐；标点悬挂可选（P1）。
-- 行高：`font_size * line_height`，默认 1.65。
-- 上下边距：默认 52px；左右 56px（真机第一轮 22px/20px 时一行 46 字，太挤）。
+- 行高：`font_size * line_height`，默认 1.65。`font_size` 是**一个 em**（CSS 的
+  `font-size` 语义），不是 ascender 到 descender 的距离：之前用
+  `stbtt_ScaleForPixelHeight`，WQY 的 hhea 跨度是 2401/2048 em，32px 实际只画出
+  27px 的字，这是前两轮“数字看着不小、真机却小”的原因。
+- 上下边距：默认 52px；左右 56px。字号默认 40px（一行 24 个汉字）。阅读器里上下滑
+  可实时改字号（4px 一步，24..72），新值写回 `config.ini` 的 `font_size` 行。
 
 英文字体度量用 FreeType 的 `advance`；中文按方形 advance。每个 glyph 缓存：
 
@@ -364,8 +368,9 @@ typedef struct {
   - 右侧 25% 点按：下一页
   - 中间 50% 点按：菜单
   - 左滑/右滑：翻页
-  - 长按：选中词（P2）
-  - 从顶部下滑：目录（P1）
+  - 上滑/下滑：字号加大/减小（P1.0 已实现，4px 一步，写回 `config.ini`）
+  - 长按：选中词（P2）；P1.0 暂定为退出阅读器
+  - 从顶部下滑：目录（P1；届时只认屏幕最上方一条，避免和调字号冲突）
 - 触摸坐标需要按 framebuffer rotation 变换；用 FBInk 的 state 或实测校准。
 - 按键：`KEY_POWER` 用于熄屏/唤醒（由系统处理）；`KEY_HOME`（如有）返回首页。
 
@@ -448,7 +453,7 @@ password = yourpass
 insecure_tls = 0
 
 [reader]
-font_size = 32
+font_size = 40
 line_height = 1.65
 margin_h = 56
 margin_v = 52

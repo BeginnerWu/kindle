@@ -17,9 +17,10 @@ connect_timeout = 10
 read_timeout = 30
 
 [reader]
-; Tuned on a 1072 px wide KPW3: 32 px ~ 7.7 pt, gives ~30 characters a line.
-; Lower font_size or raise the margins to fit more, raise it to read larger.
-font_size = 32
+; Tuned on a 1072 px wide KPW3: font_size is one em (like CSS), 40 px gives
+; ~24 characters a line. Swipe up/down inside the reader to change it on the
+; spot; the new value is saved back into this file.
+font_size = 40
 line_height = 1.65
 margin_h = 56
 margin_v = 52

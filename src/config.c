@@ -39,10 +39,11 @@ void lr_config_defaults(lr_config *c)
     c->connect_timeout = 10;
     c->read_timeout = 30;
 
-    /* Tuned on a 1072 px wide KPW3: 32 px is about 7.7 pt, and the 56 px
-     * margins leave 30 characters per line - the first device round showed
-     * 22 px / 20 px margins gave 46 cramped characters. */
-    c->font_size = 32;
+    /* Tuned on a 1072 px wide KPW3: 40 px (one em, see font.c) leaves 24
+     * characters a line. 32 px was still reported as too small after the
+     * second device round; vertical swipes in the reader change it on the
+     * spot. */
+    c->font_size = 40;
     c->line_height = 1.65f;
     c->margin_h = 56;
     c->margin_v = 52;
@@ -196,4 +197,154 @@ int lr_config_load(lr_config *c, const char *path)
     }
 
     return 0;
+}
+
+/* ---- writing ----------------------------------------------------------- */
+
+/* True when the line is `key = value` (case-insensitive key, leading blanks
+ * allowed). Only the reader needs one value rewritten, so this is not a
+ * general ini writer. */
+static int line_key_is(const char *s, size_t n, const char *key)
+{
+    size_t i = 0;
+    size_t k = 0;
+
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) {
+        i++;
+    }
+    while (i + k < n && key[k]) {
+        if (tolower((unsigned char)s[i + k]) != key[k]) {
+            return 0;
+        }
+        k++;
+    }
+    if (key[k]) {
+        return 0;
+    }
+    i += k;
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) {
+        i++;
+    }
+    return i < n && s[i] == '=';
+}
+
+/* Inserts `s` at byte offset `at` of the buffer. */
+static void buf_insert(lr_buf *b, size_t at, const char *s)
+{
+    size_t n = strlen(s);
+    size_t old = b->len;
+
+    if (at > old) {
+        at = old;
+    }
+    lr_buf_adds(b, s); /* grows, appends at the end */
+    memmove(b->p + at + n, b->p + at, old - at);
+    memcpy(b->p + at, s, n);
+}
+
+int lr_config_save_font_size(const char *path, int px)
+{
+    char tmp_path[600];
+    char item[64];
+    char section[64] = "";
+    char *src;
+    size_t len = 0;
+    size_t pos = 0;
+    int done = 0;
+    size_t insert_at = (size_t)-1;
+    int rc;
+    lr_buf out;
+
+    if (px < 8) {
+        px = 8;
+    }
+    if (px > 96) {
+        px = 96;
+    }
+    snprintf(item, sizeof(item), "font_size = %d\n", px);
+
+    src = lr_read_file(path, &len);
+    lr_buf_init(&out);
+
+    while (src && pos < len) {
+        size_t start = pos;
+        size_t end = pos;
+        size_t i;
+
+        while (end < len && src[end] != '\n') {
+            end++;
+        }
+        pos = end < len ? end + 1 : end;
+
+        i = start;
+        while (i < end && (src[i] == ' ' || src[i] == '\t')) {
+            i++;
+        }
+        if (i < end && src[i] == '[') {
+            size_t j = i + 1;
+            size_t n;
+
+            while (j < end && src[j] != ']') {
+                j++;
+            }
+            n = j - i - 1;
+            if (n >= sizeof(section)) {
+                n = sizeof(section) - 1;
+            }
+            memcpy(section, src + i + 1, n);
+            section[n] = '\0';
+            for (i = 0; section[i]; i++) {
+                section[i] = (char)tolower((unsigned char)section[i]);
+            }
+            lr_buf_add(&out, src + start, end - start);
+            lr_buf_addc(&out, '\n');
+            /* Remember where a new key would go, right under [reader]. It is
+             * only used if the section turns out to have no font_size line. */
+            if (strcmp(section, "reader") == 0 && !done &&
+                insert_at == (size_t)-1) {
+                insert_at = out.len;
+            }
+            continue;
+        }
+
+        if (strcmp(section, "reader") == 0 &&
+            line_key_is(src + start, end - start, "font_size")) {
+            lr_buf_adds(&out, item);
+            done = 1;
+            continue;
+        }
+
+        lr_buf_add(&out, src + start, end - start);
+        lr_buf_addc(&out, '\n');
+    }
+
+    if (!done) {
+        if (insert_at != (size_t)-1) {
+            buf_insert(&out, insert_at, item);
+        } else {
+            lr_buf_adds(&out, "\n[reader]\n");
+            lr_buf_adds(&out, item);
+        }
+    }
+    free(src);
+
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    rc = lr_write_file(tmp_path, out.p, out.len);
+    if (rc == 0) {
+        if (rename(tmp_path, path) != 0) {
+            /* vfat on some kernels refuses to rename over an existing file. */
+            remove(path);
+            if (rename(tmp_path, path) != 0) {
+                rc = lr_write_file(path, out.p, out.len);
+                remove(tmp_path);
+            }
+        }
+    } else {
+        /* No space for a second copy: write in place instead. */
+        rc = lr_write_file(path, out.p, out.len);
+        remove(tmp_path);
+    }
+
+    lr_buf_free(&out);
+    return rc;
 }

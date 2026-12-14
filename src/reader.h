@@ -12,6 +12,6 @@
 #include "config.h"
 
 /* Returns 0 when the user left normally, non-zero on a startup failure. */
-int lr_reader_run(const lr_config *cfg);
+int lr_reader_run(lr_config *cfg);
 
 #endif /* LR_READER_H */

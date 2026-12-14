@@ -11,7 +11,7 @@
 #include "ui.h"
 
 typedef struct {
-    const lr_config *cfg;
+    lr_config *cfg;
 
     lr_fb fb;
     lr_touch touch;
@@ -24,6 +24,7 @@ typedef struct {
     size_t text_len;
     lr_layout lay;
     char title[128];
+    char font_path[512];
 
     int width;
     int indent;
@@ -149,12 +150,20 @@ static void paint_page(rstate *st)
                       ? (int)(((long)(st->page + 1) * 100L) / st->lay.npages)
                       : 100;
         int fy = st->footer_base - st->ascent - 6;
+        char pctbuf[16];
+        const char *hint = "点右翻页·上下滑调字号·长按退出";
 
         lr_canvas_hline(c, mh, fy, st->width, 1, 170);
-        snprintf(buf, sizeof(buf), "%d%%", pct);
-        lr_draw_text(c, f, mh, st->footer_base, buf);
-        lr_draw_text_right(c, f, right, st->footer_base,
-                           "点右侧翻页 · 长按退出");
+        snprintf(pctbuf, sizeof(pctbuf), "%d%%", pct);
+        lr_draw_text(c, f, mh, st->footer_base, pctbuf);
+        /* The hint is drawn at reading size, so at 60 px and up it no longer
+         * fits beside the percentage; drop the font hint then, the log and
+         * the docs still describe it. */
+        if (lr_measure(f, pctbuf, 0, strlen(pctbuf)) + 28 +
+                lr_measure(f, hint, 0, strlen(hint)) > st->width) {
+            hint = "点右翻页·长按退出";
+        }
+        lr_draw_text_right(c, f, right, st->footer_base, hint);
     }
 }
 
@@ -167,6 +176,88 @@ static void present(rstate *st, int full)
      * more, still a single refresh. */
     lr_fb_blit(&st->fb, st->cv.px, 0, 0, st->cv.w, st->cv.h);
     lr_fb_update(&st->fb, 0, 0, st->fb.w, st->fb.h, full);
+}
+
+/* Vertical swipes resize the text in place. The layout is rebuilt from the
+ * top-of-page byte offset so the reader stays on the same paragraph, and the
+ * new size is written back to config.ini so it survives a restart. */
+static void set_font_size(rstate *st, int px)
+{
+    lr_font *nf;
+    lr_font *old;
+    int old_h;
+    int old_px;
+    lr_layout nl;
+    size_t anchor = 0;
+    int i;
+
+    if (px < 24) {
+        px = 24;
+    }
+    if (px > 72) {
+        px = 72;
+    }
+    if (px == st->cfg->font_size) {
+        return;
+    }
+
+    nf = lr_font_open(st->font_path, px);
+    if (!nf) {
+        lr_log("reader: no font at %d px", px);
+        return;
+    }
+
+    if (st->lay.pages && st->page >= 0 && st->page < st->lay.npages) {
+        anchor = st->lay.lines[st->lay.pages[st->page]].start;
+    }
+
+    old = st->font;
+    old_h = st->line_h;
+    old_px = st->cfg->font_size;
+
+    st->font = nf;
+    st->cfg->font_size = px;
+    st->indent = px * 2;
+    st->line_h = (int)((float)px * st->cfg->line_height + 0.5f);
+    compute_metrics(st);
+
+    if (lr_layout_run(&nl, st->text, st->text_len, reader_advance, st->font,
+                      st->width, st->line_h, st->body_h, st->indent) != 0) {
+        lr_log("reader: relayout failed at %d px", px);
+        st->font = old;
+        st->line_h = old_h;
+        st->cfg->font_size = old_px;
+        st->indent = old_px * 2;
+        compute_metrics(st);
+        lr_font_close(nf);
+        return;
+    }
+
+    lr_layout_free(&st->lay);
+    st->lay = nl;
+    lr_font_close(old);
+
+    /* Stay on the page that contains the paragraph we were reading. */
+    st->page = 0;
+    for (i = 0; i < st->lay.npages; i++) {
+        size_t at = st->lay.lines[st->lay.pages[i]].start;
+
+        if (at <= anchor) {
+            st->page = i;
+        } else {
+            break;
+        }
+    }
+
+    lr_log("reader: font size %d px, %d lines, %d pages, %d lines/page", px,
+           st->lay.nlines, st->lay.npages, st->lines_per_page);
+
+    if (lr_config_save_font_size(lr_data_path("config.ini"), px) != 0) {
+        lr_log("reader: could not save font_size to config.ini");
+    }
+
+    paint_page(st);
+    present(st, 1);
 }
 
 /* Shown before the reader is ready: a font is missing, or the text file is. */
@@ -217,10 +308,9 @@ static void base_name(const char *path, char *out, size_t cap)
 
 /* ---- entry ------------------------------------------------------------ */
 
-int lr_reader_run(const lr_config *cfg)
+int lr_reader_run(lr_config *cfg)
 {
     rstate st;
-    char font_path[512] = "";
     const char *text_path;
     int rc = 0;
 
@@ -238,15 +328,15 @@ int lr_reader_run(const lr_config *cfg)
     /* Font first: without it nothing else can be drawn, not even an error.
      * A face with Latin glyphs but no renderable Chinese is worse than none:
      * it turns the whole book into boxes, so it is never used as a fallback. */
-    if (!lr_font_find(cfg->font, 1, font_path, sizeof(font_path))) {
+    if (!lr_font_find(cfg->font, 1, st.font_path, sizeof(st.font_path))) {
         lr_log("reader: no font can render 中文; looking for one to show a hint");
-        if (!lr_font_find(cfg->font, 0, font_path, sizeof(font_path))) {
+        if (!lr_font_find(cfg->font, 0, st.font_path, sizeof(st.font_path))) {
             lr_log("reader: no usable font at all");
             free(st.canvas);
             lr_fb_close(&st.fb);
             return 2;
         }
-        st.font = lr_font_open(font_path, cfg->font_size);
+        st.font = lr_font_open(st.font_path, cfg->font_size);
         if (!st.font) {
             free(st.canvas);
             lr_fb_close(&st.fb);
@@ -256,7 +346,7 @@ int lr_reader_run(const lr_config *cfg)
         compute_metrics(&st);
         show_message(&st, "No Chinese font",
                      "copy a .ttf to lightreader/fonts");
-        lr_log("reader: hint shown, font=%s", font_path);
+        lr_log("reader: hint shown, font=%s", st.font_path);
         if (lr_touch_open(&st.touch, cfg->touch_device) == 0) {
             lr_touch_ev ev;
 
@@ -270,13 +360,13 @@ int lr_reader_run(const lr_config *cfg)
         lr_fb_close(&st.fb);
         return 6;
     }
-    st.font = lr_font_open(font_path, cfg->font_size);
+    st.font = lr_font_open(st.font_path, cfg->font_size);
     if (!st.font) {
         free(st.canvas);
         lr_fb_close(&st.fb);
         return 2;
     }
-    lr_log("reader: font=%s size=%d", font_path, cfg->font_size);
+    lr_log("reader: font=%s size=%d", st.font_path, cfg->font_size);
 
     st.line_h = (int)((float)cfg->font_size * cfg->line_height + 0.5f);
     compute_metrics(&st);
@@ -365,6 +455,13 @@ int lr_reader_run(const lr_config *cfg)
         case LR_GESTURE_SWIPE_RIGHT:
             next = st.page - 1;
             break;
+        case LR_GESTURE_SWIPE_UP:
+            /* Same vocabulary as a phone: up = bigger. */
+            set_font_size(&st, st.cfg->font_size + 4);
+            continue;
+        case LR_GESTURE_SWIPE_DOWN:
+            set_font_size(&st, st.cfg->font_size - 4);
+            continue;
         case LR_GESTURE_LONG:
             lr_log("reader: long press at %d,%d -> exit", ev.x, ev.y);
             g_stop = 1;

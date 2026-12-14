@@ -82,6 +82,8 @@ static void end_press(lr_touch *t, lr_touch_ev *ev)
         ev->y = t->start_y;
     } else if (adx >= SWIPE_MIN_PX && adx > ady) {
         ev->kind = dx < 0 ? LR_GESTURE_SWIPE_LEFT : LR_GESTURE_SWIPE_RIGHT;
+    } else if (ady >= SWIPE_MIN_PX && ady > adx) {
+        ev->kind = dy < 0 ? LR_GESTURE_SWIPE_UP : LR_GESTURE_SWIPE_DOWN;
     } else if (adx < TAP_SLOP_PX && ady < TAP_SLOP_PX) {
         ev->kind = LR_GESTURE_TAP;
     } else {

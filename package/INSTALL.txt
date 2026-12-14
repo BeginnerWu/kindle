@@ -43,7 +43,7 @@ On first launch the app copies sample.txt and config.ini.example into
 /mnt/us/lightreader/ if they are not there yet. Edit that config.ini over USB:
 
     [reader]
-    font_size = 32
+    font_size = 40
     line_height = 1.65
     margin_h = 56
     margin_v = 52
@@ -51,6 +51,10 @@ On first launch the app copies sample.txt and config.ini.example into
     ; empty = auto-pick a CJK face
     font =
     text_file = sample.txt
+
+You do not have to edit font_size over USB: swipe up inside the reader for
+larger text, down for smaller (4 px a step, 24..72). The value is written back
+to this line of config.ini, comments included, so it survives a restart.
 
 A stock Kindle does not reliably expose its Chinese face to a third-party app:
 the scan sees Amazon Ember, Bookerly and friends, and earlier builds gave up
@@ -72,6 +76,8 @@ KUAL -> 轻阅读 -> "字体列表（写入日志）"
 KUAL -> 轻阅读 -> "打开阅读器（本地文本）"
   Draws sample.txt. Tap the right 60% to go forward, the left 40% to go back,
   swipe left/right for the same, hold your finger for ~1 s to quit.
+  Swipe up for larger text, down for smaller; the size is saved to config.ini
+  (40 px by default, 24..72 in 4 px steps).
 
   The launcher stops the Kindle UI job (lab126_gui) for as long as the reader
   owns the screen: the framework would otherwise keep painting the home/store
@@ -100,6 +106,8 @@ c) Page turns are fast, the page is fully replaced (no part of the previous
    page, the home screen or the store survives), and the image does not smear;
    every 8th turn flashes the whole screen (ghosting cleanup, not a bug).
 d) Taps near the left/right edge turn pages; a long press leaves the reader.
+e) Swipe up: text grows and the line count shrinks; down: it shrinks. The
+   change is on the same paragraph and survives a restart (check config.ini).
 
 If the screen shows two images at once (the book plus the home/store page),
 read logs/app.log: a working run logs "gui: stopped lab126_gui" before the

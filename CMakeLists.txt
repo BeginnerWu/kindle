@@ -78,4 +78,19 @@ if(LR_BUILD_TESTS)
     )
     add_test(NAME font
              COMMAND lr_font_test ${CMAKE_SOURCE_DIR}/package/fonts/wqy-microhei.ttc)
+
+    # font_size is changed on the device by a vertical swipe; the save has to
+    # rewrite one line of config.ini and leave credentials and comments alone.
+    add_executable(lr_config_test tests/config_test.c src/config.c src/util.c)
+    target_include_directories(lr_config_test PRIVATE src)
+    target_link_libraries(lr_config_test PRIVATE m)
+    target_compile_options(lr_config_test PRIVATE
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+        -Werror=implicit-function-declaration
+        -Werror=incompatible-pointer-types
+        -Werror=int-conversion
+    )
+    add_test(NAME config COMMAND lr_config_test)
 endif()
