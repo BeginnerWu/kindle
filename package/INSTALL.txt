@@ -80,6 +80,10 @@ KUAL -> 轻阅读 -> "打开阅读器（本地文本）"
   screen rather than back in KUAL; if the launcher cannot stop the job it logs
   that and carries on.
 
+  If the reader ever hangs while the UI is stopped, hold the power button until
+  the Kindle reboots; the UI comes back on boot because the stop is only for
+  the duration of the script.
+
 KUAL -> 轻阅读 -> "设备探针（写入日志）"
   The P0 probe, still useful after a firmware update.
 

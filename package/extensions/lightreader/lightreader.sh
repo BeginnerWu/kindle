@@ -120,7 +120,11 @@ gui_stop() {
 } >> "$LOG"
 
 gui_stop
-echo "gui: stopped ${GUI_JOB:-framework}" >> "$LOG"
+if [ "$GUI_STOPPED" = 1 ]; then
+    echo "gui: stopped ${GUI_JOB:-framework}" >> "$LOG"
+else
+    echo "gui: could not stop the system UI; page turns may mix with it" >> "$LOG"
+fi
 
 "$DIR/bin/lightreader" "$@" >> "$LOG" 2>&1
 rc=$?
