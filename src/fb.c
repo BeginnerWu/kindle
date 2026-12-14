@@ -218,7 +218,14 @@ int lr_fb_update(lr_fb *fb, int x, int y, int w, int h, int full)
     if (send_update(fb, x, y, w, h, full ? WAVEFORM_MODE_GC16
                                         : WAVEFORM_MODE_DU,
                     UPDATE_MODE_FULL) != 0) {
-        return -1;
+        /* Some kernels refuse a full-region update with a fast waveform.
+         * Falling back keeps page turns working; the caller blits the whole
+         * canvas either way, so the risk is a stale pixel, not a stale page. */
+        if (send_update(fb, x, y, w, h, full ? WAVEFORM_MODE_GC16
+                                             : WAVEFORM_MODE_DU,
+                        UPDATE_MODE_PARTIAL) != 0) {
+            return -1;
+        }
     }
 
     /* Prefer blocking on the driver's completion marker; fall back to a fixed
