@@ -1,0 +1,485 @@
+#include "api.h"
+
+#include "json.h"
+
+/* Copies at most cap-1 bytes and never leaves a partial UTF-8 sequence at the
+ * end, so a clipped Chinese title stays valid text. */
+static void copy_utf8(char *dst, size_t cap, const char *src)
+{
+    size_t n;
+
+    if (cap == 0) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1;
+        while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80) {
+            n--;
+        }
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static void set_error(lr_http *r, const char *what, char *err, size_t cap)
+{
+    const char *msg = NULL;
+    lr_json *v = NULL;
+
+    if (!err || cap == 0) {
+        return;
+    }
+    if (r->status == 401) {
+        snprintf(err, cap, "登录已过期，请重新登录");
+        return;
+    }
+    if (r->body && r->body[0] == '{') {
+        v = lr_json_parse(r->body, r->len);
+        if (v) {
+            msg = lr_json_obj_string(v, "error", NULL);
+            if (!msg) {
+                msg = lr_json_obj_string(v, "message", NULL);
+            }
+        }
+    }
+    if (msg) {
+        snprintf(err, cap, "%s (HTTP %d): %s", what, r->status, msg);
+    } else if (r->status > 0) {
+        snprintf(err, cap, "%s (HTTP %d)", what, r->status);
+    } else {
+        snprintf(err, cap, "%s", what);
+    }
+    lr_json_free(v);
+}
+
+static int ok_status(int s)
+{
+    return s >= 200 && s < 300;
+}
+
+int lr_api_login(lr_net *n, const char *user, const char *pass,
+                 char *err, size_t cap)
+{
+    lr_buf body;
+    lr_http r;
+    lr_json *v;
+    const char *token;
+    int rc;
+
+    lr_buf_init(&body);
+    lr_buf_adds(&body, "{\"username\":");
+    lr_json_escape(&body, user ? user : "");
+    lr_buf_adds(&body, ",\"password\":");
+    lr_json_escape(&body, pass ? pass : "");
+    lr_buf_addc(&body, '}');
+
+    rc = lr_http_do(n, "POST", "/api/auth/login", body.p, "application/json",
+                    &r, err, cap);
+    lr_buf_free(&body);
+    if (rc != 0) {
+        return -1;
+    }
+    if (!ok_status(r.status)) {
+        set_error(&r, "登录失败", err, cap);
+        lr_http_free(&r);
+        return -1;
+    }
+
+    v = lr_json_parse(r.body, r.len);
+    token = v ? lr_json_obj_string(v, "token", NULL) : NULL;
+    if (!token || !token[0]) {
+        snprintf(err, cap, "登录响应里没有 token");
+        lr_json_free(v);
+        lr_http_free(&r);
+        return -1;
+    }
+    snprintf(n->token, sizeof(n->token), "%s", token);
+    lr_json_free(v);
+    lr_http_free(&r);
+    lr_log("api: logged in");
+    return 0;
+}
+
+static void fill_book(lr_book *b, const lr_json *v)
+{
+    memset(b, 0, sizeof(*b));
+    b->id = (int)lr_json_obj_int(v, "id", 0);
+    copy_utf8(b->title, sizeof(b->title), lr_json_obj_string(v, "title", ""));
+    copy_utf8(b->author, sizeof(b->author), lr_json_obj_string(v, "author", ""));
+    copy_utf8(b->chapter_title, sizeof(b->chapter_title),
+              lr_json_obj_string(v, "chapter_title", ""));
+    b->chapter_index = (int)lr_json_obj_int(v, "chapter_index", 0);
+    b->progress_percent = lr_json_obj_number(v, "progress_percent", 0);
+    b->mtime = lr_json_obj_int(v, "mtime", 0);
+    b->total_lines = lr_json_obj_int(v, "total_lines", 0);
+    b->in_bookshelf = lr_json_obj_int(v, "in_bookshelf", 0);
+}
+
+int lr_api_bookshelf(lr_net *n, lr_book **out, int *count,
+                     char *err, size_t cap)
+{
+    lr_http r;
+    lr_json *v;
+    size_t total;
+    size_t i;
+    lr_book *books;
+
+    *out = NULL;
+    *count = 0;
+
+    if (lr_http_do(n, "GET", "/api/books?in_bookshelf=1&limit=1000", NULL,
+                   NULL, &r, err, cap) != 0) {
+        return -1;
+    }
+    if (!ok_status(r.status)) {
+        set_error(&r, "书架读取失败", err, cap);
+        lr_http_free(&r);
+        return -1;
+    }
+    v = lr_json_parse(r.body, r.len);
+    if (!v || lr_json_typeof(v) != LR_JSON_ARRAY) {
+        snprintf(err, cap, "书架数据格式不对");
+        lr_json_free(v);
+        lr_http_free(&r);
+        return -1;
+    }
+
+    total = lr_json_count(v);
+    if (total > 5000) {
+        total = 5000;
+    }
+    books = total ? lr_xmalloc(total * sizeof(*books)) : NULL;
+    for (i = 0; i < total; i++) {
+        fill_book(&books[i], lr_json_at(v, i));
+    }
+    lr_json_free(v);
+    lr_http_free(&r);
+
+    *out = books;
+    *count = (int)total;
+    return 0;
+}
+
+void lr_api_books_free(lr_book *books)
+{
+    free(books);
+}
+
+static void fill_toc(lr_toc *toc, const lr_json *v)
+{
+    const lr_json *arr = lr_json_get(v, "toc");
+    size_t n;
+    size_t i;
+
+    memset(toc, 0, sizeof(*toc));
+    copy_utf8(toc->title, sizeof(toc->title), lr_json_obj_string(v, "title", ""));
+    copy_utf8(toc->format, sizeof(toc->format), lr_json_obj_string(v, "format", ""));
+    toc->total_lines = lr_json_obj_int(v, "total_lines", 0);
+
+    if (!arr || lr_json_typeof(arr) != LR_JSON_ARRAY) {
+        return;
+    }
+    n = lr_json_count(arr);
+    if (n > LR_TOC_MAX) {
+        n = LR_TOC_MAX;
+    }
+    if (n == 0) {
+        return;
+    }
+    toc->items = lr_xmalloc(n * sizeof(*toc->items));
+    for (i = 0; i < n; i++) {
+        const lr_json *e = lr_json_at(arr, i);
+        lr_toc_item *it = &toc->items[i];
+
+        memset(it, 0, sizeof(*it));
+        if (lr_json_typeof(e) == LR_JSON_STRING) {
+            /* Some txt books send bare titles. */
+            copy_utf8(it->title, sizeof(it->title), lr_json_string(e, ""));
+            continue;
+        }
+        copy_utf8(it->title, sizeof(it->title),
+                  lr_json_obj_string(e, "title", ""));
+        copy_utf8(it->href, sizeof(it->href), lr_json_obj_string(e, "href", ""));
+        it->line = lr_json_obj_int(e, "line", 0);
+    }
+    toc->count = (int)n;
+}
+
+void lr_api_toc_free(lr_toc *toc)
+{
+    if (!toc) {
+        return;
+    }
+    free(toc->items);
+    toc->items = NULL;
+    toc->count = 0;
+}
+
+/* The server sends `data: {...}\n\n` blocks; the last one with type=complete
+ * carries the whole TocData. The App tolerates blank lines, CRs and unknown
+ * event types, and so does this. */
+static int parse_toc_stream(const char *body, size_t len, lr_toc *out,
+                            char *err, size_t cap)
+{
+    lr_json *complete = NULL;
+    char *stream_error = NULL;
+    size_t pos = 0;
+    int rc = -1;
+
+    while (pos < len) {
+        size_t end = pos;
+        const char *line;
+        size_t llen;
+        const char *payload;
+        size_t plen;
+        lr_json *evt;
+        const char *type;
+
+        while (end < len && body[end] != '\n') {
+            end++;
+        }
+        line = body + pos;
+        llen = end - pos;
+        pos = end < len ? end + 1 : end;
+
+        while (llen > 0 && (line[llen - 1] == '\r' || line[llen - 1] == ' ')) {
+            llen--;
+        }
+        if (llen < 5 || memcmp(line, "data:", 5) != 0) {
+            continue;
+        }
+        payload = line + 5;
+        plen = llen - 5;
+        while (plen > 0 && (*payload == ' ' || *payload == '\t')) {
+            payload++;
+            plen--;
+        }
+        if (plen == 0) {
+            continue;
+        }
+        evt = lr_json_parse(payload, plen);
+        if (!evt) {
+            continue;
+        }
+        type = lr_json_obj_string(evt, "type", "");
+        if (strcmp(type, "complete") == 0) {
+            lr_json_free(complete);
+            complete = evt;
+            continue;
+        }
+        if (strcmp(type, "error") == 0) {
+            const char *msg = lr_json_obj_string(evt, "error", NULL);
+
+            free(stream_error);
+            stream_error = msg ? lr_xstrdup(msg) : NULL;
+            lr_json_free(evt);
+            continue;
+        }
+        if (lr_json_obj_int(evt, "percent", -1) >= 0) {
+            lr_log("api: toc %ld%% %s",
+                   lr_json_obj_int(evt, "percent", 0),
+                   lr_json_obj_string(evt, "message", ""));
+        }
+        lr_json_free(evt);
+    }
+
+    if (stream_error) {
+        snprintf(err, cap, "目录加载失败: %s", stream_error);
+        free(stream_error);
+        goto out;
+    }
+    if (complete) {
+        fill_toc(out, complete);
+        if (out->count == 0) {
+            snprintf(err, cap, "目录数据为空");
+            goto out;
+        }
+        rc = 0;
+        goto out;
+    }
+
+    /* No SSE framing: the endpoint may also answer with a single JSON object. */
+    {
+        lr_json *v = lr_json_parse(body, len);
+
+        if (!v || lr_json_typeof(v) != LR_JSON_OBJECT ||
+            !lr_json_get(v, "toc")) {
+            lr_json_free(v);
+            snprintf(err, cap, "目录数据不完整");
+            goto out;
+        }
+        fill_toc(out, v);
+        lr_json_free(v);
+        if (out->count == 0) {
+            snprintf(err, cap, "目录数据为空");
+            goto out;
+        }
+        rc = 0;
+    }
+
+out:
+    lr_json_free(complete);
+    return rc;
+}
+
+int lr_api_toc(lr_net *n, int book_id, lr_toc *out, char *err, size_t cap)
+{
+    char path[128];
+    lr_http r;
+    int rc;
+
+    memset(out, 0, sizeof(*out));
+    snprintf(path, sizeof(path), "/api/books/%d/toc?stream=true", book_id);
+    if (lr_http_do(n, "GET", path, NULL, NULL, &r, err, cap) != 0) {
+        return -1;
+    }
+    if (!ok_status(r.status)) {
+        set_error(&r, "目录请求失败", err, cap);
+        lr_http_free(&r);
+        return -1;
+    }
+    rc = parse_toc_stream(r.body, r.len, out, err, cap);
+    lr_http_free(&r);
+    if (rc != 0) {
+        lr_api_toc_free(out);
+        return -1;
+    }
+    lr_log("api: toc %d entries, format=%s", out->count, out->format);
+    return 0;
+}
+
+int lr_api_chapter(lr_net *n, int book_id, int chapter_index,
+                   const char *href, long start, long end,
+                   char **content, size_t *len, char *err, size_t cap)
+{
+    lr_buf path;
+    lr_http r;
+    lr_json *v;
+    const char *text;
+    char *copy;
+
+    *content = NULL;
+    if (len) {
+        *len = 0;
+    }
+
+    lr_buf_init(&path);
+    lr_buf_addf(&path, "/api/books/%d/chapter/%d?", book_id, chapter_index);
+    if (href && href[0]) {
+        lr_buf_adds(&path, "href=");
+        lr_url_encode(&path, href);
+    } else {
+        lr_buf_addf(&path, "start=%ld&end=%ld", start, end);
+    }
+
+    if (lr_http_do(n, "GET", path.p, NULL, NULL, &r, err, cap) != 0) {
+        lr_buf_free(&path);
+        return -1;
+    }
+    lr_buf_free(&path);
+
+    if (!ok_status(r.status)) {
+        set_error(&r, "章节加载失败", err, cap);
+        lr_http_free(&r);
+        return -1;
+    }
+    v = lr_json_parse(r.body, r.len);
+    text = v ? lr_json_obj_string(v, "content", NULL) : NULL;
+    if (!text) {
+        snprintf(err, cap, "章节内容为空");
+        lr_json_free(v);
+        lr_http_free(&r);
+        return -1;
+    }
+    copy = lr_xstrdup(text);
+    if (len) {
+        *len = strlen(copy);
+    }
+    lr_json_free(v);
+    lr_http_free(&r);
+
+    if (!copy[0]) {
+        free(copy);
+        snprintf(err, cap, "章节内容为空");
+        return -1;
+    }
+    *content = copy;
+    return 0;
+}
+
+int lr_api_progress_get(lr_net *n, int book_id, lr_progress *out,
+                        char *err, size_t cap)
+{
+    char path[96];
+    lr_http r;
+    lr_json *v;
+
+    memset(out, 0, sizeof(*out));
+    snprintf(path, sizeof(path), "/api/books/%d/progress", book_id);
+    if (lr_http_do(n, "GET", path, NULL, NULL, &r, err, cap) != 0) {
+        return -1;
+    }
+    if (r.status == 404) {
+        lr_http_free(&r);
+        return 0; /* never read: start at the beginning */
+    }
+    if (!ok_status(r.status)) {
+        set_error(&r, "进度读取失败", err, cap);
+        lr_http_free(&r);
+        return -1;
+    }
+    v = lr_json_parse(r.body, r.len);
+    if (!v) {
+        snprintf(err, cap, "进度数据格式不对");
+        lr_http_free(&r);
+        return -1;
+    }
+    out->chapter_index = (int)lr_json_obj_int(v, "chapter_index", 0);
+    copy_utf8(out->chapter_title, sizeof(out->chapter_title),
+              lr_json_obj_string(v, "chapter_title", ""));
+    out->chapter_percent = lr_json_obj_number(v, "chapter_percent", 0);
+    out->progress_percent = lr_json_obj_number(v, "progress_percent", 0);
+    out->scroll_top = lr_json_obj_int(v, "scroll_top", 0);
+    out->in_bookshelf = (int)lr_json_obj_int(v, "in_bookshelf", 0);
+    lr_json_free(v);
+    lr_http_free(&r);
+    return 0;
+}
+
+int lr_api_progress_put(lr_net *n, int book_id, const lr_progress *p,
+                        char *err, size_t cap)
+{
+    char path[96];
+    lr_buf body;
+    lr_http r;
+    int rc;
+
+    snprintf(path, sizeof(path), "/api/books/%d/progress", book_id);
+    lr_buf_init(&body);
+    lr_buf_addf(&body, "{\"chapter_index\":%d,\"chapter_title\":",
+                p->chapter_index);
+    lr_json_escape(&body, p->chapter_title);
+    lr_buf_addf(&body,
+                ",\"chapter_percent\":%.2f,\"progress_percent\":%.2f,"
+                "\"scroll_top\":%ld}",
+                p->chapter_percent, p->progress_percent, p->scroll_top);
+
+    rc = lr_http_do(n, "POST", path, body.p, "application/json",
+                    &r, err, cap);
+    lr_buf_free(&body);
+    if (rc != 0) {
+        return -1;
+    }
+    if (!ok_status(r.status)) {
+        set_error(&r, "进度保存失败", err, cap);
+        lr_http_free(&r);
+        return -1;
+    }
+    lr_http_free(&r);
+    return 0;
+}

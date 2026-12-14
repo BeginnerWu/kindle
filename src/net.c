@@ -152,6 +152,28 @@ int lr_url_parse(const char *s, lr_url *u)
     return 0;
 }
 
+void lr_url_encode(lr_buf *out, const char *s)
+{
+    static const char hex[] = "0123456789ABCDEF";
+
+    if (!s) {
+        return;
+    }
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' ||
+            c == '~') {
+            lr_buf_addc(out, (char)c);
+        } else {
+            lr_buf_addc(out, '%');
+            lr_buf_addc(out, hex[c >> 4]);
+            lr_buf_addc(out, hex[c & 0x0F]);
+        }
+    }
+}
+
 int lr_net_init(lr_net *n, const char *server, const char *token,
                 int connect_timeout, int read_timeout)
 {

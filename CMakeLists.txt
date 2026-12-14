@@ -21,6 +21,8 @@ add_executable(lightreader
     src/touch.c
     src/net.c
     src/json.c
+    src/html.c
+    src/api.c
 )
 
 target_include_directories(lightreader PRIVATE src)
@@ -123,4 +125,33 @@ if(LR_BUILD_TESTS)
         -Werror=int-conversion
     )
     add_test(NAME http COMMAND lr_http_test)
+
+    add_executable(lr_html_test tests/html_test.c src/html.c src/util.c)
+    target_include_directories(lr_html_test PRIVATE src)
+    target_link_libraries(lr_html_test PRIVATE m)
+    target_compile_options(lr_html_test PRIVATE
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+        -Werror=implicit-function-declaration
+        -Werror=incompatible-pointer-types
+        -Werror=int-conversion
+    )
+    add_test(NAME html COMMAND lr_html_test)
+
+    # The API layer against a canned server: login, shelf, SSE toc, chapter,
+    # progress and the 401/404 paths.
+    add_executable(lr_api_test tests/api_test.c src/api.c src/net.c src/json.c
+                   src/util.c)
+    target_include_directories(lr_api_test PRIVATE src)
+    target_link_libraries(lr_api_test PRIVATE Threads::Threads)
+    target_compile_options(lr_api_test PRIVATE
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+        -Werror=implicit-function-declaration
+        -Werror=incompatible-pointer-types
+        -Werror=int-conversion
+    )
+    add_test(NAME api COMMAND lr_api_test)
 endif()

@@ -44,6 +44,11 @@ int lr_net_init(lr_net *n, const char *server, const char *token,
 
 void lr_http_free(lr_http *r);
 
+/* Percent-encodes s for use in a path segment or query value. Everything
+ * outside the unreserved set is escaped, which is also correct for hrefs that
+ * contain spaces or CJK. */
+void lr_url_encode(lr_buf *out, const char *s);
+
 /* path is appended to n->base verbatim, so callers pass "/api/...".
  * body may be NULL; ctype is ignored then. Returns 0 when a response arrived
  * (any status >= 100), -1 on transport/parse errors with a reason in err. */
