@@ -19,6 +19,8 @@ add_executable(lightreader
     src/ui.c
     src/fb.c
     src/touch.c
+    src/net.c
+    src/json.c
 )
 
 target_include_directories(lightreader PRIVATE src)
@@ -93,4 +95,32 @@ if(LR_BUILD_TESTS)
         -Werror=int-conversion
     )
     add_test(NAME config COMMAND lr_config_test)
+
+    add_executable(lr_json_test tests/json_test.c src/json.c src/util.c)
+    target_include_directories(lr_json_test PRIVATE src)
+    target_compile_options(lr_json_test PRIVATE
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+        -Werror=implicit-function-declaration
+        -Werror=incompatible-pointer-types
+        -Werror=int-conversion
+    )
+    add_test(NAME json COMMAND lr_json_test)
+
+    # A real loopback server in a thread: framing bugs fail on the host, not on
+    # the Kindle. No external dependencies, no ports left open.
+    find_package(Threads REQUIRED)
+    add_executable(lr_http_test tests/http_test.c src/net.c src/util.c)
+    target_include_directories(lr_http_test PRIVATE src)
+    target_link_libraries(lr_http_test PRIVATE Threads::Threads)
+    target_compile_options(lr_http_test PRIVATE
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+        -Werror=implicit-function-declaration
+        -Werror=incompatible-pointer-types
+        -Werror=int-conversion
+    )
+    add_test(NAME http COMMAND lr_http_test)
 endif()
