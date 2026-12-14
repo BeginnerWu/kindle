@@ -39,29 +39,101 @@ export TMPDIR="$DATA/tmp"
 export LR_DATA="$DATA"
 export LR_ROOT="$DIR"
 
-# Keep the screensaver from covering the reader while it runs.
+# ---- display ownership -------------------------------------------------
+#
+# The Kindle framework keeps painting the home/store page into /dev/fb0 while
+# a KUAL script runs. Page turns then mixed its image with ours, and the top
+# strip it owns was never refreshed by a partial update. So the GUI job is
+# stopped for as long as the reader owns the screen and started again on exit.
+#
+# Stopping that job SIGTERMs its process group, and this script is in that
+# group when KUAL launched it, so TERM is ignored until the job is gone.
+
+INIT=sysv
+[ -x /sbin/initctl ] && INIT=upstart
+
+GUI_JOB=""
+GUI_STOPPED=0
+
+if [ "$INIT" = upstart ]; then
+    for job in lab126_gui framework; do
+        if initctl status "$job" >/dev/null 2>&1; then
+            GUI_JOB=$job
+            break
+        fi
+    done
+fi
+
 PREV_SS=$(lipc-get-prop com.lab126.powerd preventScreenSaver 2>/dev/null || true)
 lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null || true
 
-restore_screensaver() {
+gui_start() {
+    [ "$GUI_STOPPED" = 1 ] || return 0
+    GUI_STOPPED=0
+    if [ -n "$GUI_JOB" ]; then
+        ( cd / && initctl start "$GUI_JOB" ) >/dev/null 2>&1 || true
+    elif [ -x /etc/init.d/framework ]; then
+        ( cd / && /etc/init.d/framework start ) >/dev/null 2>&1 || true
+    fi
+}
+
+cleanup() {
+    gui_start
     if [ -n "${PREV_SS:-}" ]; then
         lipc-set-prop com.lab126.powerd preventScreenSaver "$PREV_SS" 2>/dev/null || true
     else
         lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>/dev/null || true
     fi
 }
-trap restore_screensaver EXIT HUP INT TERM
+
+trap cleanup EXIT HUP INT TERM
+
+gui_stop() {
+    [ "$GUI_STOPPED" = 1 ] && return 0
+    trap '' TERM
+    if [ -n "$GUI_JOB" ]; then
+        initctl stop "$GUI_JOB" >/dev/null 2>&1 && GUI_STOPPED=1
+    elif [ -x /etc/init.d/framework ]; then
+        /etc/init.d/framework stop >/dev/null 2>&1 && GUI_STOPPED=1
+    fi
+    # Wait until the job leaves "start/running", then one more second so its
+    # last frame (a black screen, per the job's stop script) has settled
+    # before we paint page one over it.
+    n=0
+    while [ "$n" -lt 10 ]; do
+        if [ -z "$GUI_JOB" ]; then
+            break
+        fi
+        if ! initctl status "$GUI_JOB" 2>/dev/null | grep -q "start/running"; then
+            break
+        fi
+        sleep 1
+        n=$((n + 1))
+    done
+    sleep 1
+    trap cleanup HUP INT TERM
+}
 
 {
     echo "=== $(date) ==="
     echo "root=$DIR data=$DATA"
 } >> "$LOG"
 
+gui_stop
+echo "gui: stopped ${GUI_JOB:-framework}" >> "$LOG"
+
 "$DIR/bin/lightreader" "$@" >> "$LOG" 2>&1
 rc=$?
 
 if [ "$rc" -ne 0 ]; then
+    # Keep the log on screen long enough to photograph: the GUI is still
+    # stopped, so nobody will paint over it until the timer expires.
+    echo "gui: reader exited $rc, showing the log" >> "$LOG"
     sh "$DIR/showfile.sh" "$LOG" 2>/dev/null || true
+    sleep 15
 fi
+
+gui_start
+echo "gui: started ${GUI_JOB:-framework}" >> "$LOG"
 
 exit "$rc"

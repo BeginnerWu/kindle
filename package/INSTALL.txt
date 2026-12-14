@@ -73,6 +73,13 @@ KUAL -> 轻阅读 -> "打开阅读器（本地文本）"
   Draws sample.txt. Tap the right 60% to go forward, the left 40% to go back,
   swipe left/right for the same, hold your finger for ~1 s to quit.
 
+  The launcher stops the Kindle UI job (lab126_gui) for as long as the reader
+  owns the screen: the framework would otherwise keep painting the home/store
+  page into the framebuffer, which mixed with the book and left its top status
+  strip behind. On exit the UI is started again, so you land on the home
+  screen rather than back in KUAL; if the launcher cannot stop the job it logs
+  that and carries on.
+
 KUAL -> 轻阅读 -> "设备探针（写入日志）"
   The P0 probe, still useful after a firmware update.
 
@@ -85,9 +92,15 @@ KUAL -> 轻阅读 -> "清空缓存"
 a) Text appears at all, in Chinese, without tofu boxes (missing glyphs).
 b) Lines are flush on the right (justified) except the last line of a
    paragraph, and no line begins with 、。，）」 etc.
-c) Page turns are fast and the image does not smear; every 8th turn flashes
-   the whole screen (that is the ghosting cleanup, not a bug).
+c) Page turns are fast, the page is fully replaced (no part of the previous
+   page, the home screen or the store survives), and the image does not smear;
+   every 8th turn flashes the whole screen (ghosting cleanup, not a bug).
 d) Taps near the left/right edge turn pages; a long press leaves the reader.
+
+If the screen shows two images at once (the book plus the home/store page),
+read logs/app.log: a working run logs "gui: stopped lab126_gui" before the
+first reader line. If that line is missing or the stop failed, the framework
+was still drawing and the two images were mixed; send the log.
 
 If the screen stays white, plug the Kindle in and read
 /mnt/us/lightreader/logs/app.log - every startup step is logged there.

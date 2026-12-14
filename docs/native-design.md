@@ -23,6 +23,7 @@ P0 已在真机（KPW3 / 5.16.2.1.1）验证通过：framebuffer 为 `1072x1448,
 | 运行期依赖 `.so`（freetype/curl/sqlite） | **单文件静态依赖仅 libc + libm** | `readelf` 只需校验 soft-float，无 `LD_LIBRARY_PATH` 问题 |
 | Gumbo 解析 HTML | 自写 HTML 子集解析（P1.1，`src/html.c`） | 服务端 HTML 由其自身生成，标签集可控 |
 | SQLite 存进度 | 先 JSON/ini 落盘（`/mnt/us/lightreader/state.*`） | 单机单用户，不需要数据库 |
+| 与系统 UI 共存 | 启动器 `initctl stop lab126_gui`，退出时 `start` | 框架会在脚本运行时继续画主页/商城，翻页会混图 |
 
 字体策略（2026-12-14 修正）：**内置一份中文字体，同时把发现逻辑修对**。真机第一轮
 满屏方框，原因不是“CFF 画不出来”（stb_truetype 1.13 起就能解 Type2/CFF 轮廓），
@@ -329,18 +330,28 @@ typedef struct {
 - 画布：1072×1448，8bpp 灰度，约 1.5 MB。
 - 绘制：白底 → 文本/图片 → 输出到 framebuffer。
 - FBInk 初始化后，用 `fbink_print_raw_data()` 输出整屏或脏区；或用 `fbink_refresh()` 刷新。
-- 刷新策略（参考 KPW3 实测）：
+- 刷新策略（2026-12-14 真机修正）：
 
 | 场景 | 波形 | 说明 |
 | --- | --- | --- |
-| 翻页 | A2（快） | 残影可接受 |
+| 翻页 | DU + `UPDATE_MODE_FULL` | 快、不闪；必须整屏重写，见下 |
 | 每 8 页 | GC16 全刷 | 清残影 |
 | 打开菜单/目录 | GL16 局刷 + 必要时全刷 | 保证可读 |
 | 章节切换 | 全刷 | 清除上一章残影 |
 | 图片 | GC16 | 灰度层次 |
 | 输入/设置 | 局刷 | 避免闪烁 |
 
-- PW3 的 `MXCFB_SEND_UPDATE` 是 72 字节结构；直接 ioctl 时要匹配，否则 `EINVAL`。用 FBInk 可避开这个坑。
+- **屏幕独占**：Kindle 框架（`lab126_gui`）在 KUAL 脚本运行时仍会往 `/dev/fb0` 里画
+  主页/商城。真机上表现为「书页和商城画面混在一起」以及「翻页刷新不完全」——顶部
+  那条状态栏不在我们的刷新区域里，框架画的像素也永远不会被局部刷新纠正。现在
+  启动器在运行阅读器前 `initctl stop lab126_gui`（sysv 固件用
+  `/etc/init.d/framework stop`），退出时再 `start`；停任务会向进程组发 SIGTERM，
+  所以先 `trap '' TERM` 再停，避免把 KUAL 启动的脚本自己杀掉。
+- 即便如此，翻页也不再用「只更新变化像素」的局刷：每次都把整块画布写回 framebuffer，
+  刷新区域取整屏、`update_mode` 用 `FULL`。多一次 1.5 MB memcpy，但排除了面板与
+  framebuffer 不一致时留下的残像。
+- PW3 的 `MXCFB_SEND_UPDATE` 结构必须 72 字节匹配，否则 `EINVAL`（`src/fb.c` 已按
+  真机验证过的布局定义）。
 - 夜间模式：不建议硬件反色（KPW3 支持有限）；用深灰底 + 浅灰字，减少残影。
 - 禁止：动画、渐变、阴影、圆角、实时模糊。
 

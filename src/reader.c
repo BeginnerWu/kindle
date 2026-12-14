@@ -160,26 +160,13 @@ static void paint_page(rstate *st)
 
 static void present(rstate *st, int full)
 {
-    /* Include the header: it carries the page counter, which changes on every
-     * turn. Keeping the region that small is still worth it - the title text
-     * is redrawn over itself, which ghosts far less than moving glyphs. */
-    int y = st->cfg->margin_v - 4;
-
-    if (y < 0) {
-        y = 0;
-    }
-
-    if (full) {
-        /* A whole-screen GC16 flash: the only way to erase accumulated ghosting
-         * completely, so it is used on entry and every N page turns. */
-        lr_fb_blit(&st->fb, st->cv.px, 0, 0, st->cv.w, st->cv.h);
-        lr_fb_update(&st->fb, 0, 0, st->fb.w, st->fb.h, 1);
-        return;
-    }
-
-    lr_fb_blit(&st->fb, st->cv.px + (size_t)y * (size_t)st->cv.w, 0, y,
-               st->cv.w, st->cv.h - y);
-    lr_fb_update(&st->fb, 0, y, st->fb.w, st->fb.h - y, 0);
+    /* Rewrite the whole canvas, every time. A page turn used to redraw only
+     * from the top margin down, so anything the framework had painted above
+     * it (its status bar, a store page) was never touched; and a partial
+     * update cannot erase pixels the panel got from someone else. One memcpy
+     * more, still a single refresh. */
+    lr_fb_blit(&st->fb, st->cv.px, 0, 0, st->cv.w, st->cv.h);
+    lr_fb_update(&st->fb, 0, 0, st->fb.w, st->fb.h, full);
 }
 
 /* Shown before the reader is ready: a font is missing, or the text file is. */

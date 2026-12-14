@@ -210,9 +210,14 @@ int lr_fb_update(lr_fb *fb, int x, int y, int w, int h, int full)
         h = fb->h - y;
     }
 
+    /* Always UPDATE_MODE_FULL, even on a page turn. PARTIAL lets the driver
+     * skip pixels it believes are unchanged, and the framebuffer may have
+     * been written by the Kindle UI since the last update: those pixels then
+     * keep the other image (status bar, store page) on screen forever. FULL
+     * with the DU waveform still does not flash. */
     if (send_update(fb, x, y, w, h, full ? WAVEFORM_MODE_GC16
                                         : WAVEFORM_MODE_DU,
-                    full ? UPDATE_MODE_FULL : UPDATE_MODE_PARTIAL) != 0) {
+                    UPDATE_MODE_FULL) != 0) {
         return -1;
     }
 
