@@ -1,6 +1,6 @@
 # 轻阅读 Kindle 原生版 · 技术设计
 
-版本：v0.1（2026-12-13）
+版本：v0.3（2026-12-14）
 路线：**从零写原生阅读器（C/C++）**
 设备假设：**Kindle Paperwhite 3（KPW3，第 7 代，2015）**，固件 **5.16.2.1.1**
 服务端：**不能改**，只适配现有 HTTP API
@@ -13,6 +13,18 @@
 
 P0 已在真机（KPW3 / 5.16.2.1.1）验证通过：framebuffer 为 `1072x1448, 8bpp, line_length=1088, mxc_epdc_fb`，
 触摸为 `/dev/input/event1`（`cyttsp4_mt`，坐标范围与屏幕一致，无需变换）。
+
+P1.1（v0.3.0）已把网络链路接上，尚待在真机上验收：启动时用 `config.ini` 的
+`url/username/password` 登录，读书架 → 选书 → SSE 目录 → 选章 → 章节 HTML → 分页阅读 →
+进度回写。触摸导航是「长按逐级返回」：阅读页 → 目录 → 书架 → 退出；阅读页右翻到章末自动
+进下一章、左翻到章首自动退上一章。进度进入时按 `chapter_index + chapter_percent` 还原，
+翻页 3 秒防抖 `POST /api/books/{id}/progress`，切章与退出强制保存，字段与 App 一致。
+注意 `chapter_percent` 与 App 相同，存的是 **0..1 的小数**（App 的阅读器用
+`cur / (total - 1)` 报告章内位置），而 `progress_percent` 是 0..100。
+
+HTTP 是自写的 socket 客户端（`src/net.c`），只支持 `http://`：Kindle 固件里没有可链接的
+TLS 库，`https://` 会在日志与屏幕上明确报错，等 P2 再考虑移植 mbedTLS。章节里的图片暂时
+丢弃（`src/html.c` 只保留文字），图片排版仍属 P3。
 
 实际实现与下文设计有几处**有意偏差**，以本文档其余章节为准时要先替换成这些结论：
 

@@ -49,4 +49,17 @@ int lr_draw_text_right(lr_canvas *c, lr_font *f, int right, int baseline,
 int lr_draw_text_center(lr_canvas *c, lr_font *f, int cx, int baseline,
                         const char *s);
 
+/* Width of the longest prefix of s that fits in maxw. When the string has to
+ * be cut, *cut is 1 and an ellipsis should follow; the returned width is the
+ * prefix alone. */
+int lr_fit_prefix(lr_font *f, int maxw, const char *s, size_t *bytes, int *cut);
+
+/* Draw with "…" clipped at maxw. */
+void lr_draw_fit(lr_canvas *c, lr_font *f, int x, int baseline, int maxw,
+                 const char *s);
+void lr_draw_fit_right(lr_canvas *c, lr_font *f, int right, int baseline,
+                       int maxw, const char *s);
+void lr_draw_fit_center(lr_canvas *c, lr_font *f, int cx, int baseline,
+                        int maxw, const char *s);
+
 #endif /* LR_UI_H */

@@ -16,6 +16,11 @@ DIR=$(cd "$(dirname "$0")" && pwd)
 DATA=${LR_DATA:-/mnt/us/lightreader}
 LOG="$DATA/logs/app.log"
 
+SHOW_LOG=0
+for arg in "$@"; do
+    [ "$arg" = "--api" ] && SHOW_LOG=1
+done
+
 mkdir -p "$DATA/logs" "$DATA/cache" "$DATA/tmp"
 
 # /mnt/us is a FAT partition: do not rely on stored exec bits.
@@ -129,12 +134,12 @@ fi
 "$DIR/bin/lightreader" "$@" >> "$LOG" 2>&1
 rc=$?
 
-if [ "$rc" -ne 0 ]; then
+if [ "$rc" -ne 0 ] || [ "$SHOW_LOG" = 1 ]; then
     # Keep the log on screen long enough to photograph: the GUI is still
     # stopped, so nobody will paint over it until the timer expires.
     echo "gui: reader exited $rc, showing the log" >> "$LOG"
     sh "$DIR/showfile.sh" "$LOG" 2>/dev/null || true
-    sleep 15
+    sleep 20
 fi
 
 gui_start

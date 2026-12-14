@@ -1,30 +1,23 @@
 #include "reader.h"
 
 #include <signal.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
-#include "fb.h"
-#include "font.h"
+#include "api.h"
+#include "html.h"
+#include "screen.h"
 #include "text.h"
-#include "touch.h"
-#include "ui.h"
 
 typedef struct {
     lr_config *cfg;
-
-    lr_fb fb;
-    lr_touch touch;
-    lr_font *font;
-
-    unsigned char *canvas;
-    lr_canvas cv;
+    lr_screen *scr;
 
     char *text;
     size_t text_len;
     lr_layout lay;
-    char title[128];
-    char font_path[512];
+    char title[LR_TOC_TITLE];
 
     int width;
     int indent;
@@ -40,6 +33,13 @@ typedef struct {
 
     int page;
     int turns;
+
+    lr_book_session *book;
+    lr_progress *prog;
+    int chapter;
+    int saved_chapter;
+    int saved_page;
+    long long saved_ms;
 } rstate;
 
 static volatile sig_atomic_t g_stop;
@@ -65,14 +65,22 @@ static void sleep_ms(int ms)
     nanosleep(&ts, NULL);
 }
 
+static long long now_ms(void)
+{
+    struct timeval tv;
+
+    gettimeofday(&tv, NULL);
+    return (long long)tv.tv_sec * 1000LL + tv.tv_usec / 1000;
+}
+
 static void compute_metrics(rstate *st)
 {
     int gap = st->line_h / 3;
-    int h = st->fb.h;
+    int h = st->scr->fb.h;
 
-    st->ascent = lr_font_ascent(st->font);
-    st->descent = lr_font_descent(st->font);
-    st->width = st->fb.w - 2 * st->cfg->margin_h;
+    st->ascent = lr_font_ascent(st->scr->font);
+    st->descent = lr_font_descent(st->scr->font);
+    st->width = st->scr->fb.w - 2 * st->cfg->margin_h;
 
     st->header_base = st->cfg->margin_v + st->ascent;
     st->body_top = st->cfg->margin_v + st->line_h + gap;
@@ -89,14 +97,107 @@ static void compute_metrics(rstate *st)
     }
 }
 
-/* ---- painting --------------------------------------------------------- */
+/* ---- progress ---------------------------------------------------------- */
+
+/* The App stores the position inside a chapter as a *fraction*: its reader
+ * reports cur / (total - 1), saves that in chapter_percent, and restores with
+ * page = round(p * (total - 1)). Keep the same unit so both clients land on
+ * the same page. progress_percent, by contrast, is 0..100. */
+static double chapter_percent(const rstate *st)
+{
+    if (st->lay.npages <= 0) {
+        return 0;
+    }
+    if (st->lay.npages == 1) {
+        return 1;
+    }
+    return (double)st->page / (double)(st->lay.npages - 1);
+}
+
+static double global_percent(const rstate *st)
+{
+    int n;
+
+    if (!st->book || !st->book->toc || st->book->toc->count <= 0) {
+        return chapter_percent(st) * 100.0;
+    }
+    n = st->book->toc->count;
+    return ((double)st->chapter + chapter_percent(st)) * 100.0 / (double)n;
+}
+
+/* A 401 anywhere (progress put, chapter fetch) means the token expired: log in
+ * again with the credentials from config.ini, like the App does. */
+static int relogin(rstate *st, char *err, size_t cap)
+{
+    if (!st->book || !st->book->net) {
+        snprintf(err, cap, "no server connection");
+        return -1;
+    }
+    err[0] = '\0';
+    return lr_api_login(st->book->net, st->cfg->user, st->cfg->pass, err, cap);
+}
+
+/* Debounced on page turns, forced on chapter changes and when leaving. */
+static void save_progress(rstate *st, int force)
+{
+    lr_progress p;
+    char err[256];
+    char lerr[200];
+    long long now;
+    int rc;
+
+    if (!st->book || !st->prog) {
+        return;
+    }
+    if (!force && st->saved_chapter == st->chapter &&
+        st->saved_page == st->page) {
+        return;
+    }
+    now = now_ms();
+    if (!force && now - st->saved_ms <
+                      (long long)st->cfg->progress_debounce * 1000LL) {
+        return;
+    }
+
+    memset(&p, 0, sizeof(p));
+    p.chapter_index = st->chapter;
+    if (st->chapter >= 0 && st->chapter < st->book->toc->count) {
+        snprintf(p.chapter_title, sizeof(p.chapter_title), "%s",
+                 st->book->toc->items[st->chapter].title);
+    }
+    p.chapter_percent = chapter_percent(st);
+    p.progress_percent = global_percent(st);
+    p.scroll_top = 0;
+
+    err[0] = '\0';
+    rc = lr_api_progress_put(st->book->net, st->book->id, &p, err,
+                             sizeof(err));
+    if (rc != 0 && strstr(err, "过期") &&
+        relogin(st, lerr, sizeof(lerr)) == 0) {
+        err[0] = '\0';
+        rc = lr_api_progress_put(st->book->net, st->book->id, &p, err,
+                                 sizeof(err));
+    }
+    if (rc == 0) {
+        st->saved_chapter = st->chapter;
+        st->saved_page = st->page;
+        st->saved_ms = now;
+        *st->prog = p;
+        lr_log("reader: progress chapter=%d page=%d (%.1f%% of book)",
+               p.chapter_index, st->page, p.progress_percent);
+    } else {
+        lr_log("reader: progress save failed: %s", err);
+    }
+}
+
+/* ---- painting ---------------------------------------------------------- */
 
 static void paint_page(rstate *st)
 {
-    lr_canvas *c = &st->cv;
-    lr_font *f = st->font;
+    lr_canvas *c = &st->scr->cv;
+    lr_font *f = st->scr->font;
     int mh = st->cfg->margin_h;
-    int right = st->fb.w - mh;
+    int right = st->scr->fb.w - mh;
     int first;
     int last;
     int i;
@@ -108,10 +209,12 @@ static void paint_page(rstate *st)
 
     lr_canvas_clear(c, 255);
 
-    /* Header: title on the left, page counter on the right. */
-    lr_draw_text(c, f, mh, st->header_base, st->title);
+    /* Header: chapter (or file) name on the left, page counter on the right. */
     snprintf(buf, sizeof(buf), "%d / %d", st->page + 1, st->lay.npages);
     lr_draw_text_right(c, f, right, st->header_base, buf);
+    lr_draw_fit(c, f, mh, st->header_base,
+                st->width - lr_measure(f, buf, 0, strlen(buf)) - 24,
+                st->title);
     lr_canvas_hline(c, mh, st->sep_top, st->width, 1, 170);
 
     /* Body. */
@@ -146,12 +249,11 @@ static void paint_page(rstate *st)
 
     /* Footer. */
     {
-        int pct = st->lay.npages > 0
-                      ? (int)(((long)(st->page + 1) * 100L) / st->lay.npages)
-                      : 100;
+        int pct = (int)(global_percent(st) + 0.5);
         int fy = st->footer_base - st->ascent - 6;
         char pctbuf[16];
-        const char *hint = "点右翻页·上下滑调字号·长按退出";
+        const char *hint = st->book ? "点右翻页·上滑调字号·长按返回"
+                                    : "点右翻页·上下滑调字号·长按退出";
 
         lr_canvas_hline(c, mh, fy, st->width, 1, 170);
         snprintf(pctbuf, sizeof(pctbuf), "%d%%", pct);
@@ -161,7 +263,7 @@ static void paint_page(rstate *st)
          * the docs still describe it. */
         if (lr_measure(f, pctbuf, 0, strlen(pctbuf)) + 28 +
                 lr_measure(f, hint, 0, strlen(hint)) > st->width) {
-            hint = "点右翻页·长按退出";
+            hint = st->book ? "点右翻页·长按返回" : "点右翻页·长按退出";
         }
         lr_draw_text_right(c, f, right, st->footer_base, hint);
     }
@@ -169,13 +271,7 @@ static void paint_page(rstate *st)
 
 static void present(rstate *st, int full)
 {
-    /* Rewrite the whole canvas, every time. A page turn used to redraw only
-     * from the top margin down, so anything the framework had painted above
-     * it (its status bar, a store page) was never touched; and a partial
-     * update cannot erase pixels the panel got from someone else. One memcpy
-     * more, still a single refresh. */
-    lr_fb_blit(&st->fb, st->cv.px, 0, 0, st->cv.w, st->cv.h);
-    lr_fb_update(&st->fb, 0, 0, st->fb.w, st->fb.h, full);
+    lr_screen_present(st->scr, full);
 }
 
 /* Vertical swipes resize the text in place. The layout is rebuilt from the
@@ -201,7 +297,7 @@ static void set_font_size(rstate *st, int px)
         return;
     }
 
-    nf = lr_font_open(st->font_path, px);
+    nf = lr_font_open(st->scr->font_path, px);
     if (!nf) {
         lr_log("reader: no font at %d px", px);
         return;
@@ -211,23 +307,28 @@ static void set_font_size(rstate *st, int px)
         anchor = st->lay.lines[st->lay.pages[st->page]].start;
     }
 
-    old = st->font;
+    old = st->scr->font;
     old_h = st->line_h;
     old_px = st->cfg->font_size;
 
-    st->font = nf;
+    st->scr->font = nf;
+    st->scr->font_px = px;
     st->cfg->font_size = px;
     st->indent = px * 2;
     st->line_h = (int)((float)px * st->cfg->line_height + 0.5f);
+    st->scr->line_h = st->line_h;
     compute_metrics(st);
 
-    if (lr_layout_run(&nl, st->text, st->text_len, reader_advance, st->font,
-                      st->width, st->line_h, st->body_h, st->indent) != 0) {
+    if (lr_layout_run(&nl, st->text, st->text_len, reader_advance,
+                      st->scr->font, st->width, st->line_h, st->body_h,
+                      st->indent) != 0) {
         lr_log("reader: relayout failed at %d px", px);
-        st->font = old;
-        st->line_h = old_h;
+        st->scr->font = old;
+        st->scr->font_px = old_px;
+        st->scr->line_h = old_h;
         st->cfg->font_size = old_px;
         st->indent = old_px * 2;
+        st->line_h = old_h;
         compute_metrics(st);
         lr_font_close(nf);
         return;
@@ -258,22 +359,119 @@ static void set_font_size(rstate *st, int px)
 
     paint_page(st);
     present(st, 1);
+    save_progress(st, 0);
 }
 
-/* Shown before the reader is ready: a font is missing, or the text file is. */
-static void show_message(rstate *st, const char *line1, const char *line2)
-{
-    int cy = st->fb.h / 2;
+/* ---- chapter loading (network mode) ------------------------------------ */
 
-    lr_canvas_clear(&st->cv, 255);
-    if (line1) {
-        lr_draw_text_center(&st->cv, st->font, st->fb.w / 2, cy - 40, line1);
+static int page_for_percent(int npages, double pct)
+{
+    int page;
+
+    if (npages <= 0) {
+        return 0;
     }
-    if (line2) {
-        lr_draw_text_center(&st->cv, st->font, st->fb.w / 2, cy + 20, line2);
+    if (pct < 0) {
+        return npages - 1;
     }
-    lr_fb_blit(&st->fb, st->cv.px, 0, 0, st->cv.w, st->cv.h);
-    lr_fb_update(&st->fb, 0, 0, st->fb.w, st->fb.h, 1);
+    if (pct > 1) {
+        pct = 1;
+    }
+    page = (int)(pct * (double)(npages - 1) + 0.5);
+    if (page >= npages) {
+        page = npages - 1;
+    }
+    if (page < 0) {
+        page = 0;
+    }
+    return page;
+}
+
+static int open_chapter(rstate *st, int idx, double pct)
+{
+    lr_toc *toc = st->book->toc;
+    const lr_toc_item *item;
+    const char *href = "";
+    long start = 0;
+    long end = -1;
+    char err[256];
+    char *html = NULL;
+    char *plain = NULL;
+    size_t hlen = 0;
+    size_t tlen = 0;
+    lr_layout lay;
+    int use_href;
+    int rc;
+
+    if (idx < 0 || idx >= toc->count) {
+        return -1;
+    }
+    item = &toc->items[idx];
+    use_href = strcmp(toc->format, "epub") == 0 && item->href[0] != '\0';
+    if (use_href) {
+        href = item->href;
+    } else {
+        start = item->line;
+        if (idx + 1 < toc->count) {
+            end = toc->items[idx + 1].line;
+        } else if (toc->total_lines > 0) {
+            end = toc->total_lines;
+        }
+    }
+
+    lr_screen_message(st->scr, "正在加载章节",
+                      item->title[0] ? item->title : st->book->title);
+    err[0] = '\0';
+    rc = lr_api_chapter(st->book->net, st->book->id, idx, href, start, end,
+                        &html, &hlen, err, sizeof(err));
+    if (rc != 0 && strstr(err, "过期")) {
+        /* Same behaviour as the App: a 401 anywhere means log in again and
+         * replay the request once. */
+        char lerr[200];
+
+        if (relogin(st, lerr, sizeof(lerr)) == 0) {
+            err[0] = '\0';
+            rc = lr_api_chapter(st->book->net, st->book->id, idx, href, start,
+                                end, &html, &hlen, err, sizeof(err));
+        } else {
+            snprintf(err, sizeof(err), "%s", lerr);
+        }
+    }
+    if (rc != 0) {
+        lr_log("reader: chapter %d failed: %s", idx, err);
+        lr_screen_message(st->scr, "章节加载失败", err);
+        return -1;
+    }
+    plain = lr_html_to_text(html, hlen, &tlen);
+    free(html);
+    if (!plain || tlen == 0) {
+        lr_log("reader: chapter %d has no text", idx);
+        free(plain);
+        lr_screen_message(st->scr, "章节内容为空", item->title);
+        return -1;
+    }
+    if (lr_layout_run(&lay, plain, tlen, reader_advance, st->scr->font,
+                      st->width, st->line_h, st->body_h, st->indent) != 0) {
+        lr_log("reader: layout failed for chapter %d", idx);
+        free(plain);
+        lr_screen_message(st->scr, "排版失败", item->title);
+        return -1;
+    }
+
+    free(st->text);
+    lr_layout_free(&st->lay);
+    st->text = plain;
+    st->text_len = tlen;
+    st->lay = lay;
+    st->chapter = idx;
+    st->page = page_for_percent(lay.npages, pct);
+    snprintf(st->title, sizeof(st->title), "%s",
+             item->title[0] ? item->title : st->book->title);
+
+    lr_log("reader: chapter %d \"%s\" %lu bytes, %d lines, %d pages", idx,
+           st->title, (unsigned long)tlen, lay.nlines, lay.npages);
+    save_progress(st, 1);
+    return 0;
 }
 
 /* ---- text source ------------------------------------------------------ */
@@ -308,111 +506,83 @@ static void base_name(const char *path, char *out, size_t cap)
 
 /* ---- entry ------------------------------------------------------------ */
 
-int lr_reader_run(lr_config *cfg)
+static void show_cjk_hint(rstate *st)
+{
+    lr_screen_message(st->scr, "No Chinese font",
+                      "copy a .ttf to lightreader/fonts");
+    lr_screen_wait_touch(st->scr, 30000);
+}
+
+static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
+                       lr_progress *prog)
 {
     rstate st;
-    const char *text_path;
     int rc = 0;
+    int chapter = 0;
+    double restore_pct = 0;
 
     memset(&st, 0, sizeof(st));
     st.cfg = cfg;
+    st.scr = scr;
+    st.line_h = scr->line_h;
+    st.indent = scr->font_px * 2;
+    st.saved_chapter = -1;
+    st.saved_page = -1;
 
-    if (lr_fb_open(&st.fb, "/dev/fb0") != 0) {
-        lr_log("reader: no framebuffer, giving up");
-        return 1;
-    }
-
-    st.canvas = lr_xmalloc((size_t)st.fb.w * (size_t)st.fb.h);
-    lr_canvas_init(&st.cv, st.canvas, st.fb.w, st.fb.h);
-
-    /* Font first: without it nothing else can be drawn, not even an error.
-     * A face with Latin glyphs but no renderable Chinese is worse than none:
-     * it turns the whole book into boxes, so it is never used as a fallback. */
-    if (!lr_font_find(cfg->font, 1, st.font_path, sizeof(st.font_path))) {
-        lr_log("reader: no font can render 中文; looking for one to show a hint");
-        if (!lr_font_find(cfg->font, 0, st.font_path, sizeof(st.font_path))) {
-            lr_log("reader: no usable font at all");
-            free(st.canvas);
-            lr_fb_close(&st.fb);
-            return 2;
-        }
-        st.font = lr_font_open(st.font_path, cfg->font_size);
-        if (!st.font) {
-            free(st.canvas);
-            lr_fb_close(&st.fb);
-            return 2;
-        }
-        st.line_h = (int)((float)cfg->font_size * cfg->line_height + 0.5f);
-        compute_metrics(&st);
-        show_message(&st, "No Chinese font",
-                     "copy a .ttf to lightreader/fonts");
-        lr_log("reader: hint shown, font=%s", st.font_path);
-        if (lr_touch_open(&st.touch, cfg->touch_device) == 0) {
-            lr_touch_ev ev;
-
-            lr_touch_wait(&st.touch, 30000, &ev);
-            lr_touch_close(&st.touch);
-        } else {
-            sleep_ms(15000);
-        }
-        lr_font_close(st.font);
-        free(st.canvas);
-        lr_fb_close(&st.fb);
+    if (scr->no_cjk) {
+        show_cjk_hint(&st);
         return 6;
     }
-    st.font = lr_font_open(st.font_path, cfg->font_size);
-    if (!st.font) {
-        free(st.canvas);
-        lr_fb_close(&st.fb);
-        return 2;
-    }
-    lr_log("reader: font=%s size=%d", st.font_path, cfg->font_size);
-
-    st.line_h = (int)((float)cfg->font_size * cfg->line_height + 0.5f);
     compute_metrics(&st);
 
-    text_path = resolve_text_path(cfg);
-    st.text = lr_read_file(text_path, &st.text_len);
-    if (!st.text) {
-        lr_log("reader: cannot read %s", text_path);
-        show_message(&st, "Cannot read text file", text_path);
-        if (lr_touch_open(&st.touch, cfg->touch_device) == 0) {
-            lr_touch_ev ev;
-
-            lr_touch_wait(&st.touch, 15000, &ev);
-            lr_touch_close(&st.touch);
-        } else {
-            sleep_ms(15000);
+    if (book) {
+        st.book = book;
+        st.prog = prog;
+        if (!book->toc || book->toc->count <= 0) {
+            lr_screen_message(scr, "目录为空", book->title);
+            lr_screen_wait_touch(scr, 8000);
+            return 3;
         }
-        lr_font_close(st.font);
-        free(st.canvas);
-        lr_fb_close(&st.fb);
-        return 3;
-    }
-    base_name(text_path, st.title, sizeof(st.title));
-    lr_log("reader: text=%s (%lu bytes)", text_path,
-           (unsigned long)st.text_len);
+        if (prog) {
+            chapter = prog->chapter_index;
+            restore_pct = prog->chapter_percent;
+        }
+        if (chapter < 0) {
+            chapter = 0;
+        }
+        if (chapter >= book->toc->count) {
+            chapter = book->toc->count - 1;
+        }
+        if (open_chapter(&st, chapter, restore_pct) != 0) {
+            lr_screen_wait_touch(scr, 8000);
+            return 3;
+        }
+    } else {
+        const char *text_path = resolve_text_path(cfg);
 
-    {
-        int indent = cfg->font_size * 2;
-
-        st.indent = indent;
+        st.text = lr_read_file(text_path, &st.text_len);
+        if (!st.text) {
+            lr_log("reader: cannot read %s", text_path);
+            lr_screen_message(scr, "Cannot read text file", text_path);
+            lr_screen_wait_touch(scr, 15000);
+            return 3;
+        }
+        base_name(text_path, st.title, sizeof(st.title));
+        lr_log("reader: text=%s (%lu bytes)", text_path,
+               (unsigned long)st.text_len);
         if (lr_layout_run(&st.lay, st.text, st.text_len, reader_advance,
-                          st.font, st.width, st.line_h, st.body_h,
-                          indent) != 0) {
+                          scr->font, st.width, st.line_h, st.body_h,
+                          st.indent) != 0) {
             lr_log("reader: layout failed");
             lr_layout_free(&st.lay);
             free(st.text);
-            lr_font_close(st.font);
-            free(st.canvas);
-            lr_fb_close(&st.fb);
             return 4;
         }
+        lr_log("reader: %d lines, %d pages, %d lines/page", st.lay.nlines,
+               st.lay.npages, st.lines_per_page);
     }
-    lr_log("reader: %d lines, %d pages, %d lines/page", st.lay.nlines,
-           st.lay.npages, st.lines_per_page);
 
-    if (lr_touch_open(&st.touch, cfg->touch_device) != 0) {
+    if (!scr->touch_open) {
         /* Still show the first page, but the user cannot turn it. */
         lr_log("reader: touch unavailable; showing one page");
         paint_page(&st);
@@ -431,7 +601,7 @@ int lr_reader_run(lr_config *cfg)
 
     while (!g_stop) {
         lr_touch_ev ev;
-        int got = lr_touch_wait(&st.touch, 500, &ev);
+        int got = lr_touch_wait(&scr->touch, 500, &ev);
         int next = st.page;
 
         if (got < 0) {
@@ -443,9 +613,9 @@ int lr_reader_run(lr_config *cfg)
 
         switch (ev.kind) {
         case LR_GESTURE_TAP:
-            if (ev.x > st.fb.w * 3 / 5) {
+            if (ev.x > scr->fb.w * 3 / 5) {
                 next = st.page + 1;
-            } else if (ev.x < st.fb.w * 2 / 5) {
+            } else if (ev.x < scr->fb.w * 2 / 5) {
                 next = st.page - 1;
             }
             break;
@@ -463,9 +633,9 @@ int lr_reader_run(lr_config *cfg)
             set_font_size(&st, st.cfg->font_size - 4);
             continue;
         case LR_GESTURE_LONG:
-            lr_log("reader: long press at %d,%d -> exit", ev.x, ev.y);
-            g_stop = 1;
-            continue;
+            lr_log("reader: long press at %d,%d -> %s", ev.x, ev.y,
+                   book ? "toc" : "exit");
+            goto out;
         default:
             break;
         }
@@ -473,13 +643,20 @@ int lr_reader_run(lr_config *cfg)
         if (next == st.page) {
             continue;
         }
-        if (next < 0) {
-            next = 0;
-        }
         if (next >= st.lay.npages) {
-            next = st.lay.npages - 1;
+            if (book && st.chapter + 1 < book->toc->count &&
+                open_chapter(&st, st.chapter + 1, 0) == 0) {
+                paint_page(&st);
+                present(&st, 1);
+            }
+            continue;
         }
-        if (next == st.page) {
+        if (next < 0) {
+            if (book && st.chapter > 0 &&
+                open_chapter(&st, st.chapter - 1, -1) == 0) {
+                paint_page(&st);
+                present(&st, 1);
+            }
             continue;
         }
 
@@ -493,20 +670,44 @@ int lr_reader_run(lr_config *cfg)
 
             present(&st, full);
         }
+        save_progress(&st, 0);
     }
 
 out:
-    lr_touch_close(&st.touch);
+    if (book) {
+        save_progress(&st, 1);
+    }
     /* Leave the panel clean: the Kindle UI repaints on top of whatever is
      * there, and a white page makes that transition invisible. */
-    lr_canvas_clear(&st.cv, 255);
-    lr_fb_blit(&st.fb, st.cv.px, 0, 0, st.cv.w, st.cv.h);
-    lr_fb_update(&st.fb, 0, 0, st.fb.w, st.fb.h, 1);
+    lr_canvas_clear(&scr->cv, 255);
+    lr_screen_present(scr, 1);
 
     lr_layout_free(&st.lay);
     free(st.text);
-    lr_font_close(st.font);
-    free(st.canvas);
-    lr_fb_close(&st.fb);
     return rc;
+}
+
+int lr_reader_run(lr_config *cfg)
+{
+    lr_screen scr;
+    int rc;
+
+    rc = lr_screen_open(&scr, cfg);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = reader_main(cfg, &scr, NULL, NULL);
+    lr_screen_close(&scr);
+    return rc;
+}
+
+int lr_reader_run_book(lr_config *cfg, lr_screen *scr,
+                       lr_book_session *book, lr_progress *prog)
+{
+    return reader_main(cfg, scr, book, prog);
+}
+
+int lr_reader_stopped(void)
+{
+    return g_stop != 0;
 }

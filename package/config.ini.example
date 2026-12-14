@@ -7,14 +7,17 @@
 [server]
 ; Base URL of your 轻阅读 server. Use the LAN IP, not "lr.local":
 ; the Kindle's resolver may not know that name.
-url = http://192.168.1.10:8000
+; Plain http:// only for now: the binary links no TLS library, and an
+; https:// URL is reported on screen instead of failing silently.
+url = http://192.168.32.10:58082
 username =
 password =
-; 1 = skip TLS certificate checks (self-signed HTTPS)
+; kept for a future TLS build; currently unused
 insecure_tls = 0
-; seconds
+; seconds. read_timeout is per read; the toc stream gets 120 s regardless
+; because the server builds the table of contents during the request.
 connect_timeout = 10
-read_timeout = 30
+read_timeout = 60
 
 [reader]
 ; Tuned on a 1072 px wide KPW3: font_size is one em (like CSS), 40 px gives

@@ -23,6 +23,8 @@ add_executable(lightreader
     src/json.c
     src/html.c
     src/api.c
+    src/screen.c
+    src/app.c
 )
 
 target_include_directories(lightreader PRIVATE src)

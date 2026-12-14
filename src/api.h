@@ -51,7 +51,9 @@ typedef struct {
 typedef struct {
     int chapter_index;
     char chapter_title[LR_BOOK_CTITLE];
+    /* Fraction of the current chapter, 0..1: this is what the App writes. */
     double chapter_percent;
+    /* Whole book, 0..100. */
     double progress_percent;
     long scroll_top;
     int in_bookshelf;

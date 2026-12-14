@@ -12,6 +12,7 @@
 | 开发环境 | Windows；用 GitHub Actions 交叉编译（`koxtoolchain` / `kindlepw2`） |
 | 首版范围 | 文字章节 + 进度同步；PDF 放后期 |
 | 接管程度 | 先与原生系统共存，稳定后再考虑开机直达 |
+| 网络 | 自写 socket HTTP 客户端，仅 `http://`（局域网）；TLS 未链接 |
 
 ## 三条关键结论
 
@@ -23,18 +24,23 @@
 
 ```
 Kindle (C11, armel, 无第三方库)
-  main ──┬─ reader   阅读界面（分页 / 翻页 / 刷新策略）
+  main ──┬─ app      书架 / 目录 / 登录（共享 screen）
+         ├─ reader   阅读界面（分页 / 翻页 / 刷新策略 / 章节切换 / 进度）
          ├─ text     断行与分页（中英混排、避头尾）
          ├─ font     stb_truetype 栅格化 + LRU 字形缓存（mmap 字体，不占内存）
-         ├─ ui       8bpp 灰度画布（字形混合、两端对齐）
+         ├─ ui       8bpp 灰度画布（字形混合、两端对齐、省略号截断）
          ├─ fb       /dev/fb0 + MXCFB ioctl（DU / GL16 / GC16）
          ├─ touch    /dev/input/event1（cyttsp4_mt → 点击 / 滑动 / 长按）
-         └─ 后续：http + json + html 子集解析 → 现有 API
+         ├─ screen   framebuffer + 字体 + 触摸，只开一次
+         ├─ net      自写 HTTP/1.1（IPv4/IPv6、Content-Length、chunked）
+         ├─ json     严格 JSON 解析（含 \uXXXX / 代理对）
+         ├─ api      登录 / 书架 / 目录 SSE / 章节 / 进度
+         └─ html     章节 HTML 子集 → 段落文本
 ```
 
 - 章节：`GET /api/books/{id}/chapter/{i}` 返回 HTML → 本地解析、断行、分页
 - PDF：`GET /api/books/{id}/pdf_stream`（支持 Range）→ MuPDF
-- 进度：`GET/PUT /api/books/{id}/progress`，字段与 App 完全一致
+- 进度：`GET/POST /api/books/{id}/progress`，字段与 App 完全一致
 - 登录：MVP 用 USB 编辑 `config.ini`，不在墨水屏上做键盘
 
 ## 仓库结构
@@ -49,12 +55,22 @@ src/font.c                          stb_truetype 封装、字形缓存、字体�
 src/ui.c                            画布与文字绘制
 src/fb.c                            framebuffer 与 e-ink 波形
 src/touch.c                         evdev 触摸 → 手势
+src/screen.c                        framebuffer + 字体 + 触摸，全局只开一次
+src/app.c                           书架 / 目录界面与登录流程
+src/net.c                           自写 HTTP/1.1 客户端（http only）
+src/json.c                          小型 JSON 解析与转义
+src/api.c                           登录 / 书架 / 目录 SSE / 章节 / 进度
+src/html.c                          章节 HTML 子集 → 段落文本
 src/probe.c                         P0 探针（保留，用于换机/换固件）
 src/config.c                        config.ini 读取与单行写回（字号）
 src/stb_truetype.h                  单个头文件的 TrueType 实现（public domain）
 tests/text_test.c                   断行回归测试（host 上跑，无需字体）
 tests/font_test.c                   内置字体真的能栅格化中文（host 上跑）
 tests/config_test.c                 config.ini 只改 font_size，注释与服务器配置不丢（host 上跑）
+tests/json_test.c                   JSON：CJK 转义、代理对、畸形输入
+tests/html_test.c                   HTML → 段落：标签、实体、脚本、图片、纯文本
+tests/http_test.c                   本机起真实 HTTP 服务：Content-Length / chunked / 204 / EOF
+tests/api_test.c                    假服务端：登录 / 书架 / SSE 目录 / 章节 / 进度 / 401
 package/                            KUAL 安装包素材
   sample.txt                        本地样张（首次启动复制到数据目录）
   fonts/wqy-microhei.ttc            内置中文 TrueType 字体（Apache-2.0，5 MB）
@@ -71,7 +87,7 @@ docs/apk-analysis.md                APK / HarmonyOS 工程拆解、功能与 API
 docs/design.md                      备选方案（KOReader），仅作对照
 ```
 
-## 当前进度（P0 通过，P1.0 待上机）
+## 当前进度（P0/P1.0 真机通过，P1.1 待上机）
 
 P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_length=1088 / mxc_epdc_fb`，
 触摸 `event1 = cyttsp4_mt`，坐标范围与屏幕一致（不需要坐标变换）。
@@ -92,7 +108,16 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
       停掉 `lab126_gui`，翻页改为整屏重写 + `UPDATE_MODE_FULL`，退出时恢复系统 UI
 - [x] host 单测：`ctest` 跑断行不变量（行不超宽、行首无标点、页码单调递增）+ 内置字体可渲染中文 + `config.ini` 只改一行
 - [ ] 上机确认 P1.0（第三轮）：40px 观感、滑动调字号、翻页不糊、残影可接受
-- [ ] P1.1：登录 → 书架 → 目录（SSE）→ 章节 HTML → 进度回写
+- [x] **P1.1 网络链路**（v0.3.0）：`config.ini` 登录 → 书架列表 → 目录 SSE（进度/完成/错误）
+      → 章节按 `href` 或 `start/end` 拉取 → HTML 转段落 → 分页阅读 → 进度回写
+- [x] **P1.1 进度**：进入书时按 `chapter_index + chapter_percent` 还原；翻页 3 秒防抖
+      `POST /api/books/{id}/progress`，退出/切章强制保存；字段与 App 相同
+- [x] **P1.1 导航**：书架点书 → 目录点章 → 阅读；阅读页右翻到章末自动进下一章，
+      左翻到章首自动退上一章；长按逐级返回（阅读→目录→书架→退出）
+- [x] **P1.1 网络实现**：自写 HTTP/1.1（`getaddrinfo`、自管连接超时、Content-Length、
+      chunked、SSE 行解析）、严格 JSON、URL 编码；HTTPS 会明确报错，待后续移植 TLS
+- [ ] 上机确认 P1.1：真实服务器登录/书架/目录/章节、翻页流畅、退出重进能回到原页、
+      手机端能看到同一条进度
 
 ## 怎么开始
 
@@ -105,26 +130,32 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
    把 `dist\extensions\` 拷进 Kindle 根目录（覆盖旧版本即可），详见 [docs/install.md](docs/install.md)。
    已有 `config.ini` 不会被覆盖：把 `[reader]` 的 `font_size` 改成 40（其余保持原样），
    或者进阅读器后向上滑调大好，程序会自己写回那一行。
-2. 在 Kindle 上依次运行 KUAL 里的「字体列表」和「打开阅读器（本地文本）」，
-   把 **`/mnt/us/lightreader/logs/fonts.txt`** 和屏幕效果反馈给我。
-3. 在能访问服务器的 Windows 上抓一份真实样本（脱敏后再提交）：
+2. 在 `/mnt/us/lightreader/config.ini` 里填好 `[server]` 的 `url`/`username`/`password`
+   （`url` 形如 `http://192.168.32.10:58082`，暂不支持 `https`）。然后在 Kindle 上依次运行
+   KUAL 里的「接口自检（显示日志）」和「打开书架 / 阅读器」：
+   - 自检会把服务器、登录、书架、目录、章节的结果写进
+     **`/mnt/us/lightreader/logs/app.log`** 并显示在屏幕上（`eips` 只能显示 ASCII，
+     中文标题会丢，但 id/百分比/错误码都在）；
+   - 书架：点书打开；左右滑翻页；点底部刷新；长按退出。
+3. 目录：点章节进入；左右滑翻页；点顶部或长按返回书架。阅读页：点左右/左右滑翻页，
+   章末自动进下一章；上下滑调字号；长按回目录。
+4. P1.1 的验收标准是「打开一本书 → 连续读 30 分钟 → 退出重进回到原页，且手机端进度一致」。
+   若要在电脑上核对，可继续用真实样本：
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File tools\fetch-sample.ps1 `
-       -Server http://192.168.1.10:8000 -User yourname
+       -Server http://192.168.32.10:58082 -User yourname
    ```
 
    产出 `docs\samples\<bookId>\`：`toc.json`、`chapter0.html`、`progress.json`。
-   这三个文件决定 HTML 解析器与进度映射的真实需求。
-4. 然后进入 P1.1，验收标准是「打开一本书 → 连续读 30 分钟 → 进度与手机端一致」。
 
 ## 里程碑
 
 | 阶段 | 内容 | 估算 |
 | --- | --- | --- |
 | P0 | 工具链、探针、KUAL 打包 | ✅ 真机通过 |
-| P1.0 | 本地文本：字体、断行、分页、翻页、刷新 | 上机第一轮已过，字体问题已修，待第二轮 |
-| P1.1 | 登录、书架、目录、章节 HTML、进度 | 3–4 周 |
+| P1.0 | 本地文本：字体、断行、分页、翻页、刷新 | ✅ 真机三轮（40px 观感待确认） |
+| P1.1 | 登录、书架、目录、章节 HTML、进度 | ✅ 已实现，待真机验收 |
 | P2 | 书库/搜索、封面图片、主题排版、书签、刷新调优 | 3–4 周 |
 | P3 | PDF（MuPDF）、笔记、下载管理 | 3–4 周 |
 | P4 | 开机直达（可选，含恢复脚本） | 1 周 |

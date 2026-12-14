@@ -146,7 +146,8 @@ KUAL → 轻阅读：
 
 | 菜单项 | 作用 |
 | --- | --- |
-| 打开阅读器（本地文本） | 全屏绘制 `sample.txt`：点右侧翻页、点左侧回退、上下滑调字号、长按约 1 秒退出 |
+| 打开书架 / 阅读器 | 登录 → 书架 → 目录 → 阅读（P1.1）；未填 `[server]` 时自动回退到 `sample.txt` |
+| 接口自检（显示日志） | `lightreader --api`：登录、书架、目录、章节各走一遍，结果写日志并显示 20 秒 |
 | 设备探针（写入日志） | 跑探针，写 `probe.txt`，并把前 22 行直接画到屏幕上 |
 | 字体列表（写入日志） | 列出可用的 TrueType 字体与自动选中的那一个，写 `fonts.txt` |
 | 清空缓存 | 删 `cache/*` 和 `state.db` |
@@ -204,7 +205,7 @@ dir: /usr/java/lib/fonts yes
 它会被优先选中；也可以在 `config.ini` 里用 `font = 完整路径` 指定。固件自带的中文面
 如果排在候选 48 个之后（真机第一轮就是这样漏掉的），现在会把整个目录扫完再找。
 
-再跑「打开阅读器（本地文本）」，应当看到 `sample.txt` 的中文样张：
+再跑「打开书架 / 阅读器」（`[server]` 留空时它会自动回退到本地文本模式），应当看到 `sample.txt` 的中文样张：
 
 | 检查项 | 期望 | 不符合时 |
 | --- | --- | --- |
@@ -237,10 +238,42 @@ gui: started lab126_gui
 
 ```
 fb: 1072x1448 8bpp line_length=1088 id=mxc_epdc_fb
-reader: font=/mnt/us/extensions/lightreader/assets/fonts/wqy-microhei.ttc size=32
-reader: text=/mnt/us/lightreader/sample.txt (3943 bytes)
-reader: 96 lines, 4 pages, 25 lines/page
+screen: font=/mnt/us/extensions/lightreader/assets/fonts/wqy-microhei.ttc size=40 touch=1
+app: login ok
+app: shelf has 12 books
+api: toc 305 entries, format=epub
+reader: chapter 12 "第三章 雨夜" 51234 bytes, 2100 lines, 88 pages
+reader: progress chapter=12 page=7 (4.2% of book)
 ```
+
+### 3.3 P1.1：联网阅读
+
+先在 `/mnt/us/lightreader/config.ini` 填好 `[server]`（`url` 形如
+`http://192.168.32.10:58082`，只支持 `http://`），然后：
+
+1. KUAL →「接口自检（显示日志）」。屏幕上应依次出现 `api: login ok`、
+   `api: shelf has N book(s)`、`api: toc ... chapter(s)`、`api: chapter 0 is ...
+   bytes of html`，20 秒后回到 KUAL。中文标题在 `eips` 上会丢，看
+   `/mnt/us/lightreader/logs/app.log` 里的完整行。
+2. KUAL →「打开书架 / 阅读器」：书架显示书名与百分比；点左右翻页、点书打开、
+   点底部刷新、长按退出。
+3. 目录页：点章节进入；左右滑翻页；点顶部或长按回书架。
+4. 阅读页：点右/左或左右滑翻页；到章末自动进下一章，到章首自动退上一章；
+   上下滑调字号；长按回目录。
+
+| 检查项 | 期望 | 不符合时 |
+| --- | --- | --- |
+| 登录 | 5 秒内显示书架；Wi-Fi 未就绪时每 10 秒自动重试 | 自检看 `api: login failed` 的原因 |
+| 书架 | 书名按行截断加 `…`，右侧有百分比 | 若全 0%，服务端可能没返回 `progress_percent` |
+| 目录 | 首次约几秒（服务端现算目录，最多等 120 秒） | 超时看 `api: toc failed` |
+| 章末 | 翻到最后一页自动加载下一章，整屏刷新 | 只有最后一章会停在最后一页 |
+| 进度 | 退出阅读页立即回写；从书架重进回到原页 | 手机端下拉刷新后应看到同一进度 |
+| 长按返回 | 阅读 → 目录 → 书架 → 退出，逐级返回 | 每级都会先清屏再画下一级 |
+
+进度按 App 的公式计算：`chapter_percent = 页 / (本章页数 - 1)`（0 到 1 的小数，
+与 App 写进 `chapter_percent` 的单位相同），
+`progress_percent = (chapter_index + chapter_percent) / 章节数 * 100`，
+以 `POST /api/books/{id}/progress` 写回，字段与 App 完全相同。
 
 ---
 

@@ -185,6 +185,15 @@ int lr_net_init(lr_net *n, const char *server, const char *token,
     if (token) {
         snprintf(n->token, sizeof(n->token), "%s", token);
     }
+    /* "http://host:port/api/" and "http://host:port/" both occur in configs;
+     * requests already start with '/', so trimming avoids "//api". */
+    {
+        size_t len = strlen(n->u.path);
+
+        while (len > 1 && n->u.path[len - 1] == '/') {
+            n->u.path[--len] = '\0';
+        }
+    }
     if (connect_timeout <= 0) {
         connect_timeout = 10;
     }
@@ -498,10 +507,21 @@ int lr_http_do(lr_net *n, const char *method, const char *path,
     if (fd < 0) {
         return -1;
     }
+    /* The connect phase uses the connect timeout; a response, especially the
+     * toc stream, may take longer. */
+    if (set_timeouts(fd, n->read_timeout) != 0) {
+        snprintf(err, cap, "cannot set socket timeouts");
+        close(fd);
+        return -1;
+    }
 
     full_len = strlen(n->u.path) + strlen(path) + 2;
     full = lr_xmalloc(full_len);
-    snprintf(full, full_len, "%s%s", n->u.path, path);
+    if (strcmp(n->u.path, "/") == 0) {
+        snprintf(full, full_len, "%s", path);
+    } else {
+        snprintf(full, full_len, "%s%s", n->u.path, path);
+    }
 
     lr_buf_init(&req);
     lr_buf_addf(&req, "%s %s HTTP/1.1\r\n", method, full);

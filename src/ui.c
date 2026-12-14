@@ -216,3 +216,77 @@ int lr_draw_text_center(lr_canvas *c, lr_font *f, int cx, int baseline,
 
     return lr_draw_text(c, f, cx - w / 2, baseline, s);
 }
+
+int lr_fit_prefix(lr_font *f, int maxw, const char *s, size_t *bytes, int *cut)
+{
+    size_t n = strlen(s);
+    size_t i = 0;
+    size_t fit = 0;
+    int w = 0;
+    int ell;
+    int full;
+
+    *bytes = 0;
+    *cut = 0;
+    full = lr_measure(f, s, 0, n);
+    if (full <= maxw) {
+        *bytes = n;
+        return full;
+    }
+
+    ell = lr_font_advance(f, 0x2026);
+    while (i < n) {
+        uint32_t cp;
+        int adv;
+
+        if (!lr_utf8_next(s, n, &i, &cp)) {
+            break;
+        }
+        adv = lr_font_advance(f, cp);
+        if (w + adv + ell > maxw) {
+            break;
+        }
+        w += adv;
+        fit = i;
+    }
+    *cut = 1;
+    *bytes = fit;
+    return w;
+}
+
+void lr_draw_fit(lr_canvas *c, lr_font *f, int x, int baseline, int maxw,
+                 const char *s)
+{
+    size_t fit;
+    int cut;
+    int w = lr_fit_prefix(f, maxw, s, &fit, &cut);
+
+    if (s[0] && fit > 0) {
+        lr_draw_run(c, f, x, baseline, s, 0, fit, 0);
+    }
+    if (cut) {
+        lr_draw_glyph(c, f, x + w, baseline, 0x2026);
+    }
+}
+
+void lr_draw_fit_right(lr_canvas *c, lr_font *f, int right, int baseline,
+                       int maxw, const char *s)
+{
+    size_t fit;
+    int cut;
+    int w = lr_fit_prefix(f, maxw, s, &fit, &cut);
+    int total = w + (cut ? lr_font_advance(f, 0x2026) : 0);
+
+    lr_draw_fit(c, f, right - total, baseline, maxw, s);
+}
+
+void lr_draw_fit_center(lr_canvas *c, lr_font *f, int cx, int baseline,
+                        int maxw, const char *s)
+{
+    size_t fit;
+    int cut;
+    int w = lr_fit_prefix(f, maxw, s, &fit, &cut);
+    int total = w + (cut ? lr_font_advance(f, 0x2026) : 0);
+
+    lr_draw_fit(c, f, cx - total / 2, baseline, maxw, s);
+}

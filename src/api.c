@@ -332,10 +332,20 @@ int lr_api_toc(lr_net *n, int book_id, lr_toc *out, char *err, size_t cap)
     char path[128];
     lr_http r;
     int rc;
+    int saved_timeout;
 
     memset(out, 0, sizeof(*out));
     snprintf(path, sizeof(path), "/api/books/%d/toc?stream=true", book_id);
-    if (lr_http_do(n, "GET", path, NULL, NULL, &r, err, cap) != 0) {
+    /* The toc is built while the request runs and can stay silent for a long
+     * time on a big book (the App allows 120 s), so the normal read timeout is
+     * too tight for this one call. */
+    saved_timeout = n->read_timeout;
+    if (n->read_timeout < 120) {
+        n->read_timeout = 120;
+    }
+    rc = lr_http_do(n, "GET", path, NULL, NULL, &r, err, cap);
+    n->read_timeout = saved_timeout;
+    if (rc != 0) {
         return -1;
     }
     if (!ok_status(r.status)) {
@@ -465,7 +475,7 @@ int lr_api_progress_put(lr_net *n, int book_id, const lr_progress *p,
                 p->chapter_index);
     lr_json_escape(&body, p->chapter_title);
     lr_buf_addf(&body,
-                ",\"chapter_percent\":%.2f,\"progress_percent\":%.2f,"
+                ",\"chapter_percent\":%.4f,\"progress_percent\":%.2f,"
                 "\"scroll_top\":%ld}",
                 p->chapter_percent, p->progress_percent, p->scroll_top);
 
