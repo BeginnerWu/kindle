@@ -138,6 +138,8 @@ if [ "$rc" -ne 0 ]; then
 fi
 
 gui_start
-echo "gui: started ${GUI_JOB:-framework}" >> "$LOG"
+if [ "$GUI_STOPPED" = 1 ]; then
+    echo "gui: started ${GUI_JOB:-framework}" >> "$LOG"
+fi
 
 exit "$rc"
