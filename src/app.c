@@ -432,7 +432,11 @@ static int connect_server(app *a)
             return 0;
         }
         lr_log("app: login attempt %d failed: %s", attempt, a->err);
-        lr_screen_message(&a->scr, "登录失败", a->err);
+        if (strstr(a->err, "HTTP 400")) {
+            lr_screen_message(&a->scr, "登录失败：检查 config.ini", a->err);
+        } else {
+            lr_screen_message(&a->scr, "登录失败", a->err);
+        }
         if (!wait_retry(a, 10) || g_quit) {
             return -1;
         }
@@ -472,11 +476,15 @@ int lr_app_run(lr_config *cfg)
         goto done;
     }
 
-    if (cfg->server[0] == '\0' || cfg->user[0] == '\0') {
-        char hint[300];
-
-        snprintf(hint, sizeof(hint), "%s", lr_data_path("config.ini"));
-        lr_screen_message(&a.scr, "请先填写 config.ini", hint);
+    if (cfg->server[0] == '\0' || cfg->user[0] == '\0' ||
+        cfg->pass[0] == '\0') {
+        /* The server answers 400 ("请输入用户名和密码") when either field is
+         * blank, which looks like a protocol problem but is a config one. */
+        lr_log("app: config incomplete: url=%d user=%d pass=%d (%s)",
+               cfg->server[0] != '\0', cfg->user[0] != '\0',
+               cfg->pass[0] != '\0', lr_data_path("config.ini"));
+        lr_screen_message(&a.scr, "请先填写 config.ini",
+                          "需要 url / username / password");
         lr_screen_wait_touch(&a.scr, 30000);
         rc = 7;
         goto done;

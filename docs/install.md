@@ -264,6 +264,7 @@ reader: progress chapter=12 page=7 (4.2% of book)
 | 检查项 | 期望 | 不符合时 |
 | --- | --- | --- |
 | 登录 | 5 秒内显示书架；Wi-Fi 未就绪时每 10 秒自动重试 | 自检看 `api: login failed` 的原因 |
+| 登录报 HTTP 400 | 屏幕提示「检查 config.ini」 | 服务端只在这两个字段为空时回 400：`[server]` 下的 `username` / `password` 没填全（键名必须是这两个），自检会打印 `pass=N bytes` |
 | 书架 | 书名按行截断加 `…`，右侧有百分比 | 若全 0%，服务端可能没返回 `progress_percent` |
 | 目录 | 首次约几秒（服务端现算目录，最多等 120 秒） | 超时看 `api: toc failed` |
 | 章末 | 翻到最后一页自动加载下一章，整屏刷新 | 只有最后一章会停在最后一页 |
@@ -298,3 +299,9 @@ P1 之后，`bin/lightreader` 变成真正的阅读器，安装方式不变：**
 
 **Q：为什么登录要用配置文件？**
 KPW3 没有实体键盘，墨水屏上做软键盘又慢又难用。MVP 用 USB 改 `config.ini` 最稳；P2 再考虑屏内键盘或“手机扫码配对页”。
+
+**Q：登录显示 `登录失败 (HTTP 400)`？**
+服务端在 `username` 或 `password` 为空串时返回 400（正文是「请输入用户名和密码」），
+所以先看 `/mnt/us/lightreader/config.ini`：[server] 段的键必须叫 `username` 和
+`password`，两行都要有值，值不要加引号。改完跑一次「接口自检」，
+日志里会打印 `api: login user="..." pass=N bytes`，`pass=0 bytes` 就是没读到密码。

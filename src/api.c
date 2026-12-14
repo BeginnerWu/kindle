@@ -26,6 +26,47 @@ static void copy_utf8(char *dst, size_t cap, const char *src)
     dst[n] = '\0';
 }
 
+/* A short, valid-UTF-8 excerpt of a response body that was not the expected
+ * JSON object, so a proxy's HTML page or a bare text error is not hidden. */
+static void clip_body(const lr_http *r, char *out, size_t cap)
+{
+    size_t i = 0;
+    size_t n = 0;
+
+    if (!out || cap == 0) {
+        return;
+    }
+    out[0] = '\0';
+    if (!r->body) {
+        return;
+    }
+    while (i < r->len && n + 1 < cap) {
+        unsigned char c = (unsigned char)r->body[i];
+        size_t step = 1;
+
+        if (c < 0x80) {
+            if (c == '\r' || c == '\n' || c == '\t') {
+                c = ' ';
+            } else if (c < 0x20 || c == 0x7F) {
+                c = '?';
+            }
+        } else if ((c & 0xE0) == 0xC0) {
+            step = 2;
+        } else if ((c & 0xF0) == 0xE0) {
+            step = 3;
+        } else if ((c & 0xF8) == 0xF0) {
+            step = 4;
+        }
+        if (i + step > r->len || n + step >= cap) {
+            break; /* never leave half a character behind */
+        }
+        memcpy(out + n, r->body + i, step);
+        n += step;
+        i += step;
+    }
+    out[n] = '\0';
+}
+
 static void set_error(lr_http *r, const char *what, char *err, size_t cap)
 {
     const char *msg = NULL;
@@ -50,7 +91,14 @@ static void set_error(lr_http *r, const char *what, char *err, size_t cap)
     if (msg) {
         snprintf(err, cap, "%s (HTTP %d): %s", what, r->status, msg);
     } else if (r->status > 0) {
-        snprintf(err, cap, "%s (HTTP %d)", what, r->status);
+        char raw[120];
+
+        clip_body(r, raw, sizeof(raw));
+        if (raw[0]) {
+            snprintf(err, cap, "%s (HTTP %d): %s", what, r->status, raw);
+        } else {
+            snprintf(err, cap, "%s (HTTP %d)", what, r->status);
+        }
     } else {
         snprintf(err, cap, "%s", what);
     }
@@ -78,6 +126,10 @@ int lr_api_login(lr_net *n, const char *user, const char *pass,
     lr_json_escape(&body, pass ? pass : "");
     lr_buf_addc(&body, '}');
 
+    /* An empty username or password makes the server answer 400, which reads
+     * like a protocol bug; the log should point at the config instead. */
+    lr_log("api: login user=\"%s\" pass=%lu bytes",
+           user ? user : "", (unsigned long)(pass ? strlen(pass) : 0));
     rc = lr_http_do(n, "POST", "/api/auth/login", body.p, "application/json",
                     &r, err, cap);
     lr_buf_free(&body);

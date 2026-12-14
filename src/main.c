@@ -143,12 +143,17 @@ static int api_selftest(lr_config *cfg)
         printf("api: cannot parse server [%s]\n", cfg->server);
         return 1;
     }
-    printf("api: server=%s user=%s\n", net.base,
-           cfg->user[0] ? cfg->user : "(unset)");
+    printf("api: server=%s user=%s pass=%lu bytes\n", net.base,
+           cfg->user[0] ? cfg->user : "(unset)",
+           (unsigned long)strlen(cfg->pass));
 
     err[0] = '\0';
     if (lr_api_login(&net, cfg->user, cfg->pass, err, sizeof(err)) != 0) {
         printf("api: login failed: %s\n", err);
+        if (strstr(err, "HTTP 400")) {
+            printf("api: the server refuses the login body; check the "
+                   "[server] username / password in config.ini\n");
+        }
         return 1;
     }
     printf("api: login ok\n");
