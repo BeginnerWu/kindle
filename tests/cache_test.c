@@ -220,7 +220,7 @@ int main(void)
                        bmout[1].anchor_text[0] == '\0',
                    "empty bookmark fields stay empty");
         }
-        lr_api_bookmarks_free(bmout);
+        free(bmout);
         bmout = NULL;
         expect(lr_cache_bookmarks_get(8, &bmout, &bmn) == -1,
                "bookmarks are per book");
