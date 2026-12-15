@@ -178,7 +178,20 @@ int lr_api_login(lr_net *n, const char *user, const char *pass,
     v = lr_json_parse(r.body, r.len);
     token = v ? lr_json_obj_string(v, "token", NULL) : NULL;
     if (!token || !token[0]) {
-        snprintf(err, cap, "登录响应里没有 token");
+        char clip[160];
+
+        clip_body(&r, clip, sizeof(clip));
+        if (r.body && r.body[0] == '{') {
+            /* JSON, but not the login reply: do not pour a token into the log. */
+            lr_log("api: login got HTTP %d, %lu bytes of json with no token key",
+                   r.status, (unsigned long)r.len);
+            clip[0] = '\0';
+        } else {
+            lr_log("api: login got HTTP %d, %lu bytes, starts with: %s",
+                   r.status, (unsigned long)r.len, clip);
+        }
+        snprintf(err, cap, "登录响应里没有 token (HTTP %d, %lu 字节)",
+                 r.status, (unsigned long)r.len);
         lr_json_free(v);
         lr_http_free(&r);
         return -1;

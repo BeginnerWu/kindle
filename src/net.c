@@ -287,6 +287,7 @@ static int connect_to(const lr_url *u, int timeout_s, char *err, size_t cap)
             }
         }
         fcntl(fd, F_SETFL, flags);
+        lr_log("net: connected to %s:%s", u->host, port);
         break;
     }
     freeaddrinfo(res);
@@ -658,6 +659,10 @@ int lr_http_do(lr_net *n, const char *method, const char *path,
         out->body[want] = '\0';
         out->len = want;
     }
+    /* One line per exchange: on the device this is the only way to tell a real
+     * answer from a captive portal or a proxy page. */
+    lr_log("net: %s %s -> HTTP %d, %lu bytes", method, full, status,
+           (unsigned long)out->len);
     rc = 0;
 
 out_raw:
