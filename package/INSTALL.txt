@@ -1,13 +1,44 @@
-lightreader 0.4.1 - P1 reading app with offline cache (KUAL)
-===========================================================
+lightreader 0.5.0 - P2 reading menu, themes, typography settings and bookmarks (KUAL)
+=======================================================================================
 
 Target: Kindle Paperwhite 3 (KPW3, 7th gen), armel, firmware 5.16.2.1.1
 Requires: jailbreak + KUAL. Nothing here touches the system partition.
 
-0.4.1 reads from the LightReading server (login, shelf, SSE table of contents,
-chapter HTML, progress sync) and caches the shelf, TOC, chapters and progress
-under /mnt/us/lightreader/cache/ so already-fetched books can be read with no
-network. 0.3.0 connected the network path; 0.2.0 was the local text kernel.
+0.5.0 reads from the LightReading server (login, shelf, SSE table of contents,
+chapter HTML, progress sync, bookmarks) and caches the shelf, TOC, chapters,
+progress and bookmarks under /mnt/us/lightreader/cache/ so already-fetched
+books can be read with no network. 0.4.1 fixed progress units/throttle;
+0.3.0 connected the network path; 0.2.0 was the local text kernel.
+
+New in 0.5.0:
+- Reading menu: tap the middle 20% of the page in the reader to open a 2x3
+  menu (TOC, Add bookmark, Bookmarks, Typography, Theme, Close). Tapping
+  outside the menu or a long press closes it. A long press in the menu, the
+  settings page or the bookmark page always returns to the reading page.
+- Themes: 13 paper/ink palettes (light, dark, warm, apricot, sepia, green,
+  mint, blue, pink, gray, night, slate, coffee). The menu "Theme" cell
+  cycles through them immediately and writes the normalized id back to
+  config.ini [reader] theme. Old values e_ink/paper are read as light;
+  unknown values fall back to light. The shelf/TOC always use plain ink on
+  paper so dark themes never leak white text outside the reader.
+- Typography settings: a 6-row page adjusts font size (+/-4 px, 24..72),
+  line height (+/-0.05), left/right margin (+/-4 px), top/bottom margin
+  (+/-4 px), alignment (left/justify) and theme. Every change reflows at the
+  same paragraph anchor and is written back to the six [reader] keys in
+  config.ini, preserving comments, [server] and unrelated keys.
+- Bookmarks: "Add bookmark" records the current page start as text_preview
+  (up to 100 chars, UTF-8 safe) and anchor_text (up to 30 chars) via
+  POST /api/books/{id}/bookmarks. The bookmark list supports paging with
+  left/right swipes, tap to jump to the saved chapter/percentage, and
+  "Manage" -> "Delete" (DELETE /api/bookmarks/{id}). The list is cached in
+  cache/books/<id>/bookmarks.json; if the network fails or the app is
+  offline the cached list is shown with a notice, and adding/deleting is
+  refused while offline.
+- The shelf parser and cache now also keep each book's cover path for a
+  later P2 batch (cover/image rendering is not in 0.5.0 yet).
+
+Known deferred: P1.2 offline cache still awaits an on-device retest (it was
+not possible to toggle Wi-Fi on the Kindle during this round).
 
 Fixed in 0.4.1 (found while verifying P1.1 on the device):
 - Progress now matches the App's units: chapter_percent is 0..100 with one
@@ -76,14 +107,20 @@ empty, which the launcher reports as "check config.ini".
     line_height = 1.65
     margin_h = 56
     margin_v = 52
+    align = justify
+    theme = light
     full_refresh_every = 8
     ; empty = auto-pick a CJK face
     font =
     text_file = sample.txt
 
 You do not have to edit font_size over USB: swipe up inside the reader for
-larger text, down for smaller (4 px a step, 24..72). The value is written back
-to this line of config.ini, comments included, so it survives a restart.
+larger text, down for smaller (4 px a step, 24..72), or use the Typography
+page in the reading menu. The value is written back to config.ini, comments
+included, so it survives a restart. The same page also adjusts line height,
+left/right and top/bottom margins, alignment and theme; valid theme names are
+light, dark, warm, apricot, sepia, green, mint, blue, pink, gray, night,
+slate and coffee (older e_ink/paper are read as light).
 
 A stock Kindle does not reliably expose its Chinese face to a third-party app:
 the scan sees Amazon Ember, Bookerly and friends, and earlier builds gave up
@@ -108,18 +145,27 @@ KUAL -> 轻阅读 -> "打开书架 / 阅读器"
   Loads the shelf from the server, then tap a book -> it opens directly at the
   saved chapter and percentage, like the App. Tap right/left or swipe
   left/right to turn pages; chapters advance at the end. Swipe up/down to
-  change font size (4 px steps, saved to config.ini). Long press in the reader
-  opens the TOC; tap a chapter to jump, long press or tap the header to go
-  back to the shelf (reader -> TOC -> shelf -> exit).
+  change font size (4 px steps, saved to config.ini).
+  Tap the middle 20% of the page to open the reading menu: TOC, Add
+  bookmark, Bookmarks, Typography, Theme, Close. Tap outside the menu or
+  long press to close it. A long press in the reader itself opens the TOC;
+  tap a chapter to jump, long press or tap the header to go back to the
+  shelf (reader -> menu/TOC -> shelf -> exit).
+  The Bookmarks page shows the cached/fetched list; swipe left/right to
+  page it, tap an entry to jump to that chapter and position, or tap
+  "Manage" then "Delete" on a row to remove it. Adding or deleting needs
+  the network; offline it shows the cached list read-only and says so.
   Without [server] credentials it falls back to drawing sample.txt.
 
-  Offline: the shelf, TOCs, chapters and progress already fetched are kept in
-  /mnt/us/lightreader/cache/. If login fails at startup but a cached shelf
-  exists, the app starts offline instead: the shelf header and reader header
-  say "离线", cached chapters open normally, and progress is kept locally as
-  pending until the next online session. Tap the shelf footer to try
-  reconnecting; pending progress is then pushed with force:true. A chapter
-  that was never cached can only be read once the network is back.
+  Offline: the shelf, TOCs, chapters, bookmarks and progress already fetched
+  are kept in /mnt/us/lightreader/cache/. If login fails at startup but a
+  cached shelf exists, the app starts offline instead: the shelf header and
+  reader header say "离线", cached chapters open normally, and progress is kept
+  locally as pending until the next online session. Tap the shelf footer to
+  try reconnecting; pending progress is then pushed with force:true. A
+  chapter that was never cached can only be read once the network is back.
+  Note: the offline-cache retest on the device is deferred (Wi-Fi could not
+  be toggled during the 0.5.0 round).
 
   The launcher stops the Kindle UI job (lab126_gui) for as long as the reader
   owns the screen: the framework would otherwise keep painting the home/store

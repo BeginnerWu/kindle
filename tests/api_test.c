@@ -203,6 +203,7 @@ static void *server_main(void *arg)
                   "\"author\":\"\xe5\x88\x98\xe6\x85\x88\xe6\xac\xa3\","
                   "\"chapter_index\":2,\"chapter_title\":\"\xe7\xac\xac\xe4\xba\x8c"
                   "\xe7\xab\xa0\",\"progress_percent\":12.5,"
+                  "\"cover\":\"/images/cover_11.jpg\","
                   "\"in_bookshelf\":1,\"mtime\":1700000000},"
                   "{\"id\":12,\"title\":\"Empty\",\"in_bookshelf\":0}]");
         } else if (strstr(path, "/api/books/11/toc")) {
@@ -235,6 +236,46 @@ static void *server_main(void *arg)
                       "\xba\x8c\xe7\xab\xa0\",\"chapter_percent\":37.5,"
                       "\"progress_percent\":12.25,\"scroll_top\":0,"
                       "\"in_bookshelf\":1}");
+            }
+        } else if (strstr(path, "/api/books/11/bookmarks")) {
+            if (strcmp(s->method, "GET") == 0) {
+                reply(s, cfd, 200, "application/json",
+                      "[{\"id\":501,\"user_id\":1,\"book_id\":11,"
+                      "\"chapter_index\":1,"
+                      "\"chapter_title\":\"\xe7\xac\xac\xe4\xba\x8c\xe7\xab\xa0\","
+                      "\"scroll_top\":0,"
+                      "\"text_preview\":\"\xe4\xbd\xa0\xe5\xa5\xbd\xef\xbc\x8c"
+                      "\xe4\xb8\x96\xe7\x95\x8c\","
+                      "\"chapter_percent\":37.5,"
+                      "\"anchor_text\":\"\xe4\xbd\xa0\xe5\xa5\xbd\","
+                      "\"created_at\":1700000100},"
+                      "{\"id\":502,\"chapter_index\":2,"
+                      "\"chapter_title\":\"\xe7\xac\xac\xe4\xb8\x89\xe7\xab\xa0\","
+                      "\"scroll_top\":0,\"text_preview\":\"Line two\","
+                      "\"chapter_percent\":80.0,\"anchor_text\":\"\","
+                      "\"created_at\":1700000200}]");
+            } else {
+                reply(s, cfd, 200, "application/json", "{\"id\":701}");
+            }
+        } else if (strstr(path, "/api/books/12/bookmarks")) {
+            if (strcmp(s->method, "GET") == 0) {
+                reply(s, cfd, 200, "application/json", "[]");
+            } else {
+                reply(s, cfd, 400, "application/json",
+                      "{\"error\":\"text_preview too long\"}");
+            }
+        } else if (strstr(path, "/api/bookmarks/")) {
+            if (strcmp(s->method, "DELETE") == 0) {
+                if (strcmp(path, "/api/bookmarks/501") == 0) {
+                    reply(s, cfd, 200, "application/json",
+                          "{\"deleted\":true}");
+                } else {
+                    reply(s, cfd, 404, "application/json",
+                          "{\"error\":\"not found\"}");
+                }
+            } else {
+                reply(s, cfd, 405, "application/json",
+                      "{\"error\":\"method\"}");
             }
         } else if (strstr(path, "/api/books/99/progress")) {
             reply(s, cfd, 404, "application/json", "{\"error\":\"none\"}");
@@ -289,7 +330,7 @@ int main(void)
     char *content = NULL;
     size_t clen = 0;
 
-    if (start_server(&srv, &th, 13) != 0) {
+    if (start_server(&srv, &th, 19) != 0) {
         printf("api_test: cannot start the local server\n");
         return 1;
     }
@@ -317,6 +358,9 @@ int main(void)
         expect(strcmp(books[0].chapter_title, "第二章") == 0,
                "chapter title");
         expect(books[0].progress_percent == 12.5, "shelf progress");
+        expect(strcmp(books[0].cover, "/images/cover_11.jpg") == 0,
+               "shelf cover");
+        expect(books[1].cover[0] == '\0', "missing cover is empty");
         expect(books[0].in_bookshelf == 1, "shelf flag");
         expect(books[0].mtime == 1700000000L, "mtime");
         expect(books[1].id == 12 && !books[1].in_bookshelf, "second book");
@@ -406,6 +450,97 @@ int main(void)
     err[0] = '\0';
     expect(lr_api_toc(&net, 13, &toc, err, sizeof(err)) != 0, "401 fails");
     expect(strstr(err, "登录") != NULL, "401 message mentions login");
+
+    /* ---- bookmarks: list, empty list, add, error paths, delete ------- */
+    {
+        lr_bookmark *bms = NULL;
+        lr_bookmark bm;
+        int nb = -1;
+        int new_id = 0;
+
+        err[0] = '\0';
+        expect(lr_api_bookmarks(&net, 11, &bms, &nb, err, sizeof(err)) == 0,
+               "bookmarks get");
+        expect(nb == 2 && bms != NULL, "two bookmarks");
+        if (nb == 2 && bms) {
+            expect(bms[0].id == 501, "bookmark id");
+            expect(bms[0].chapter_index == 1, "bookmark chapter");
+            expect(strcmp(bms[0].chapter_title, "第二章") == 0,
+                   "bookmark chapter title");
+            expect(bms[0].scroll_top == 0, "bookmark scroll_top");
+            expect(strcmp(bms[0].text_preview, "你好，世界") == 0,
+                   "bookmark preview utf8");
+            expect(bms[0].chapter_percent > 37.49 &&
+                       bms[0].chapter_percent < 37.51,
+                   "bookmark chapter percent");
+            expect(strcmp(bms[0].anchor_text, "你好") == 0,
+                   "bookmark anchor");
+            expect(bms[0].created_at == 1700000100L, "bookmark created_at");
+            expect(bms[1].id == 502 && bms[1].anchor_text[0] == '\0',
+                   "second bookmark");
+            expect(bms[1].chapter_percent > 79.99 &&
+                       bms[1].chapter_percent < 80.01,
+                   "second bookmark percent");
+        }
+        lr_api_bookmarks_free(bms);
+
+        bms = (lr_bookmark *)1;
+        nb = 99;
+        err[0] = '\0';
+        expect(lr_api_bookmarks(&net, 12, &bms, &nb, err, sizeof(err)) == 0,
+               "empty bookmark list is success");
+        expect(bms == NULL && nb == 0, "empty list clears outputs");
+
+        memset(&bm, 0, sizeof(bm));
+        bm.chapter_index = 1;
+        snprintf(bm.chapter_title, sizeof(bm.chapter_title), "%s", "第二章");
+        bm.scroll_top = 0;
+        snprintf(bm.text_preview, sizeof(bm.text_preview), "%s",
+                 "你好 \"quoted\"\\");
+        bm.chapter_percent = 42.5;
+        snprintf(bm.anchor_text, sizeof(bm.anchor_text), "%s", "你好");
+        err[0] = '\0';
+        expect(lr_api_bookmark_add(&net, 11, &bm, &new_id, err,
+                                   sizeof(err)) == 0,
+               "bookmark add");
+        expect(new_id == 701, "bookmark add returns new id");
+        expect(strcmp(srv.method, "POST") == 0, "bookmark add is POST");
+        expect(strcmp(srv.path, "/api/books/11/bookmarks") == 0,
+               "bookmark add path");
+        expect(strstr(srv.body, "\"chapter_index\":1") != NULL,
+               "bookmark body chapter");
+        expect(strstr(srv.body, "\"chapter_title\":\"第二章\"") != NULL,
+               "bookmark body title");
+        expect(strstr(srv.body, "\"scroll_top\":0") != NULL,
+               "bookmark body scroll_top");
+        expect(strstr(srv.body, "\\\"quoted\\\"") != NULL,
+               "bookmark body escapes quotes");
+        expect(strstr(srv.body, "\"chapter_percent\":42.5") != NULL,
+               "bookmark body percent one decimal");
+        expect(strstr(srv.body, "\"anchor_text\":\"你好\"") != NULL,
+               "bookmark body anchor");
+
+        new_id = 123;
+        err[0] = '\0';
+        expect(lr_api_bookmark_add(&net, 12, &bm, &new_id, err,
+                                   sizeof(err)) != 0,
+               "bookmark add error");
+        expect(new_id == 0, "failed add clears id");
+        expect(strstr(err, "text_preview too long") != NULL,
+               "add error shows server message");
+
+        err[0] = '\0';
+        expect(lr_api_bookmark_delete(&net, 501, err, sizeof(err)) == 0,
+               "bookmark delete");
+        expect(strcmp(srv.method, "DELETE") == 0, "delete uses DELETE");
+        expect(strcmp(srv.path, "/api/bookmarks/501") == 0, "delete path");
+
+        err[0] = '\0';
+        expect(lr_api_bookmark_delete(&net, 999, err, sizeof(err)) != 0,
+               "delete missing fails");
+        expect(strstr(err, "not found") != NULL,
+               "delete error shows server message");
+    }
 
     err[0] = '\0';
     expect(lr_api_login(&net, "bad", "x", err, sizeof(err)) != 0,

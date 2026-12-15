@@ -10,6 +10,32 @@
 #include "html.h"
 #include "screen.h"
 #include "text.h"
+#include "theme.h"
+
+typedef enum {
+    RM_PAGE = 0,
+    RM_MENU,
+    RM_SETTINGS,
+    RM_BOOKMARKS
+} rmode;
+
+typedef struct {
+    int x;
+    int y;
+    int w;
+    int h;
+} irect;
+
+enum {
+    STYLE_FONT = 1,
+    STYLE_LINE,
+    STYLE_MARGIN_H,
+    STYLE_MARGIN_V,
+    STYLE_LEFT,
+    STYLE_JUSTIFY,
+    STYLE_THEME_PREV,
+    STYLE_THEME_NEXT
+};
 
 typedef struct {
     lr_config *cfg;
@@ -42,7 +68,20 @@ typedef struct {
     int saved_page;
     long long saved_ms;
     long long retry_at_ms; /* server throttle (or failure) backoff */
+
+    rmode mode;
+    int go_toc; /* menu "目录" asks the caller to show the TOC */
+    char notice[512];
+    long long notice_until;
+    lr_bookmark *bms;
+    int nbms;
+    int bm_page;
+    int bm_manage;
 } rstate;
+
+static void repaint_view(rstate *st, int full);
+static int change_style(rstate *st, int key, int delta);
+static int open_chapter(rstate *st, int idx, double pct);
 
 static volatile sig_atomic_t g_stop;
 
@@ -248,10 +287,12 @@ static void save_progress(rstate *st, int force)
 
 static void paint_page(rstate *st)
 {
+    const lr_theme *th = lr_theme_get(st->cfg->theme);
     lr_canvas *c = &st->scr->cv;
     lr_font *f = st->scr->font;
     int mh = st->cfg->margin_h;
     int right = st->scr->fb.w - mh;
+    int justify = strcmp(st->cfg->align, "left") != 0;
     int first;
     int last;
     int i;
@@ -261,7 +302,8 @@ static void paint_page(rstate *st)
     last = (st->page + 1 < st->lay.npages) ? st->lay.pages[st->page + 1]
                                            : st->lay.nlines;
 
-    lr_canvas_clear(c, 255);
+    lr_canvas_set_ink(c, th->ink);
+    lr_canvas_clear(c, th->paper);
 
     /* Header: chapter (or file) name on the left, page counter on the right. */
     snprintf(buf, sizeof(buf), "%d / %d", st->page + 1, st->lay.npages);
@@ -278,7 +320,7 @@ static void paint_page(rstate *st)
                     st->width - lr_measure(f, buf, 0, strlen(buf)) - 24,
                     htitle);
     }
-    lr_canvas_hline(c, mh, st->sep_top, st->width, 1, 170);
+    lr_canvas_hline(c, mh, st->sep_top, st->width, 1, th->muted);
 
     /* Body. */
     for (i = first; i < last && i < st->lay.nlines; i++) {
@@ -307,7 +349,7 @@ static void paint_page(rstate *st)
         x = mh + indent;
 
         lr_draw_run(c, f, x, baseline, st->text, start, end,
-                    last_of_par ? 0 : st->width - indent);
+                    (justify && !last_of_par) ? st->width - indent : 0);
     }
 
     /* Footer. */
@@ -315,18 +357,17 @@ static void paint_page(rstate *st)
         int pct = (int)(global_percent(st) + 0.5);
         int fy = st->footer_base - st->ascent - 6;
         char pctbuf[16];
-        const char *hint = st->book ? "点右翻页·上滑调字号·长按目录"
-                                    : "点右翻页·上下滑调字号·长按退出";
+        const char *hint = st->book ? "点中菜单·点右翻页·长按目录"
+                                    : "点中菜单·点右翻页·长按退出";
 
-        lr_canvas_hline(c, mh, fy, st->width, 1, 170);
+        lr_canvas_hline(c, mh, fy, st->width, 1, th->muted);
         snprintf(pctbuf, sizeof(pctbuf), "%d%%", pct);
         lr_draw_text(c, f, mh, st->footer_base, pctbuf);
-        /* The hint is drawn at reading size, so at 60 px and up it no longer
-         * fits beside the percentage; drop the font hint then, the log and
-         * the docs still describe it. */
+        /* The hint is drawn at reading size, so at large sizes it no longer
+         * fits beside the percentage; keep the shorter form then. */
         if (lr_measure(f, pctbuf, 0, strlen(pctbuf)) + 28 +
                 lr_measure(f, hint, 0, strlen(hint)) > st->width) {
-            hint = st->book ? "点右翻页·长按目录" : "点右翻页·长按退出";
+            hint = st->book ? "点中菜单·长按目录" : "点右翻页·长按退出";
         }
         lr_draw_text_right(c, f, right, st->footer_base, hint);
     }
@@ -346,92 +387,748 @@ static void restore_page_after_failure(rstate *st)
     present(st, 1);
 }
 
-/* Vertical swipes resize the text in place. The layout is rebuilt from the
- * top-of-page byte offset so the reader stays on the same paragraph, and the
- * new size is written back to config.ini so it survives a restart. */
-static void set_font_size(rstate *st, int px)
+/* ---- overlays: reader menu, typography, bookmarks --------------------- */
+
+static int rect_has(const irect *r, int x, int y)
 {
-    lr_font *nf;
-    lr_font *old;
-    int old_h;
-    int old_px;
-    lr_layout nl;
-    size_t anchor = 0;
+    return x >= r->x && y >= r->y && x < r->x + r->w && y < r->y + r->h;
+}
+
+static int box_baseline(lr_font *f, const irect *r)
+{
+    int asc = lr_font_ascent(f);
+    int desc = lr_font_descent(f);
+
+    return r->y + (r->h - asc - desc) / 2 + asc;
+}
+
+static int button_width(lr_font *f, const char *label)
+{
+    return lr_measure(f, label, 0, strlen(label)) + 32;
+}
+
+static void draw_frame(lr_canvas *c, int x, int y, int w, int h,
+                       int thickness, unsigned char v)
+{
+    lr_canvas_fill_rect(c, x, y, w, thickness, v);
+    lr_canvas_fill_rect(c, x, y + h - thickness, w, thickness, v);
+    lr_canvas_fill_rect(c, x, y, thickness, h, v);
+    lr_canvas_fill_rect(c, x + w - thickness, y, thickness, h, v);
+}
+
+static void draw_box_button(rstate *st, const irect *r, const char *label,
+                            unsigned char fill, unsigned char border)
+{
+    lr_canvas *c = &st->scr->cv;
+    lr_font *f = st->scr->font;
+
+    lr_canvas_fill_rect(c, r->x, r->y, r->w, r->h, fill);
+    draw_frame(c, r->x, r->y, r->w, r->h, 2, border);
+    lr_draw_fit_center(c, f, r->x + r->w / 2, box_baseline(f, r),
+                       r->w - 16, label);
+}
+
+/* The menu has six large buttons: a 2x3 grid in the middle of the page. */
+enum { MENU_COUNT = 6, SETTINGS_ROWS = 6 };
+
+static void menu_layout(rstate *st, irect *panel, irect items[MENU_COUNT])
+{
+    int w = st->scr->fb.w;
+    int h = st->scr->fb.h;
+    int mx = w / 8;
+    int pad = 28;
+    int gap = 20;
+    int btn_h = st->line_h * 2;
+    int cols = 2;
+    int rows = 3;
+    int panel_w;
+    int item_w;
+    int panel_h;
+    int px;
+    int py;
     int i;
 
-    if (px < 24) {
-        px = 24;
+    if (mx < 40) {
+        mx = 40;
     }
-    if (px > 72) {
-        px = 72;
+    panel_w = w - 2 * mx;
+    item_w = (panel_w - 2 * pad - gap) / cols;
+    panel_h = pad + st->line_h + gap + rows * btn_h + (rows - 1) * gap + pad;
+    px = (w - panel_w) / 2;
+    py = (h - panel_h) / 2;
+    panel->x = px;
+    panel->y = py;
+    panel->w = panel_w;
+    panel->h = panel_h;
+    for (i = 0; i < MENU_COUNT; i++) {
+        int col = i % cols;
+        int row = i / cols;
+
+        items[i].x = px + pad + col * (item_w + gap);
+        items[i].y = py + pad + st->line_h + gap + row * (btn_h + gap);
+        items[i].w = item_w;
+        items[i].h = btn_h;
     }
-    if (px == st->cfg->font_size) {
-        return;
+}
+
+static void paint_menu(rstate *st)
+{
+    const lr_theme *th = lr_theme_get(st->cfg->theme);
+    lr_canvas *c = &st->scr->cv;
+    lr_font *f = st->scr->font;
+    irect panel;
+    irect items[MENU_COUNT];
+    static const char *const labels[MENU_COUNT] = {
+        "目录", "添加书签", "书签列表", "排版设置", "主题", "关闭"
+    };
+    char theme_label[64];
+    int i;
+
+    paint_page(st);
+    lr_canvas_set_ink(c, th->ink);
+    menu_layout(st, &panel, items);
+    /* A dark rim separates the panel from the page underneath. */
+    lr_canvas_fill_rect(c, panel.x - 4, panel.y - 4, panel.w + 8,
+                        panel.h + 8, th->muted);
+    lr_canvas_fill_rect(c, panel.x, panel.y, panel.w, panel.h, th->panel);
+    lr_draw_text(c, f, panel.x + 28, panel.y + 28 + lr_font_ascent(f),
+                 "阅读菜单");
+    for (i = 0; i < MENU_COUNT; i++) {
+        const char *label = labels[i];
+
+        if (i == 4) {
+            snprintf(theme_label, sizeof(theme_label), "主题：%s",
+                     lr_theme_get(st->cfg->theme)->label);
+            label = theme_label;
+        }
+        draw_box_button(st, &items[i], label, th->paper, th->muted);
+    }
+}
+
+static int settings_line_h(rstate *st)
+{
+    /* Very large reading sizes would push the six rows off the panel; the
+     * controls keep a fixed line box while labels still use the reader font. */
+    return st->line_h > 88 ? 88 : st->line_h;
+}
+
+static int settings_rows_top(rstate *st)
+{
+    return st->body_top + 12;
+}
+
+static int settings_row_h(rstate *st)
+{
+    int lh = settings_line_h(st);
+
+    return lh + lh / 4;
+}
+
+static void settings_row_rects(rstate *st, int row, irect *minus,
+                               irect *val, irect *plus)
+{
+    int mh = st->cfg->margin_h;
+    int width = st->scr->fb.w - 2 * mh;
+    int right = st->scr->fb.w - mh;
+    int ry = settings_rows_top(st) + row * settings_row_h(st);
+    int rh = settings_row_h(st);
+    int bh = settings_line_h(st);
+    int bw = bh * 5 / 4;
+    int label_w = width * 32 / 100;
+    int ctrl_x;
+
+    if (bw < 64) {
+        bw = 64;
+    }
+    if (label_w < 130) {
+        label_w = 130;
+    }
+    ctrl_x = mh + label_w;
+    if (ctrl_x + 2 * bw + 20 > right) {
+        ctrl_x = right - 2 * bw - 20;
+    }
+    if (ctrl_x < mh) {
+        ctrl_x = mh;
+    }
+    minus->x = ctrl_x;
+    minus->y = ry + (rh - bh) / 2;
+    minus->w = bw;
+    minus->h = bh;
+    plus->x = right - bw;
+    plus->y = minus->y;
+    plus->w = bw;
+    plus->h = bh;
+    val->x = minus->x + bw + 8;
+    val->y = minus->y;
+    val->w = plus->x - 8 - val->x;
+    if (val->w < 8) {
+        val->w = 8;
+    }
+    val->h = bh;
+}
+
+static irect settings_done_rect(rstate *st)
+{
+    irect r;
+
+    r.x = st->cfg->margin_h;
+    r.w = st->scr->fb.w - 2 * st->cfg->margin_h;
+    r.h = settings_line_h(st);
+    r.y = settings_rows_top(st) + SETTINGS_ROWS * settings_row_h(st) + 10;
+    return r;
+}
+
+static void settings_value_text(const rstate *st, int row, char *buf,
+                                size_t cap)
+{
+    switch (row) {
+    case 0:
+        snprintf(buf, cap, "%d px", st->cfg->font_size);
+        break;
+    case 1:
+        snprintf(buf, cap, "%.2f", (double)st->cfg->line_height);
+        break;
+    case 2:
+        snprintf(buf, cap, "%d px", st->cfg->margin_h);
+        break;
+    case 3:
+        snprintf(buf, cap, "%d px", st->cfg->margin_v);
+        break;
+    case 4:
+        snprintf(buf, cap, "%s",
+                 strcmp(st->cfg->align, "left") == 0 ? "左齐" : "两端");
+        break;
+    default:
+        snprintf(buf, cap, "%s", lr_theme_get(st->cfg->theme)->label);
+        break;
+    }
+}
+
+static void paint_settings(rstate *st)
+{
+    const lr_theme *th = lr_theme_get(st->cfg->theme);
+    lr_canvas *c = &st->scr->cv;
+    lr_font *f = st->scr->font;
+    int mh = st->cfg->margin_h;
+    int width = st->scr->fb.w - 2 * mh;
+    int right = st->scr->fb.w - mh;
+    int asc = st->ascent;
+    int desc = st->descent;
+    int row_h = settings_row_h(st);
+    int row_top = settings_rows_top(st);
+    irect hdr;
+    irect done;
+    unsigned char soft = lr_theme_shade(th, 25);
+    unsigned char hint_ink = lr_theme_shade(th, 70);
+    static const char *const labels[SETTINGS_ROWS] = {
+        "字号", "行距", "左右边距", "上下边距", "对齐", "主题"
+    };
+    int i;
+
+    lr_canvas_set_ink(c, th->ink);
+    lr_canvas_clear(c, th->paper);
+
+    hdr.x = mh;
+    hdr.y = st->cfg->margin_v;
+    hdr.w = width;
+    hdr.h = st->line_h;
+    lr_draw_text(c, f, mh, box_baseline(f, &hdr), "排版设置");
+    lr_canvas_hline(c, mh, st->sep_top, width, 1, th->muted);
+
+    for (i = 0; i < SETTINGS_ROWS; i++) {
+        irect minus;
+        irect val;
+        irect plus;
+        char value[64];
+        int base = row_top + i * row_h + (row_h - asc - desc) / 2 + asc;
+
+        settings_row_rects(st, i, &minus, &val, &plus);
+        settings_value_text(st, i, value, sizeof(value));
+        lr_draw_fit(c, f, mh, base, minus.x - 16 - mh, labels[i]);
+        draw_box_button(st, &minus, "-", th->panel, th->muted);
+        draw_box_button(st, &plus, "+", th->panel, th->muted);
+        lr_draw_fit_center(c, f, val.x + val.w / 2, base, val.w - 8, value);
+        if (i + 1 < SETTINGS_ROWS) {
+            lr_canvas_hline(c, mh, row_top + (i + 1) * row_h - 1, width, 1,
+                            soft);
+        }
     }
 
-    nf = lr_font_open(st->scr->font_path, px);
-    if (!nf) {
-        lr_log("reader: no font at %d px", px);
+    done = settings_done_rect(st);
+    draw_box_button(st, &done, "完成", th->panel, th->muted);
+
+    lr_canvas_hline(c, mh, st->footer_base - asc - 6, width, 1, th->muted);
+    lr_canvas_set_ink(c, hint_ink);
+    lr_draw_fit_right(c, f, right, st->footer_base, width,
+                      "点 - / + 调整·长按返回");
+    lr_canvas_set_ink(c, th->ink);
+}
+
+static int bm_row_h(rstate *st)
+{
+    return st->line_h * 2 + st->line_h / 4;
+}
+
+static int bm_top(rstate *st)
+{
+    return st->body_top;
+}
+
+static int bm_rows(rstate *st)
+{
+    int bottom = st->footer_base - st->ascent - 6;
+    int n = (bottom - bm_top(st)) / bm_row_h(st);
+
+    if (n < 1) {
+        n = 1;
+    }
+    return n;
+}
+
+static void bm_header_rects(rstate *st, irect *add, irect *manage)
+{
+    lr_font *f = st->scr->font;
+    int mh = st->cfg->margin_h;
+    int right = st->scr->fb.w - mh;
+    int w_add = button_width(f, "添加");
+    int w_manage = button_width(f, st->bm_manage ? "完成" : "管理");
+    int y = st->cfg->margin_v;
+    int h = st->line_h;
+
+    manage->x = right - w_manage;
+    manage->y = y;
+    manage->w = w_manage;
+    manage->h = h;
+    add->x = manage->x - 16 - w_add;
+    add->y = y;
+    add->w = w_add;
+    add->h = h;
+}
+
+static void paint_bookmarks(rstate *st)
+{
+    const lr_theme *th = lr_theme_get(st->cfg->theme);
+    lr_canvas *c = &st->scr->cv;
+    lr_font *f = st->scr->font;
+    int mh = st->cfg->margin_h;
+    int width = st->scr->fb.w - 2 * mh;
+    int right = st->scr->fb.w - mh;
+    int top = bm_top(st);
+    int row_h = bm_row_h(st);
+    int rows = bm_rows(st);
+    int pages = (st->nbms + rows - 1) / rows;
+    int page = st->bm_page;
+    int asc = st->ascent;
+    int desc = st->descent;
+    unsigned char soft = lr_theme_shade(th, 25);
+    unsigned char shade_ink = lr_theme_shade(th, 68);
+    irect add;
+    irect manage;
+    irect hdr;
+    char tbuf[96];
+    char fbuf[32];
+    int i;
+
+    if (pages < 1) {
+        pages = 1;
+    }
+    if (page >= pages) {
+        page = pages - 1;
+    }
+    if (page < 0) {
+        page = 0;
+    }
+    st->bm_page = page;
+
+    lr_canvas_set_ink(c, th->ink);
+    lr_canvas_clear(c, th->paper);
+
+    if (st->book && st->book->offline) {
+        snprintf(tbuf, sizeof(tbuf), "书签 %d 条（离线）", st->nbms);
+    } else if (st->nbms > 0) {
+        snprintf(tbuf, sizeof(tbuf), "书签 %d 条", st->nbms);
+    } else {
+        snprintf(tbuf, sizeof(tbuf), "%s", "书签");
+    }
+    bm_header_rects(st, &add, &manage);
+    hdr.x = mh;
+    hdr.y = st->cfg->margin_v;
+    hdr.w = add.x - 16 - mh;
+    hdr.h = st->line_h;
+    if (hdr.w < 40) {
+        hdr.w = 40;
+    }
+    lr_draw_fit(c, f, mh, box_baseline(f, &hdr), hdr.w, tbuf);
+    draw_box_button(st, &add, "添加", th->panel, th->muted);
+    draw_box_button(st, &manage, st->bm_manage ? "完成" : "管理", th->panel,
+                    th->muted);
+    lr_canvas_hline(c, mh, st->sep_top, width, 1, th->muted);
+
+    if (st->nbms <= 0) {
+        int cy = (top + st->footer_base - asc - 6) / 2;
+        int cy2 = cy + st->line_h + st->line_h / 4;
+
+        lr_draw_fit_center(c, f, st->scr->fb.w / 2, cy, width,
+                           "还没有书签");
+        lr_canvas_set_ink(c, shade_ink);
+        lr_draw_fit_center(c, f, st->scr->fb.w / 2, cy2, width,
+                           "点右上角添加当前页");
+        lr_canvas_set_ink(c, th->ink);
+    }
+
+    for (i = 0; i < rows; i++) {
+        int idx = page * rows + i;
+        const lr_bookmark *bm;
+        int rtop;
+        int base1;
+        int base2;
+        int reserve = 0;
+        const char *preview;
+        char title[LR_BOOK_CTITLE + 8];
+        char pct[24];
+        int pctw;
+        irect del;
+
+        if (idx >= st->nbms) {
+            break;
+        }
+        bm = &st->bms[idx];
+        rtop = top + i * row_h;
+        base1 = rtop + (st->line_h - asc - desc) / 2 + asc;
+        base2 = base1 + st->line_h;
+
+        if (st->bm_manage) {
+            int dw = button_width(f, "删除");
+
+            del.x = right - dw;
+            del.y = rtop + (row_h - st->line_h) / 2;
+            del.w = dw;
+            del.h = st->line_h;
+            reserve = dw + 16;
+        }
+        if (bm->chapter_title[0]) {
+            snprintf(title, sizeof(title), "%s", bm->chapter_title);
+        } else {
+            snprintf(title, sizeof(title), "第 %d 章", bm->chapter_index + 1);
+        }
+        snprintf(pct, sizeof(pct), "%.0f%%", bm->chapter_percent);
+        pctw = lr_measure(f, pct, 0, strlen(pct));
+        lr_draw_fit(c, f, mh, base1, width - reserve - pctw - 24, title);
+        lr_draw_text_right(c, f, right - reserve, base1, pct);
+
+        preview = bm->text_preview[0] ? bm->text_preview
+                                      : (bm->anchor_text[0] ? bm->anchor_text
+                                                            : "");
+        lr_canvas_set_ink(c, shade_ink);
+        if (preview[0]) {
+            lr_draw_fit(c, f, mh, base2, width - reserve, preview);
+        } else {
+            lr_draw_text(c, f, mh, base2, "（无预览）");
+        }
+        lr_canvas_set_ink(c, th->ink);
+        if (st->bm_manage) {
+            draw_box_button(st, &del, "删除", th->panel, th->muted);
+        }
+        if (idx + 1 < st->nbms && i + 1 < rows) {
+            lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, soft);
+        }
+    }
+
+    lr_canvas_hline(c, mh, st->footer_base - asc - 6, width, 1, th->muted);
+    snprintf(fbuf, sizeof(fbuf), "%d / %d", page + 1, pages);
+    lr_draw_text(c, f, mh, st->footer_base, fbuf);
+    lr_canvas_set_ink(c, shade_ink);
+    lr_draw_fit_right(c, f, right, st->footer_base,
+                      width - lr_measure(f, fbuf, 0, strlen(fbuf)) - 24,
+                      st->bm_manage
+                          ? "点行删除·左右翻页·长按返回"
+                          : "点书签跳转·左右翻页·长按返回");
+    lr_canvas_set_ink(c, th->ink);
+}
+
+static void set_notice(rstate *st, const char *msg, int ms)
+{
+    snprintf(st->notice, sizeof(st->notice), "%s", msg ? msg : "");
+    if (st->notice[0] && ms > 0) {
+        st->notice_until = now_ms() + ms;
+    } else {
+        st->notice_until = 0;
+    }
+}
+
+static void clear_notice(rstate *st)
+{
+    st->notice[0] = '\0';
+    st->notice_until = 0;
+}
+
+static void draw_notice(rstate *st)
+{
+    const lr_theme *th = lr_theme_get(st->cfg->theme);
+    lr_canvas *c = &st->scr->cv;
+    lr_font *f = st->scr->font;
+    size_t fit;
+    int cut;
+    int maxw = st->scr->fb.w - 160;
+    int tw;
+    int box_w;
+    int box_h;
+    int x;
+    int y;
+    irect r;
+
+    if (!st->notice[0] || st->notice_until == 0) {
         return;
     }
+    if (now_ms() >= st->notice_until) {
+        st->notice[0] = '\0';
+        st->notice_until = 0;
+        return;
+    }
+    if (maxw < 80) {
+        maxw = 80;
+    }
+    tw = lr_fit_prefix(f, maxw, st->notice, &fit, &cut);
+    if (cut) {
+        tw += lr_font_advance(f, 0x2026);
+    }
+    box_w = tw + 48;
+    if (box_w > st->scr->fb.w - 32) {
+        box_w = st->scr->fb.w - 32;
+    }
+    box_h = st->line_h + 24;
+    x = (st->scr->fb.w - box_w) / 2;
+    y = st->scr->fb.h - st->cfg->margin_v - st->line_h - box_h;
+    if (y < 20) {
+        y = 20;
+    }
+    lr_canvas_set_ink(c, th->ink);
+    lr_canvas_fill_rect(c, x - 4, y - 4, box_w + 8, box_h + 8, th->muted);
+    lr_canvas_fill_rect(c, x, y, box_w, box_h, th->panel);
+    r.x = x;
+    r.y = y;
+    r.w = box_w;
+    r.h = box_h;
+    lr_draw_fit_center(c, f, x + box_w / 2, box_baseline(f, &r), box_w - 24,
+                       st->notice);
+}
+
+static void repaint_view(rstate *st, int full)
+{
+    switch (st->mode) {
+    case RM_MENU:
+        paint_menu(st);
+        break;
+    case RM_SETTINGS:
+        paint_settings(st);
+        break;
+    case RM_BOOKMARKS:
+        paint_bookmarks(st);
+        break;
+    default:
+        paint_page(st);
+        break;
+    }
+    draw_notice(st);
+    present(st, full);
+}
+
+/* Applies one typography/theme change, keeps the paragraph at the top of the
+ * page under the cursor, writes config.ini and repaints. Returns 1 when
+ * something changed. Vertical swipes, the menu theme item and the settings
+ * +/- buttons all come through here. */
+static int change_style(rstate *st, int key, int delta)
+{
+    lr_config *cfg = st->cfg;
+    lr_font *old_font = st->scr->font;
+    lr_font *new_font = NULL;
+    lr_layout nl;
+    size_t anchor = 0;
+    int old_px = cfg->font_size;
+    float old_lh = cfg->line_height;
+    int old_mh = cfg->margin_h;
+    int old_mv = cfg->margin_v;
+    int old_line_h = st->line_h;
+    int old_indent = st->indent;
+    int old_px_open = st->scr->font_px;
+    int layout_changed = 0;
+    int changed = 0;
+    size_t i;
 
     if (st->lay.pages && st->page >= 0 && st->page < st->lay.npages) {
         anchor = st->lay.lines[st->lay.pages[st->page]].start;
     }
 
-    old = st->scr->font;
-    old_h = st->line_h;
-    old_px = st->cfg->font_size;
+    switch (key) {
+    case STYLE_FONT: {
+        int px = old_px + delta;
 
-    st->scr->font = nf;
-    st->scr->font_px = px;
-    st->cfg->font_size = px;
-    st->indent = px * 2;
-    st->line_h = (int)((float)px * st->cfg->line_height + 0.5f);
-    st->scr->line_h = st->line_h;
-    compute_metrics(st);
+        if (px < 24) {
+            px = 24;
+        }
+        if (px > 72) {
+            px = 72;
+        }
+        if (px == old_px) {
+            return 0;
+        }
+        new_font = lr_font_open(st->scr->font_path, px);
+        if (!new_font) {
+            lr_log("reader: no font at %d px", px);
+            return 0;
+        }
+        st->scr->font = new_font;
+        st->scr->font_px = px;
+        cfg->font_size = px;
+        st->indent = px * 2;
+        changed = 1;
+        layout_changed = 1;
+        break;
+    }
+    case STYLE_LINE: {
+        int cur = (int)(old_lh * 100.0f + 0.5f);
+        int centi = cur + delta;
 
-    if (lr_layout_run(&nl, st->text, st->text_len, reader_advance,
-                      st->scr->font, st->width, st->line_h, st->body_h,
-                      st->indent) != 0) {
-        lr_log("reader: relayout failed at %d px", px);
-        st->scr->font = old;
-        st->scr->font_px = old_px;
-        st->scr->line_h = old_h;
-        st->cfg->font_size = old_px;
-        st->indent = old_px * 2;
-        st->line_h = old_h;
-        compute_metrics(st);
-        lr_font_close(nf);
-        return;
+        if (centi < 120) {
+            centi = 120;
+        }
+        if (centi > 240) {
+            centi = 240;
+        }
+        if (centi == cur) {
+            return 0;
+        }
+        cfg->line_height = (float)centi / 100.0f;
+        changed = 1;
+        layout_changed = 1;
+        break;
+    }
+    case STYLE_MARGIN_H: {
+        int mh = old_mh + delta;
+
+        if (mh < 8) {
+            mh = 8;
+        }
+        if (mh > 200) {
+            mh = 200;
+        }
+        if (mh == old_mh) {
+            return 0;
+        }
+        cfg->margin_h = mh;
+        changed = 1;
+        layout_changed = 1;
+        break;
+    }
+    case STYLE_MARGIN_V: {
+        int mv = old_mv + delta;
+
+        if (mv < 8) {
+            mv = 8;
+        }
+        if (mv > 200) {
+            mv = 200;
+        }
+        if (mv == old_mv) {
+            return 0;
+        }
+        cfg->margin_v = mv;
+        changed = 1;
+        layout_changed = 1;
+        break;
+    }
+    case STYLE_LEFT:
+        if (strcmp(cfg->align, "left") == 0) {
+            return 0;
+        }
+        snprintf(cfg->align, sizeof(cfg->align), "%s", "left");
+        changed = 1;
+        break;
+    case STYLE_JUSTIFY:
+        if (strcmp(cfg->align, "left") != 0) {
+            return 0;
+        }
+        snprintf(cfg->align, sizeof(cfg->align), "%s", "justify");
+        changed = 1;
+        break;
+    case STYLE_THEME_PREV:
+    case STYLE_THEME_NEXT: {
+        const lr_theme *nt = key == STYLE_THEME_NEXT
+                                 ? lr_theme_next(cfg->theme)
+                                 : lr_theme_prev(cfg->theme);
+
+        snprintf(cfg->theme, sizeof(cfg->theme), "%s", nt->id);
+        changed = 1;
+        break;
+    }
+    default:
+        return 0;
     }
 
-    lr_layout_free(&st->lay);
-    st->lay = nl;
-    lr_font_close(old);
+    if (!changed) {
+        return 0;
+    }
 
-    /* Stay on the page that contains the paragraph we were reading. */
-    st->page = 0;
-    for (i = 0; i < st->lay.npages; i++) {
-        size_t at = st->lay.lines[st->lay.pages[i]].start;
+    if (layout_changed) {
+        st->line_h = (int)((float)cfg->font_size * cfg->line_height + 0.5f);
+        if (st->line_h < 1) {
+            st->line_h = 1;
+        }
+        st->scr->line_h = st->line_h;
+        compute_metrics(st);
+        if (lr_layout_run(&nl, st->text, st->text_len, reader_advance,
+                          st->scr->font, st->width, st->line_h, st->body_h,
+                          st->indent) != 0) {
+            lr_log("reader: relayout failed (style %d)", key);
+            if (new_font) {
+                st->scr->font = old_font;
+                lr_font_close(new_font);
+            }
+            st->scr->font_px = old_px_open;
+            cfg->font_size = old_px;
+            cfg->line_height = old_lh;
+            cfg->margin_h = old_mh;
+            cfg->margin_v = old_mv;
+            st->line_h = old_line_h;
+            st->scr->line_h = old_line_h;
+            st->indent = old_indent;
+            compute_metrics(st);
+            return 0;
+        }
+        lr_layout_free(&st->lay);
+        st->lay = nl;
+        if (new_font) {
+            lr_font_close(old_font);
+        }
+        st->page = 0;
+        for (i = 0; i < (size_t)st->lay.npages; i++) {
+            size_t at = st->lay.lines[st->lay.pages[i]].start;
 
-        if (at <= anchor) {
-            st->page = i;
-        } else {
-            break;
+            if (at <= anchor) {
+                st->page = (int)i;
+            } else {
+                break;
+            }
+        }
+        if (st->page >= st->lay.npages) {
+            st->page = st->lay.npages - 1;
+        }
+        if (st->page < 0) {
+            st->page = 0;
         }
     }
 
-    lr_log("reader: font size %d px, %d lines, %d pages, %d lines/page", px,
-           st->lay.nlines, st->lay.npages, st->lines_per_page);
-
-    if (lr_config_save_font_size(lr_data_path("config.ini"), px) != 0) {
-        lr_log("reader: could not save font_size to config.ini");
+    lr_log("reader: style font=%d line=%.2f margin=%d/%d align=%s theme=%s",
+           cfg->font_size, (double)cfg->line_height, cfg->margin_h,
+           cfg->margin_v, cfg->align, cfg->theme);
+    if (lr_config_save_reader(lr_data_path("config.ini"), cfg) != 0) {
+        lr_log("reader: could not save reader style to config.ini");
     }
-
-    paint_page(st);
-    present(st, 1);
-    save_progress(st, 0);
+    repaint_view(st, 1);
+    if (layout_changed) {
+        save_progress(st, 0);
+    }
+    return 1;
 }
 
 /* ---- chapter loading (network mode) ------------------------------------ */
@@ -560,6 +1257,553 @@ static int open_chapter(rstate *st, int idx, double pct)
            st->title, (unsigned long)tlen, lay.nlines, lay.npages);
     save_progress(st, 1);
     return 0;
+}
+
+/* ---- bookmarks --------------------------------------------------------- */
+
+static void replace_bookmarks(rstate *st, lr_bookmark *bms, int count)
+{
+    lr_api_bookmarks_free(st->bms);
+    st->bms = bms;
+    st->nbms = count;
+}
+
+static int load_cached_bookmarks(rstate *st)
+{
+    lr_bookmark *bms = NULL;
+    int count = 0;
+
+    if (!st->book) {
+        return -1;
+    }
+    if (lr_cache_bookmarks_get(st->book->id, &bms, &count) != 0) {
+        return -1;
+    }
+    replace_bookmarks(st, bms, count);
+    return 0;
+}
+
+static void cache_bookmarks(rstate *st)
+{
+    if (!st->book) {
+        return;
+    }
+    if (lr_cache_bookmarks_put(st->book->id, st->bms, st->nbms) != 0) {
+        lr_log("reader: could not cache bookmarks for %d", st->book->id);
+    }
+}
+
+static int refresh_bookmarks(rstate *st, char *err, size_t cap)
+{
+    lr_bookmark *bms = NULL;
+    int count = 0;
+    char lerr[200];
+    int ok = 0;
+
+    if (!st->book) {
+        if (err && cap > 0) {
+            snprintf(err, cap, "本地文件没有书签");
+        }
+        return -1;
+    }
+    if (st->book->offline) {
+        if (load_cached_bookmarks(st) == 0) {
+            return 0;
+        }
+        if (err && cap > 0) {
+            snprintf(err, cap, "离线，书签尚未缓存");
+        }
+        return -1;
+    }
+    lerr[0] = '\0';
+    if (lr_api_bookmarks(st->book->net, st->book->id, &bms, &count, err,
+                         cap) == 0) {
+        ok = 1;
+    } else if (err && strstr(err, "过期") &&
+               relogin(st, lerr, sizeof(lerr)) == 0) {
+        err[0] = '\0';
+        if (lr_api_bookmarks(st->book->net, st->book->id, &bms, &count, err,
+                             cap) == 0) {
+            ok = 1;
+        }
+    } else if (err && cap > 0 && lerr[0]) {
+        snprintf(err, cap, "重新登录失败：%s", lerr);
+    }
+    if (!ok) {
+        lr_api_bookmarks_free(bms);
+        return -1;
+    }
+    replace_bookmarks(st, bms, count);
+    cache_bookmarks(st);
+    return 0;
+}
+
+static void open_bookmarks_view(rstate *st)
+{
+    char err[256];
+    char msg[384];
+
+    if (!st->book) {
+        set_notice(st, "本地文件没有书签", 4000);
+        repaint_view(st, 1);
+        return;
+    }
+    err[0] = '\0';
+    set_notice(st, "正在加载书签…", 15000);
+    repaint_view(st, 1);
+    if (refresh_bookmarks(st, err, sizeof(err)) != 0) {
+        lr_log("reader: bookmarks load failed: %s", err);
+        /* The network failed (or the book was opened offline): fall back to
+         * the last list fetched on this device instead of leaving the menu. */
+        if (load_cached_bookmarks(st) != 0) {
+            snprintf(msg, sizeof(msg), "书签读取失败：%s", err);
+            set_notice(st, msg, 6000);
+            st->mode = RM_MENU;
+            repaint_view(st, 1);
+            return;
+        }
+        st->mode = RM_BOOKMARKS;
+        st->bm_page = 0;
+        st->bm_manage = 0;
+        set_notice(st, "网络失败，显示缓存书签", 4000);
+        lr_log("reader: bookmarks for %d from cache (%d), server failed: %s",
+               st->book->id, st->nbms, err);
+        repaint_view(st, 1);
+        return;
+    }
+    st->mode = RM_BOOKMARKS;
+    st->bm_page = 0;
+    st->bm_manage = 0;
+    if (st->book->offline) {
+        set_notice(st, "离线模式：书签只读", 4000);
+        lr_log("reader: bookmarks for %d from cache (%d)", st->book->id,
+               st->nbms);
+    } else {
+        clear_notice(st);
+        lr_log("reader: bookmarks loaded (%d)", st->nbms);
+    }
+    repaint_view(st, 1);
+}
+
+/* Copy at most max_chars UTF-8 code points, never splitting a sequence. */
+static size_t utf8_copy_chars(char *dst, size_t cap, const char *src,
+                              int max_chars)
+{
+    size_t i = 0;
+    size_t n = 0;
+    size_t slen;
+    int count = 0;
+
+    if (!dst || cap == 0) {
+        return 0;
+    }
+    dst[0] = '\0';
+    if (!src) {
+        return 0;
+    }
+    slen = strlen(src);
+    while (i < slen && count < max_chars) {
+        uint32_t cp;
+        char enc[4];
+        size_t k;
+
+        if (!lr_utf8_next(src, slen, &i, &cp) || cp == 0) {
+            break;
+        }
+        k = lr_utf8_encode(cp, enc);
+        if (n + k >= cap) {
+            break;
+        }
+        memcpy(dst + n, enc, k);
+        n += k;
+        count++;
+    }
+    dst[n] = '\0';
+    return n;
+}
+
+/* First max_chars of the page with runs of whitespace folded to one space. */
+static void page_preview(const rstate *st, size_t start, int max_chars,
+                         char *dst, size_t cap)
+{
+    size_t i = start;
+    size_t n = 0;
+    int count = 0;
+    int last_space = 1;
+
+    if (!dst || cap == 0) {
+        return;
+    }
+    dst[0] = '\0';
+    while (i < st->text_len && count < max_chars) {
+        uint32_t cp;
+        char enc[4];
+        size_t k;
+
+        if (!lr_utf8_next(st->text, st->text_len, &i, &cp) || cp == 0) {
+            break;
+        }
+        if (cp == '\n' || cp == '\r' || cp == '\t' || cp == ' ') {
+            if (last_space) {
+                continue;
+            }
+            cp = ' ';
+        }
+        k = lr_utf8_encode(cp, enc);
+        if (n + k >= cap) {
+            break;
+        }
+        memcpy(dst + n, enc, k);
+        n += k;
+        count++;
+        last_space = cp == ' ';
+    }
+    while (n > 0 && dst[n - 1] == ' ') {
+        n--;
+    }
+    dst[n] = '\0';
+}
+
+static void add_current_bookmark(rstate *st)
+{
+    lr_bookmark bm;
+    char err[256];
+    char lerr[200];
+    char msg[384];
+    int new_id = 0;
+    int rc;
+    size_t start = 0;
+
+    if (!st->book) {
+        set_notice(st, "本地文件没有书签", 4000);
+        repaint_view(st, 1);
+        return;
+    }
+    if (st->book->offline) {
+        set_notice(st, "离线，无法添加书签", 4000);
+        repaint_view(st, 1);
+        return;
+    }
+
+    memset(&bm, 0, sizeof(bm));
+    bm.chapter_index = st->chapter;
+    if (st->book->toc && st->chapter >= 0 &&
+        st->chapter < st->book->toc->count &&
+        st->book->toc->items[st->chapter].title[0]) {
+        snprintf(bm.chapter_title, sizeof(bm.chapter_title), "%s",
+                 st->book->toc->items[st->chapter].title);
+    } else {
+        snprintf(bm.chapter_title, sizeof(bm.chapter_title), "%s", st->title);
+    }
+    bm.scroll_top = 0;
+    bm.chapter_percent = chapter_percent_value(st);
+    if (st->lay.pages && st->page >= 0 && st->page < st->lay.npages) {
+        start = st->lay.lines[st->lay.pages[st->page]].start;
+    }
+    page_preview(st, start, 100, bm.text_preview, sizeof(bm.text_preview));
+    if (!bm.text_preview[0]) {
+        utf8_copy_chars(bm.text_preview, sizeof(bm.text_preview),
+                        bm.chapter_title, 100);
+    }
+    utf8_copy_chars(bm.anchor_text, sizeof(bm.anchor_text), bm.text_preview,
+                    30);
+
+    err[0] = '\0';
+    lerr[0] = '\0';
+    rc = lr_api_bookmark_add(st->book->net, st->book->id, &bm, &new_id, err,
+                             sizeof(err));
+    if (rc != 0 && strstr(err, "过期")) {
+        if (relogin(st, lerr, sizeof(lerr)) == 0) {
+            err[0] = '\0';
+            rc = lr_api_bookmark_add(st->book->net, st->book->id, &bm, &new_id,
+                                     err, sizeof(err));
+        } else {
+            snprintf(err, sizeof(err), "重新登录失败：%s", lerr);
+        }
+    }
+    if (rc != 0) {
+        lr_log("reader: bookmark add failed: %s", err);
+        snprintf(msg, sizeof(msg), "添加书签失败：%s", err);
+        set_notice(st, msg, 6000);
+        repaint_view(st, 1);
+        return;
+    }
+
+    if (new_id > 0 && st->nbms < LR_BM_MAX) {
+        lr_bookmark *grown = lr_xrealloc(
+            st->bms, (size_t)(st->nbms + 1) * sizeof(*grown));
+
+        st->bms = grown;
+        st->bms[st->nbms] = bm;
+        st->bms[st->nbms].id = new_id;
+        st->nbms++;
+        cache_bookmarks(st);
+        if (st->mode == RM_BOOKMARKS) {
+            st->bm_page = (st->nbms - 1) / bm_rows(st);
+        }
+        lr_log("reader: bookmark %d added ch=%d page=%d (%.1f%%)", new_id,
+               bm.chapter_index, st->page, bm.chapter_percent);
+    } else {
+        /* Older servers may omit the id (or the list is full): reload it. */
+        char rerr[160];
+
+        rerr[0] = '\0';
+        if (refresh_bookmarks(st, rerr, sizeof(rerr)) == 0) {
+            lr_log("reader: bookmark added; list refreshed (%d)", st->nbms);
+        } else {
+            lr_log("reader: bookmark added but list refresh failed: %s", rerr);
+        }
+    }
+    set_notice(st, "已添加书签", 3000);
+    repaint_view(st, 1);
+}
+
+static void delete_bookmark_at(rstate *st, int idx)
+{
+    char err[256];
+    char lerr[200];
+    char msg[384];
+    int id;
+    int rc;
+
+    if (!st->book || idx < 0 || idx >= st->nbms) {
+        return;
+    }
+    if (st->book->offline) {
+        set_notice(st, "离线，无法删除书签", 4000);
+        repaint_view(st, 1);
+        return;
+    }
+    id = st->bms[idx].id;
+    if (id <= 0) {
+        set_notice(st, "书签缺少编号，请刷新列表", 4000);
+        repaint_view(st, 1);
+        return;
+    }
+    err[0] = '\0';
+    lerr[0] = '\0';
+    rc = lr_api_bookmark_delete(st->book->net, id, err, sizeof(err));
+    if (rc != 0 && strstr(err, "过期")) {
+        if (relogin(st, lerr, sizeof(lerr)) == 0) {
+            err[0] = '\0';
+            rc = lr_api_bookmark_delete(st->book->net, id, err, sizeof(err));
+        } else {
+            snprintf(err, sizeof(err), "重新登录失败：%s", lerr);
+        }
+    }
+    if (rc != 0) {
+        lr_log("reader: bookmark %d delete failed: %s", id, err);
+        snprintf(msg, sizeof(msg), "删除书签失败：%s", err);
+        set_notice(st, msg, 6000);
+        repaint_view(st, 1);
+        return;
+    }
+    if (idx + 1 < st->nbms) {
+        memmove(&st->bms[idx], &st->bms[idx + 1],
+                (size_t)(st->nbms - idx - 1) * sizeof(*st->bms));
+    }
+    st->nbms--;
+    if (st->nbms == 0) {
+        free(st->bms);
+        st->bms = NULL;
+    }
+    cache_bookmarks(st);
+    lr_log("reader: bookmark %d deleted", id);
+    set_notice(st, "书签已删除", 3000);
+    repaint_view(st, 1);
+}
+
+static void jump_to_bookmark(rstate *st, int idx)
+{
+    lr_bookmark *bm;
+
+    if (!st->book || idx < 0 || idx >= st->nbms) {
+        return;
+    }
+    bm = &st->bms[idx];
+    if (bm->chapter_index < 0 || !st->book->toc ||
+        bm->chapter_index >= st->book->toc->count) {
+        set_notice(st, "书签章节无效", 4000);
+        repaint_view(st, 1);
+        return;
+    }
+    lr_log("reader: bookmark %d -> chapter %d %.1f%%", bm->id,
+           bm->chapter_index, bm->chapter_percent);
+    if (open_chapter(st, bm->chapter_index, bm->chapter_percent / 100.0) != 0) {
+        sleep_ms(1200);
+        set_notice(st, "无法打开书签章节", 5000);
+        st->mode = RM_BOOKMARKS;
+        repaint_view(st, 1);
+        return;
+    }
+    st->mode = RM_PAGE;
+    st->bm_manage = 0;
+    clear_notice(st);
+    st->turns++;
+    paint_page(st);
+    present(st, 1);
+}
+
+/* ---- overlay input ----------------------------------------------------- */
+
+static void menu_tap(rstate *st, const lr_touch_ev *ev)
+{
+    irect panel;
+    irect items[MENU_COUNT];
+    int i;
+
+    menu_layout(st, &panel, items);
+    for (i = 0; i < MENU_COUNT; i++) {
+        if (rect_has(&items[i], ev->x, ev->y)) {
+            break;
+        }
+    }
+    if (i == MENU_COUNT) {
+        if (!rect_has(&panel, ev->x, ev->y)) {
+            st->mode = RM_PAGE;
+            clear_notice(st);
+            repaint_view(st, 1);
+        }
+        return;
+    }
+    clear_notice(st);
+    switch (i) {
+    case 0: /* 目录 */
+        if (!st->book) {
+            set_notice(st, "本地文件没有目录", 4000);
+            repaint_view(st, 1);
+        } else {
+            lr_log("reader: menu -> toc");
+            st->go_toc = 1;
+        }
+        break;
+    case 1: /* 添加书签 */
+        add_current_bookmark(st);
+        break;
+    case 2: /* 书签列表 */
+        open_bookmarks_view(st);
+        break;
+    case 3: /* 排版设置 */
+        st->mode = RM_SETTINGS;
+        st->bm_manage = 0;
+        repaint_view(st, 1);
+        break;
+    case 4: /* 主题：tap cycles to the next palette */
+        change_style(st, STYLE_THEME_NEXT, 0);
+        break;
+    case 5: /* 关闭 */
+    default:
+        st->mode = RM_PAGE;
+        repaint_view(st, 1);
+        break;
+    }
+}
+
+static void settings_tap(rstate *st, const lr_touch_ev *ev)
+{
+    irect done = settings_done_rect(st);
+    int i;
+
+    if (rect_has(&done, ev->x, ev->y)) {
+        st->mode = RM_PAGE;
+        clear_notice(st);
+        repaint_view(st, 1);
+        return;
+    }
+    for (i = 0; i < SETTINGS_ROWS; i++) {
+        irect minus;
+        irect val;
+        irect plus;
+        int dir = 0;
+
+        settings_row_rects(st, i, &minus, &val, &plus);
+        if (rect_has(&minus, ev->x, ev->y)) {
+            dir = -1;
+        } else if (rect_has(&plus, ev->x, ev->y)) {
+            dir = 1;
+        } else if (rect_has(&val, ev->x, ev->y)) {
+            if (i == 4) {
+                change_style(st, strcmp(st->cfg->align, "left") == 0
+                                     ? STYLE_JUSTIFY
+                                     : STYLE_LEFT,
+                             0);
+                return;
+            }
+            if (i == 5) {
+                change_style(st, STYLE_THEME_NEXT, 0);
+                return;
+            }
+            continue;
+        }
+        if (dir == 0) {
+            continue;
+        }
+        switch (i) {
+        case 0:
+            change_style(st, STYLE_FONT, dir * 4);
+            break;
+        case 1:
+            change_style(st, STYLE_LINE, dir * 5);
+            break;
+        case 2:
+            change_style(st, STYLE_MARGIN_H, dir * 4);
+            break;
+        case 3:
+            change_style(st, STYLE_MARGIN_V, dir * 4);
+            break;
+        case 4:
+            change_style(st, dir < 0 ? STYLE_LEFT : STYLE_JUSTIFY, 0);
+            break;
+        case 5:
+            change_style(st, dir < 0 ? STYLE_THEME_PREV : STYLE_THEME_NEXT,
+                         0);
+            break;
+        default:
+            break;
+        }
+        return;
+    }
+}
+
+static void bookmarks_tap(rstate *st, const lr_touch_ev *ev)
+{
+    irect add;
+    irect manage;
+    int top = bm_top(st);
+    int row_h = bm_row_h(st);
+    int rows = bm_rows(st);
+    int row;
+
+    bm_header_rects(st, &add, &manage);
+    if (rect_has(&add, ev->x, ev->y)) {
+        add_current_bookmark(st);
+        return;
+    }
+    if (rect_has(&manage, ev->x, ev->y)) {
+        st->bm_manage = !st->bm_manage;
+        clear_notice(st);
+        repaint_view(st, 1);
+        return;
+    }
+    if (ev->y < top) {
+        return;
+    }
+    row = (ev->y - top) / row_h;
+    if (row < 0 || row >= rows) {
+        return;
+    }
+    {
+        int idx = st->bm_page * rows + row;
+
+        if (idx < 0 || idx >= st->nbms) {
+            return;
+        }
+        if (st->bm_manage) {
+            delete_bookmark_at(st, idx);
+        } else {
+            jump_to_bookmark(st, idx);
+        }
+    }
 }
 
 /* ---- text source ------------------------------------------------------ */
@@ -702,6 +1946,13 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
             break;
         }
         if (!got) {
+            /* Clear an expired toast even without a touch, then keep the
+             * overlay background clean. */
+            if (st.notice[0] && st.notice_until != 0 &&
+                now_ms() >= st.notice_until) {
+                clear_notice(&st);
+                repaint_view(&st, 0);
+            }
             /* A throttled or failed push is retried once the server's window
              * has passed, even if the reader has not turned another page. */
             if (book &&
@@ -712,12 +1963,78 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
             continue;
         }
 
+        /* A long press in an overlay closes it; on the page itself it is the
+         * way up the hierarchy (toc, then shelf, then exit). */
+        if (ev.kind == LR_GESTURE_LONG) {
+            if (st.mode == RM_PAGE) {
+                lr_log("reader: long press at %d,%d -> %s", ev.x, ev.y,
+                       book ? "toc" : "exit");
+                goto out;
+            }
+            st.mode = RM_PAGE;
+            st.bm_manage = 0;
+            clear_notice(&st);
+            repaint_view(&st, 1);
+            continue;
+        }
+
+        if (st.mode == RM_MENU) {
+            if (ev.kind == LR_GESTURE_TAP) {
+                menu_tap(&st, &ev);
+                if (st.go_toc) {
+                    lr_log("reader: long press equivalent: menu -> toc");
+                    goto out;
+                }
+            }
+            continue;
+        }
+        if (st.mode == RM_SETTINGS) {
+            if (ev.kind == LR_GESTURE_TAP) {
+                settings_tap(&st, &ev);
+            }
+            continue;
+        }
+        if (st.mode == RM_BOOKMARKS) {
+            if (ev.kind == LR_GESTURE_TAP) {
+                bookmarks_tap(&st, &ev);
+            } else if (ev.kind == LR_GESTURE_SWIPE_LEFT ||
+                       ev.kind == LR_GESTURE_SWIPE_RIGHT) {
+                int rows = bm_rows(&st);
+                int pages = (st.nbms + rows - 1) / rows;
+                int want = st.bm_page;
+
+                if (pages < 1) {
+                    pages = 1;
+                }
+                if (ev.kind == LR_GESTURE_SWIPE_LEFT) {
+                    if (want + 1 < pages) {
+                        want++;
+                    }
+                } else if (want > 0) {
+                    want--;
+                }
+                if (want != st.bm_page) {
+                    st.bm_page = want;
+                    clear_notice(&st);
+                    repaint_view(&st, 1);
+                }
+            }
+            continue;
+        }
+
+        /* RM_PAGE: taps turn pages, the middle fifth opens the menu, and
+         * vertical swipes adjust the font size like the phone App. */
         switch (ev.kind) {
         case LR_GESTURE_TAP:
             if (ev.x > scr->fb.w * 3 / 5) {
                 next = st.page + 1;
             } else if (ev.x < scr->fb.w * 2 / 5) {
                 next = st.page - 1;
+            } else {
+                st.mode = RM_MENU;
+                clear_notice(&st);
+                repaint_view(&st, 1);
+                continue;
             }
             break;
         case LR_GESTURE_SWIPE_LEFT:
@@ -728,15 +2045,11 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
             break;
         case LR_GESTURE_SWIPE_UP:
             /* Same vocabulary as a phone: up = bigger. */
-            set_font_size(&st, st.cfg->font_size + 4);
+            change_style(&st, STYLE_FONT, 4);
             continue;
         case LR_GESTURE_SWIPE_DOWN:
-            set_font_size(&st, st.cfg->font_size - 4);
+            change_style(&st, STYLE_FONT, -4);
             continue;
-        case LR_GESTURE_LONG:
-            lr_log("reader: long press at %d,%d -> %s", ev.x, ev.y,
-                   book ? "toc" : "exit");
-            goto out;
         default:
             break;
         }
@@ -769,6 +2082,7 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
 
         st.page = next;
         st.turns++;
+        clear_notice(&st);
         paint_page(&st);
 
         {
@@ -786,9 +2100,12 @@ out:
     }
     /* Leave the panel clean: the Kindle UI repaints on top of whatever is
      * there, and a white page makes that transition invisible. */
+    lr_canvas_set_ink(&scr->cv, 0);
     lr_canvas_clear(&scr->cv, 255);
     lr_screen_present(scr, 1);
 
+    lr_api_bookmarks_free(st.bms);
+    st.bms = NULL;
     lr_layout_free(&st.lay);
     free(st.text);
     return rc;

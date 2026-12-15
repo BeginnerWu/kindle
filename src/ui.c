@@ -5,11 +5,19 @@ void lr_canvas_init(lr_canvas *c, unsigned char *px, int w, int h)
     c->px = px;
     c->w = w;
     c->h = h;
+    c->ink = 0;
+    c->paper = 255;
 }
 
 void lr_canvas_clear(lr_canvas *c, unsigned char v)
 {
     memset(c->px, v, (size_t)c->w * (size_t)c->h);
+    c->paper = v;
+}
+
+void lr_canvas_set_ink(lr_canvas *c, unsigned char ink)
+{
+    c->ink = ink;
 }
 
 void lr_canvas_fill_rect(lr_canvas *c, int x, int y, int w, int h,
@@ -100,8 +108,16 @@ void lr_draw_glyph(lr_canvas *c, lr_font *f, int pen_x, int baseline,
             if (cover == 0 || x < 0 || x >= c->w) {
                 continue;
             }
-            /* Black ink over grayscale paper. */
-            dst[x] = (unsigned char)((dst[x] * (255u - cover)) / 255u);
+            /* Blend the glyph's coverage from whatever is under it to the
+             * canvas ink: black on white for the shelf, theme ink on paper
+             * for the reader (night mode blends white-ish ink, not black). */
+            {
+                unsigned dstv = dst[x];
+                unsigned inkv = c->ink;
+
+                dst[x] = (unsigned char)((dstv * (255u - cover) +
+                                          inkv * cover) / 255u);
+            }
         }
     }
 }

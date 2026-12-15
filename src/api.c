@@ -222,6 +222,7 @@ static void fill_book(lr_book *b, const lr_json *v)
     copy_utf8(b->author, sizeof(b->author), lr_json_obj_string(v, "author", ""));
     copy_utf8(b->chapter_title, sizeof(b->chapter_title),
               lr_json_obj_string(v, "chapter_title", ""));
+    copy_utf8(b->cover, sizeof(b->cover), lr_json_obj_string(v, "cover", ""));
     b->chapter_index = (int)lr_json_obj_int(v, "chapter_index", 0);
     b->progress_percent = lr_json_obj_number(v, "progress_percent", 0);
     b->mtime = lr_json_obj_int(v, "mtime", 0);
@@ -644,6 +645,157 @@ int lr_api_progress_put(lr_net *n, int book_id, const lr_progress *p,
             return 1;
         }
         lr_json_free(v);
+    }
+    lr_http_free(&r);
+    return 0;
+}
+
+static void fill_bookmark(lr_bookmark *bm, const lr_json *v)
+{
+    memset(bm, 0, sizeof(*bm));
+    bm->id = (int)lr_json_obj_int(v, "id", 0);
+    bm->chapter_index = (int)lr_json_obj_int(v, "chapter_index", 0);
+    copy_utf8(bm->chapter_title, sizeof(bm->chapter_title),
+              lr_json_obj_string(v, "chapter_title", ""));
+    bm->scroll_top = lr_json_obj_int(v, "scroll_top", 0);
+    copy_utf8(bm->text_preview, sizeof(bm->text_preview),
+              lr_json_obj_string(v, "text_preview", ""));
+    bm->chapter_percent = lr_json_obj_number(v, "chapter_percent", 0);
+    copy_utf8(bm->anchor_text, sizeof(bm->anchor_text),
+              lr_json_obj_string(v, "anchor_text", ""));
+    bm->created_at = lr_json_obj_int(v, "created_at", 0);
+}
+
+int lr_api_bookmarks(lr_net *n, int book_id, lr_bookmark **out, int *count,
+                     char *err, size_t cap)
+{
+    char path[128];
+    lr_http r;
+    lr_json *v;
+    size_t total;
+    size_t i;
+    lr_bookmark *bms;
+
+    if (out) {
+        *out = NULL;
+    }
+    if (count) {
+        *count = 0;
+    }
+    if (!out || !count) {
+        return -1;
+    }
+    snprintf(path, sizeof(path), "/api/books/%d/bookmarks", book_id);
+    if (lr_http_do(n, "GET", path, NULL, NULL, &r, err, cap) != 0) {
+        return -1;
+    }
+    if (!ok_status(r.status)) {
+        set_error(&r, "书签读取失败", err, cap);
+        lr_http_free(&r);
+        return -1;
+    }
+    v = lr_json_parse(r.body, r.len);
+    if (!v || lr_json_typeof(v) != LR_JSON_ARRAY) {
+        if (err && cap > 0) {
+            snprintf(err, cap, "书签数据格式不对");
+        }
+        lr_json_free(v);
+        lr_http_free(&r);
+        return -1;
+    }
+    total = lr_json_count(v);
+    if (total > LR_BM_MAX) {
+        total = LR_BM_MAX;
+    }
+    bms = total ? lr_xmalloc(total * sizeof(*bms)) : NULL;
+    for (i = 0; i < total; i++) {
+        fill_bookmark(&bms[i], lr_json_at(v, i));
+    }
+    lr_json_free(v);
+    lr_http_free(&r);
+    *out = bms;
+    *count = (int)total;
+    return 0;
+}
+
+void lr_api_bookmarks_free(lr_bookmark *bms)
+{
+    free(bms);
+}
+
+int lr_api_bookmark_add(lr_net *n, int book_id, const lr_bookmark *bm,
+                        int *new_id, char *err, size_t cap)
+{
+    char path[128];
+    lr_buf body;
+    lr_http r;
+    int rc;
+
+    if (new_id) {
+        *new_id = 0;
+    }
+    if (!bm) {
+        return -1;
+    }
+    snprintf(path, sizeof(path), "/api/books/%d/bookmarks", book_id);
+    lr_buf_init(&body);
+    lr_buf_addf(&body, "{\"chapter_index\":%d,\"chapter_title\":",
+                bm->chapter_index);
+    lr_json_escape(&body, bm->chapter_title);
+    lr_buf_addf(&body, ",\"scroll_top\":%ld,\"text_preview\":", bm->scroll_top);
+    lr_json_escape(&body, bm->text_preview);
+    lr_buf_addf(&body, ",\"chapter_percent\":%.1f,\"anchor_text\":",
+                bm->chapter_percent);
+    lr_json_escape(&body, bm->anchor_text);
+    lr_buf_addc(&body, '}');
+
+    rc = lr_http_do(n, "POST", path, body.p, "application/json", &r, err, cap);
+    lr_buf_free(&body);
+    if (rc != 0) {
+        return -1;
+    }
+    if (!ok_status(r.status)) {
+        set_error(&r, "书签保存失败", err, cap);
+        lr_http_free(&r);
+        return -1;
+    }
+    if (r.body && r.len > 0) {
+        lr_json *v = lr_json_parse(r.body, r.len);
+
+        if (!v || lr_json_typeof(v) != LR_JSON_OBJECT) {
+            if (err && cap > 0) {
+                snprintf(err, cap, "书签保存响应无法解析");
+            }
+            lr_json_free(v);
+            lr_http_free(&r);
+            return -1;
+        }
+        if (new_id) {
+            long id = lr_json_obj_int(v, "id", 0);
+
+            if (id > 0 && id <= 0x7FFFFFFFL) {
+                *new_id = (int)id;
+            }
+        }
+        lr_json_free(v);
+    }
+    lr_http_free(&r);
+    return 0;
+}
+
+int lr_api_bookmark_delete(lr_net *n, int bookmark_id, char *err, size_t cap)
+{
+    char path[96];
+    lr_http r;
+
+    snprintf(path, sizeof(path), "/api/bookmarks/%d", bookmark_id);
+    if (lr_http_do(n, "DELETE", path, NULL, NULL, &r, err, cap) != 0) {
+        return -1;
+    }
+    if (!ok_status(r.status)) {
+        set_error(&r, "书签删除失败", err, cap);
+        lr_http_free(&r);
+        return -1;
     }
     lr_http_free(&r);
     return 0;

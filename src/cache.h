@@ -33,4 +33,9 @@ int lr_cache_shelf_put(const lr_book *books, int count);
 int lr_cache_progress_get(int book_id, lr_progress *out);
 int lr_cache_progress_put(int book_id, const lr_progress *p);
 
+/* Last bookmark list fetched for a book. An empty list round-trips as a hit
+ * (out = NULL, count = 0); a missing/corrupt file is a miss. */
+int lr_cache_bookmarks_get(int book_id, lr_bookmark **out, int *count);
+int lr_cache_bookmarks_put(int book_id, const lr_bookmark *bms, int count);
+
 #endif /* LR_CACHE_H */

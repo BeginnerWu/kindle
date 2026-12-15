@@ -15,6 +15,7 @@ add_executable(lightreader
     src/util.c
     src/config.c
     src/font.c
+    src/theme.c
     src/text.c
     src/ui.c
     src/fb.c
@@ -102,7 +103,8 @@ if(LR_BUILD_TESTS)
 
     # font_size is changed on the device by a vertical swipe; the save has to
     # rewrite one line of config.ini and leave credentials and comments alone.
-    add_executable(lr_config_test tests/config_test.c src/config.c src/util.c)
+    add_executable(lr_config_test tests/config_test.c src/config.c src/theme.c
+                   src/util.c)
     target_include_directories(lr_config_test PRIVATE src)
     target_link_libraries(lr_config_test PRIVATE m)
     target_compile_options(lr_config_test PRIVATE

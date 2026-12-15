@@ -251,6 +251,8 @@ int lr_cache_shelf_put(const lr_book *books, int count)
         lr_json_escape(&b, bk->title);
         lr_buf_adds(&b, ",\"author\":");
         lr_json_escape(&b, bk->author);
+        lr_buf_adds(&b, ",\"cover\":");
+        lr_json_escape(&b, bk->cover);
         lr_buf_adds(&b, ",\"chapter_title\":");
         lr_json_escape(&b, bk->chapter_title);
         lr_buf_addf(&b,
@@ -317,6 +319,8 @@ int lr_cache_shelf_get(lr_book **out, int *count)
                   lr_json_obj_string(e, "title", ""));
         copy_utf8(bk->author, sizeof(bk->author),
                   lr_json_obj_string(e, "author", ""));
+        copy_utf8(bk->cover, sizeof(bk->cover),
+                  lr_json_obj_string(e, "cover", ""));
         copy_utf8(bk->chapter_title, sizeof(bk->chapter_title),
                   lr_json_obj_string(e, "chapter_title", ""));
         bk->chapter_index = (int)lr_json_obj_int(e, "chapter_index", 0);
@@ -394,5 +398,108 @@ int lr_cache_progress_get(int book_id, lr_progress *out)
     p.pending = (int)lr_json_obj_int(v, "pending", 0);
     lr_json_free(v);
     *out = p;
+    return 0;
+}
+
+/* ---- bookmarks --------------------------------------------------------- */
+
+int lr_cache_bookmarks_put(int book_id, const lr_bookmark *bms, int count)
+{
+    lr_buf b;
+    char path[700];
+    int i;
+    int rc;
+
+    if (count < 0 || count > LR_BM_MAX || (count > 0 && !bms)) {
+        return -1;
+    }
+    lr_buf_init(&b);
+    lr_buf_addc(&b, '[');
+    for (i = 0; i < count; i++) {
+        const lr_bookmark *bm = &bms[i];
+
+        if (i) {
+            lr_buf_addc(&b, ',');
+        }
+        lr_buf_addf(&b, "{\"id\":%d,\"chapter_index\":%d,\"chapter_title\":",
+                    bm->id, bm->chapter_index);
+        lr_json_escape(&b, bm->chapter_title);
+        lr_buf_addf(&b, ",\"scroll_top\":%ld,\"text_preview\":", bm->scroll_top);
+        lr_json_escape(&b, bm->text_preview);
+        lr_buf_addf(&b, ",\"chapter_percent\":%.1f,\"anchor_text\":",
+                    bm->chapter_percent);
+        lr_json_escape(&b, bm->anchor_text);
+        lr_buf_addf(&b, ",\"created_at\":%ld}", bm->created_at);
+    }
+    lr_buf_addc(&b, ']');
+    rc = book_file(book_id, "bookmarks.json", path, sizeof(path), 1) == 0
+             ? write_atomic(path, b.p, b.len)
+             : -1;
+    lr_buf_free(&b);
+    return rc;
+}
+
+int lr_cache_bookmarks_get(int book_id, lr_bookmark **out, int *count)
+{
+    char path[700];
+    char *text;
+    size_t n = 0;
+    lr_json *v;
+    const lr_json *arr;
+    size_t total;
+    size_t i;
+    lr_bookmark *bms;
+
+    if (out) {
+        *out = NULL;
+    }
+    if (count) {
+        *count = 0;
+    }
+    if (!out || !count) {
+        return -1;
+    }
+    if (book_file(book_id, "bookmarks.json", path, sizeof(path), 0) != 0) {
+        return -1;
+    }
+    text = lr_read_file(path, &n);
+    if (!text) {
+        return -1;
+    }
+    v = lr_json_parse(text, n);
+    free(text);
+    if (!v) {
+        return -1;
+    }
+    arr = v;
+    if (lr_json_typeof(v) != LR_JSON_ARRAY) {
+        lr_json_free(v);
+        return -1;
+    }
+    total = lr_json_count(arr);
+    if (total > LR_BM_MAX) {
+        total = LR_BM_MAX;
+    }
+    bms = total ? lr_xmalloc(total * sizeof(*bms)) : NULL;
+    for (i = 0; i < total; i++) {
+        const lr_json *e = lr_json_at(arr, i);
+        lr_bookmark *bm = &bms[i];
+
+        memset(bm, 0, sizeof(*bm));
+        bm->id = (int)lr_json_obj_int(e, "id", 0);
+        bm->chapter_index = (int)lr_json_obj_int(e, "chapter_index", 0);
+        copy_utf8(bm->chapter_title, sizeof(bm->chapter_title),
+                  lr_json_obj_string(e, "chapter_title", ""));
+        bm->scroll_top = lr_json_obj_int(e, "scroll_top", 0);
+        copy_utf8(bm->text_preview, sizeof(bm->text_preview),
+                  lr_json_obj_string(e, "text_preview", ""));
+        bm->chapter_percent = lr_json_obj_number(e, "chapter_percent", 0);
+        copy_utf8(bm->anchor_text, sizeof(bm->anchor_text),
+                  lr_json_obj_string(e, "anchor_text", ""));
+        bm->created_at = lr_json_obj_int(e, "created_at", 0);
+    }
+    lr_json_free(v);
+    *out = bms;
+    *count = (int)total;
     return 0;
 }

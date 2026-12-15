@@ -117,6 +117,8 @@ int main(void)
              "第二章");
     books[0].chapter_index = 1;
     books[0].progress_percent = 12.5;
+    snprintf(books[0].cover, sizeof(books[0].cover), "%s",
+             "/images/cover_11.jpg");
     books[0].mtime = 1700000000;
     books[0].total_lines = 999;
     books[0].in_bookshelf = 1;
@@ -137,6 +139,9 @@ int main(void)
                "shelf progress");
         expect(bout[0].mtime == 1700000000, "shelf mtime");
         expect(bout[0].total_lines == 999, "shelf total lines");
+        expect(strcmp(bout[0].cover, "/images/cover_11.jpg") == 0,
+               "shelf cover");
+        expect(bout[1].cover[0] == '\0', "missing cover stays empty");
         expect(bout[1].id == 12 && bout[1].title[0] == 'E', "second book");
     }
     free(bout);
@@ -161,6 +166,85 @@ int main(void)
            "progress percent");
     expect(pout.pending == 1, "progress pending flag");
     expect(lr_cache_progress_get(8, &pout) == -1, "progress is per book");
+
+    /* Bookmarks: a missing file and a corrupt file are misses; a list with
+     * UTF-8 fields round-trips and an empty list is a real hit. */
+    {
+        lr_bookmark bm[2];
+        lr_bookmark *bmout = NULL;
+        int bmn = -1;
+        const char *base = lr_data_path("cache");
+        char path[700];
+        FILE *f;
+
+        expect(lr_cache_bookmarks_get(7, &bmout, &bmn) == -1,
+               "bookmarks miss");
+        expect(bmout == NULL && bmn == 0, "bookmarks miss clears outputs");
+
+        memset(bm, 0, sizeof(bm));
+        bm[0].id = 501;
+        bm[0].chapter_index = 1;
+        snprintf(bm[0].chapter_title, sizeof(bm[0].chapter_title), "%s",
+                 "第二章");
+        bm[0].scroll_top = 0;
+        snprintf(bm[0].text_preview, sizeof(bm[0].text_preview), "%s",
+                 "你好 \"quoted\" 世界");
+        bm[0].chapter_percent = 42.5;
+        snprintf(bm[0].anchor_text, sizeof(bm[0].anchor_text), "%s", "你好");
+        bm[0].created_at = 1700000100;
+        bm[1].id = 502;
+        bm[1].chapter_index = 2;
+        snprintf(bm[1].chapter_title, sizeof(bm[1].chapter_title), "%s",
+                 "第三章");
+        bm[1].chapter_percent = 80.0;
+        expect(lr_cache_bookmarks_put(7, bm, 2) == 0, "bookmarks put");
+        expect(lr_cache_bookmarks_get(7, &bmout, &bmn) == 0,
+               "bookmarks hit");
+        expect(bmn == 2 && bmout != NULL, "bookmarks count");
+        if (bmn == 2 && bmout) {
+            expect(bmout[0].id == 501 && bmout[1].id == 502,
+                   "bookmark ids");
+            expect(bmout[0].chapter_index == 1, "bookmark chapter");
+            expect(strcmp(bmout[0].chapter_title, "第二章") == 0,
+                   "bookmark title");
+            expect(strcmp(bmout[0].text_preview, "你好 \"quoted\" 世界") == 0,
+                   "bookmark preview quotes and utf8");
+            expect(bmout[0].chapter_percent > 42.49 &&
+                       bmout[0].chapter_percent < 42.51,
+                   "bookmark percent");
+            expect(strcmp(bmout[0].anchor_text, "你好") == 0,
+                   "bookmark anchor");
+            expect(bmout[0].created_at == 1700000100L,
+                   "bookmark created_at");
+            expect(bmout[1].text_preview[0] == '\0' &&
+                       bmout[1].anchor_text[0] == '\0',
+                   "empty bookmark fields stay empty");
+        }
+        lr_api_bookmarks_free(bmout);
+        bmout = NULL;
+        expect(lr_cache_bookmarks_get(8, &bmout, &bmn) == -1,
+               "bookmarks are per book");
+
+        expect(lr_cache_bookmarks_put(7, NULL, 0) == 0,
+               "empty bookmarks put");
+        expect(lr_cache_bookmarks_get(7, &bmout, &bmn) == 0 &&
+                   bmout == NULL && bmn == 0,
+               "empty bookmarks list is a hit");
+        expect(lr_cache_bookmarks_put(7, NULL, 1) != 0,
+               "NULL list with count rejected");
+
+        snprintf(path, sizeof(path), "%s/books/7/bookmarks.json", base);
+        f = fopen(path, "wb");
+        expect(f != NULL, "bookmark file exists to corrupt");
+        if (f) {
+            fputs("[{\"id\":", f);
+            fclose(f);
+        }
+        expect(lr_cache_bookmarks_get(7, &bmout, &bmn) == -1,
+               "corrupt bookmark cache is a miss");
+        expect(bmout == NULL && bmn == 0,
+               "corrupt bookmark miss clears outputs");
+    }
 
     /* A torn or foreign file is a miss, never garbage on screen. */
     {

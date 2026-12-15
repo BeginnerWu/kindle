@@ -29,8 +29,9 @@ margin_h = 56
 margin_v = 52
 ; left | justify
 align = justify
-; theme name, see docs/native-design.md
-theme = e_ink
+; light | dark | warm | apricot | sepia | green | mint | blue | pink | gray |
+; night | slate | coffee (older values e_ink/paper are read as light)
+theme = light
 ; pages between full (GC16) refreshes; 0 disables
 full_refresh_every = 8
 ; empty = pick the first TrueType face with CJK coverage

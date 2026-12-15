@@ -8,10 +8,12 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "config.h"
 #include "lr.h"
+#include "theme.h"
 
 static int g_fail;
 
@@ -125,6 +127,183 @@ int main(void)
     /* ---- 5. no temp file is left behind ------------------------------- */
     expect(lr_read_file(tmp, NULL) == NULL, "no .tmp left behind");
 
+    /* ---- 6. theme ids and typography validation ----------------------- */
+    {
+        const lr_theme *t = lr_theme_get("e_ink");
+        int i;
+
+        expect(t != NULL && strcmp(t->id, "light") == 0, "e_ink is light");
+        expect(strcmp(lr_theme_get("apricot")->id, "apricot") == 0,
+               "known theme kept");
+        expect(strcmp(lr_theme_get("WARM")->id, "warm") == 0,
+               "theme id is case-insensitive");
+        expect(lr_theme_get("no-such-theme") == t, "unknown theme is light");
+        expect(lr_theme_get(NULL) == t, "NULL theme is light");
+        expect(strcmp(lr_theme_get("")->id, "light") == 0, "empty theme");
+        expect(lr_theme_count() >= 5, "at least the five App themes");
+        for (i = 0; i < lr_theme_count(); i++) {
+            const lr_theme *cur = lr_theme_at(i);
+            const lr_theme *nxt = lr_theme_next(cur->id);
+            const lr_theme *prv = lr_theme_prev(cur->id);
+
+            expect(nxt == lr_theme_at(i + 1), "theme next cycles forward");
+            expect(prv == lr_theme_at(i - 1), "theme prev cycles backward");
+            expect(lr_theme_shade(cur, 0) == cur->paper,
+                   "shade 0 is paper");
+            expect(lr_theme_shade(cur, 100) == cur->ink, "shade 100 is ink");
+            expect(cur->paper != cur->ink, "paper and ink differ");
+            if (cur->dark) {
+                expect(cur->ink > cur->paper, "dark theme has light ink");
+            } else {
+                expect(cur->ink < cur->paper, "light theme has dark ink");
+            }
+        }
+    }
+    {
+        const char *ini = "; keep me\n"
+                          "[reader]\n"
+                          "font_size = 30\n"
+                          "align = sideways\n"
+                          "theme = e_ink\n"
+                          "\n"
+                          "[server]\n"
+                          "url = http://x.test\n";
+
+        expect(lr_write_file(path, ini, strlen(ini)) == 0, "seed normalize");
+        expect(lr_config_load(&cfg, path) == 0, "load normalize");
+        expect(cfg.font_size == 30, "font size loaded");
+        expect(strcmp(cfg.theme, "light") == 0, "e_ink normalized to light");
+        expect(strcmp(cfg.align, "justify") == 0,
+               "unknown align normalized to justify");
+
+        {
+            const char *ini2 = "[reader]\ntheme = nonsense\nalign = left\n";
+
+            expect(lr_write_file(path, ini2, strlen(ini2)) == 0,
+                   "seed unknown theme");
+        }
+        expect(lr_config_load(&cfg, path) == 0, "load unknown theme");
+        expect(strcmp(cfg.theme, "light") == 0, "unknown theme is light");
+        expect(strcmp(cfg.align, "left") == 0, "left align kept");
+    }
+
+    /* ---- 7. save_reader writes all six keys and keeps the rest -------- */
+    {
+        const char *ini = "; top comment\n"
+                          "[server]\n"
+                          "url = http://srv.test\n"
+                          "username = u\n"
+                          "password = p\n"
+                          "\n"
+                          "[reader]\n"
+                          "font = /tmp/a.ttf\n"
+                          "font_size = 20\n"
+                          "font_size = 24\n"
+                          "align = justify\n"
+                          "full_refresh_every = 8\n"
+                          "\n"
+                          "[device]\n"
+                          "touch_device = /dev/input/event2\n";
+
+        expect(lr_write_file(path, ini, strlen(ini)) == 0, "seed reader ini");
+        cfg.font_size = 44;
+        cfg.line_height = 1.75f;
+        cfg.margin_h = 60;
+        cfg.margin_v = 48;
+        snprintf(cfg.align, sizeof(cfg.align), "%s", "left");
+        snprintf(cfg.theme, sizeof(cfg.theme), "%s", "sepia");
+        expect(lr_config_save_reader(path, &cfg) == 0, "save reader settings");
+        text = lr_read_file(path, NULL);
+        expect(text != NULL, "read saved reader ini");
+        if (text) {
+            expect(count_occurrences(text, "font_size") == 1,
+                   "duplicate font_size collapsed");
+            expect(strstr(text, "font_size = 44") != NULL,
+                   "font_size overwritten");
+            expect(strstr(text, "line_height = 1.75") != NULL,
+                   "line_height inserted");
+            expect(strstr(text, "margin_h = 60") != NULL, "margin_h inserted");
+            expect(strstr(text, "margin_v = 48") != NULL, "margin_v inserted");
+            expect(strstr(text, "align = left") != NULL, "align replaced");
+            expect(strstr(text, "theme = sepia") != NULL, "theme inserted");
+            expect(count_occurrences(text, "theme = sepia") == 1,
+                   "one theme key");
+            expect(strstr(text, "; top comment") != NULL, "comment kept");
+            expect(strstr(text, "url = http://srv.test") != NULL,
+                   "server kept");
+            expect(strstr(text, "font = /tmp/a.ttf") != NULL,
+                   "unrelated reader key kept");
+            expect(strstr(text, "full_refresh_every = 8") != NULL,
+                   "other reader key kept");
+            expect(strstr(text, "touch_device = /dev/input/event2") != NULL,
+                   "device kept");
+            /* New keys go inside [reader], not under [device]. */
+            expect(strstr(text, "[reader]") != NULL &&
+                       strstr(text, "[reader]") < strstr(text, "margin_h = 60") &&
+                       strstr(text, "margin_h = 60") < strstr(text, "[device]") &&
+                       strstr(text, "theme = sepia") < strstr(text, "[device]"),
+                   "missing keys inserted under [reader]");
+            free(text);
+        }
+        expect(lr_config_load(&cfg, path) == 0, "reload saved reader ini");
+        expect(cfg.font_size == 44, "reloaded font_size");
+        expect(cfg.line_height > 1.74f && cfg.line_height < 1.76f,
+               "reloaded line_height");
+        expect(cfg.margin_h == 60 && cfg.margin_v == 48, "reloaded margins");
+        expect(strcmp(cfg.align, "left") == 0, "reloaded align");
+        expect(strcmp(cfg.theme, "sepia") == 0, "reloaded theme");
+        expect(strcmp(cfg.server, "http://srv.test") == 0,
+               "reloaded server kept");
+
+        /* Alias and invalid values are written in normalized form. */
+        cfg.font_size = 36;
+        cfg.line_height = 1.5f;
+        cfg.margin_h = 40;
+        cfg.margin_v = 40;
+        snprintf(cfg.align, sizeof(cfg.align), "%s", "bogus");
+        snprintf(cfg.theme, sizeof(cfg.theme), "%s", "e_ink");
+        expect(lr_config_save_reader(path, &cfg) == 0, "save normalized");
+        text = lr_read_file(path, NULL);
+        if (text) {
+            expect(strstr(text, "theme = light") != NULL &&
+                       strstr(text, "theme = e_ink") == NULL,
+                   "saved theme id normalized");
+            expect(strstr(text, "align = justify") != NULL,
+                   "saved align normalized");
+            free(text);
+        }
+        expect(lr_config_load(&cfg, path) == 0, "reload normalized");
+        expect(strcmp(cfg.theme, "light") == 0 &&
+                   strcmp(cfg.align, "justify") == 0,
+               "normalized values reload");
+    }
+
+    /* ---- 8. no [reader] section at all -------------------------------- */
+    {
+        const char *ini = "[server]\nurl = http://bare.test\n";
+
+        expect(lr_write_file(path, ini, strlen(ini)) == 0, "seed bare reader");
+        cfg.font_size = 52;
+        cfg.line_height = 1.6f;
+        cfg.margin_h = 30;
+        cfg.margin_v = 30;
+        snprintf(cfg.align, sizeof(cfg.align), "%s", "justify");
+        snprintf(cfg.theme, sizeof(cfg.theme), "%s", "green");
+        expect(lr_config_save_reader(path, &cfg) == 0,
+               "save into ini without [reader]");
+        expect(lr_config_load(&cfg, path) == 0, "reload without [reader]");
+        expect(cfg.font_size == 52, "missing section got font_size");
+        expect(cfg.margin_h == 30 && cfg.margin_v == 30,
+               "missing section got margins");
+        expect(strcmp(cfg.theme, "green") == 0,
+               "missing section got theme");
+        expect(strcmp(cfg.server, "http://bare.test") == 0,
+               "bare ini kept server");
+        expect(lr_config_save_reader(path, NULL) != 0,
+               "NULL config is rejected");
+    }
+
+    expect(lr_read_file(tmp, NULL) == NULL, "no .tmp after reader saves");
     remove(path);
 
     if (g_fail) {

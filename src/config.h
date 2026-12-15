@@ -46,4 +46,9 @@ int lr_config_load(lr_config *c, const char *path);
  * device, so it survives a restart without a USB round trip. */
 int lr_config_save_font_size(const char *path, int px);
 
+/* Rewrites the reader's typography keys in [reader] (font_size, line_height,
+ * margin_h, margin_v, align, theme) and leaves every other line, comment and
+ * section untouched. Missing keys are inserted under [reader]. */
+int lr_config_save_reader(const char *path, const lr_config *c);
+
 #endif /* LR_CONFIG_H */

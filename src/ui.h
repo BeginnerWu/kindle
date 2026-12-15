@@ -16,10 +16,13 @@ typedef struct {
     unsigned char *px;
     int w;
     int h;
+    unsigned char ink;   /* colour glyphs blend to; 0 = black, 220 = night mode */
+    unsigned char paper; /* nominal background, for callers that clear */
 } lr_canvas;
 
 void lr_canvas_init(lr_canvas *c, unsigned char *px, int w, int h);
 void lr_canvas_clear(lr_canvas *c, unsigned char v);
+void lr_canvas_set_ink(lr_canvas *c, unsigned char ink);
 
 /* Filled rectangle, clipped to the canvas. */
 void lr_canvas_fill_rect(lr_canvas *c, int x, int y, int w, int h,

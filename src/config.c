@@ -2,6 +2,8 @@
 
 #include <ctype.h>
 
+#include "theme.h"
+
 static void copy_str(char *dst, size_t cap, const char *src)
 {
     size_t n;
@@ -48,7 +50,7 @@ void lr_config_defaults(lr_config *c)
     c->margin_h = 56;
     c->margin_v = 52;
     copy_str(c->align, sizeof(c->align), "justify");
-    copy_str(c->theme, sizeof(c->theme), "e_ink");
+    copy_str(c->theme, sizeof(c->theme), "light");
     c->full_refresh_every = 8;
 
     c->flip_touch = 0;
@@ -195,6 +197,11 @@ int lr_config_load(lr_config *c, const char *path)
     if (c->text_file[0] == '\0') {
         copy_str(c->text_file, sizeof(c->text_file), "sample.txt");
     }
+    /* Keep only ids the reader knows; e_ink and unknown values become light. */
+    copy_str(c->theme, sizeof(c->theme), lr_theme_get(c->theme)->id);
+    if (strcmp(c->align, "left") != 0) {
+        copy_str(c->align, sizeof(c->align), "justify");
+    }
 
     return 0;
 }
@@ -242,26 +249,37 @@ static void buf_insert(lr_buf *b, size_t at, const char *s)
     memcpy(b->p + at, s, n);
 }
 
-int lr_config_save_font_size(const char *path, int px)
+/* Replaces (or appends under [reader]) the given `key = value` pairs.
+ * Every other line -- comments, [server] credentials, unrelated keys -- is
+ * copied byte for byte. Existing duplicate lines for a key collapse to one. */
+static int save_reader_keys(const char *path, const char *const *keys,
+                            const char *const *vals, int n)
 {
     char tmp_path[600];
-    char item[64];
     char section[64] = "";
+    char **items;
+    int done[16];
     char *src;
     size_t len = 0;
     size_t pos = 0;
-    int done = 0;
     size_t insert_at = (size_t)-1;
+    int i;
     int rc;
     lr_buf out;
+    lr_buf missing;
 
-    if (px < 8) {
-        px = 8;
+    if (n <= 0 || n > 16) {
+        return -1;
     }
-    if (px > 96) {
-        px = 96;
+    items = lr_xmalloc((size_t)n * sizeof(*items));
+    for (i = 0; i < n; i++) {
+        lr_buf b;
+
+        lr_buf_init(&b);
+        lr_buf_addf(&b, "%s = %s\n", keys[i], vals[i]);
+        items[i] = lr_buf_take(&b);
+        done[i] = 0;
     }
-    snprintf(item, sizeof(item), "font_size = %d\n", px);
 
     src = lr_read_file(path, &len);
     lr_buf_init(&out);
@@ -269,64 +287,86 @@ int lr_config_save_font_size(const char *path, int px)
     while (src && pos < len) {
         size_t start = pos;
         size_t end = pos;
-        size_t i;
+        size_t j;
 
         while (end < len && src[end] != '\n') {
             end++;
         }
         pos = end < len ? end + 1 : end;
 
-        i = start;
-        while (i < end && (src[i] == ' ' || src[i] == '\t')) {
-            i++;
+        j = start;
+        while (j < end && (src[j] == ' ' || src[j] == '\t')) {
+            j++;
         }
-        if (i < end && src[i] == '[') {
-            size_t j = i + 1;
-            size_t n;
+        if (j < end && src[j] == '[') {
+            size_t k = j + 1;
+            size_t slen;
 
-            while (j < end && src[j] != ']') {
-                j++;
+            while (k < end && src[k] != ']') {
+                k++;
             }
-            n = j - i - 1;
-            if (n >= sizeof(section)) {
-                n = sizeof(section) - 1;
+            slen = k - j - 1;
+            if (slen >= sizeof(section)) {
+                slen = sizeof(section) - 1;
             }
-            memcpy(section, src + i + 1, n);
-            section[n] = '\0';
-            for (i = 0; section[i]; i++) {
-                section[i] = (char)tolower((unsigned char)section[i]);
+            memcpy(section, src + j + 1, slen);
+            section[slen] = '\0';
+            for (j = 0; section[j]; j++) {
+                section[j] = (char)tolower((unsigned char)section[j]);
             }
             lr_buf_add(&out, src + start, end - start);
             lr_buf_addc(&out, '\n');
             /* Remember where a new key would go, right under [reader]. It is
-             * only used if the section turns out to have no font_size line. */
-            if (strcmp(section, "reader") == 0 && !done &&
-                insert_at == (size_t)-1) {
+             * only used if the section turns out to lack that key. */
+            if (strcmp(section, "reader") == 0 && insert_at == (size_t)-1) {
                 insert_at = out.len;
             }
             continue;
         }
 
-        if (strcmp(section, "reader") == 0 &&
-            line_key_is(src + start, end - start, "font_size")) {
-            lr_buf_adds(&out, item);
-            done = 1;
-            continue;
+        if (strcmp(section, "reader") == 0) {
+            int matched = 0;
+
+            for (i = 0; i < n; i++) {
+                if (!line_key_is(src + start, end - start, keys[i])) {
+                    continue;
+                }
+                matched = 1;
+                if (!done[i]) {
+                    lr_buf_adds(&out, items[i]);
+                    done[i] = 1;
+                }
+                break;
+            }
+            if (matched) {
+                continue;
+            }
         }
 
         lr_buf_add(&out, src + start, end - start);
         lr_buf_addc(&out, '\n');
     }
+    free(src);
 
-    if (!done) {
-        if (insert_at != (size_t)-1) {
-            buf_insert(&out, insert_at, item);
-        } else {
-            lr_buf_adds(&out, "\n[reader]\n");
-            lr_buf_adds(&out, item);
+    lr_buf_init(&missing);
+    for (i = 0; i < n; i++) {
+        if (!done[i]) {
+            lr_buf_adds(&missing, items[i]);
         }
     }
-    free(src);
+    if (missing.len > 0) {
+        if (insert_at != (size_t)-1) {
+            buf_insert(&out, insert_at, missing.p);
+        } else {
+            lr_buf_adds(&out, "\n[reader]\n");
+            lr_buf_add(&out, missing.p, missing.len);
+        }
+    }
+    lr_buf_free(&missing);
+    for (i = 0; i < n; i++) {
+        free(items[i]);
+    }
+    free(items);
 
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
     rc = lr_write_file(tmp_path, out.p, out.len);
@@ -347,4 +387,81 @@ int lr_config_save_font_size(const char *path, int px)
 
     lr_buf_free(&out);
     return rc;
+}
+
+int lr_config_save_font_size(const char *path, int px)
+{
+    const char *keys[1];
+    const char *vals[1];
+    char item[64];
+
+    if (px < 8) {
+        px = 8;
+    }
+    if (px > 96) {
+        px = 96;
+    }
+    snprintf(item, sizeof(item), "%d", px);
+    keys[0] = "font_size";
+    vals[0] = item;
+    return save_reader_keys(path, keys, vals, 1);
+}
+
+int lr_config_save_reader(const char *path, const lr_config *c)
+{
+    const char *keys[6];
+    const char *vals[6];
+    char v_size[32];
+    char v_line[32];
+    char v_mh[32];
+    char v_mv[32];
+    int px;
+    float lh;
+    int mh;
+    int mv;
+
+    if (!c) {
+        return -1;
+    }
+    px = c->font_size;
+    if (px < 8) {
+        px = 8;
+    }
+    if (px > 96) {
+        px = 96;
+    }
+    lh = c->line_height;
+    if (lh < 1.0f) {
+        lh = 1.0f;
+    }
+    if (lh > 4.0f) {
+        lh = 4.0f;
+    }
+    mh = c->margin_h < 0 ? 0 : c->margin_h;
+    mv = c->margin_v < 0 ? 0 : c->margin_v;
+    if (mh > 500) {
+        mh = 500;
+    }
+    if (mv > 500) {
+        mv = 500;
+    }
+    snprintf(v_size, sizeof(v_size), "%d", px);
+    snprintf(v_line, sizeof(v_line), "%.2f", (double)lh);
+    snprintf(v_mh, sizeof(v_mh), "%d", mh);
+    snprintf(v_mv, sizeof(v_mv), "%d", mv);
+
+    keys[0] = "font_size";
+    vals[0] = v_size;
+    keys[1] = "line_height";
+    vals[1] = v_line;
+    keys[2] = "margin_h";
+    vals[2] = v_mh;
+    keys[3] = "margin_v";
+    vals[3] = v_mv;
+    keys[4] = "align";
+    vals[4] = (c->align[0] && strcmp(c->align, "left") == 0) ? "left"
+                                                             : "justify";
+    keys[5] = "theme";
+    vals[5] = lr_theme_get(c->theme)->id;
+    return save_reader_keys(path, keys, vals, 6);
 }

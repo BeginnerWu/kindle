@@ -21,18 +21,35 @@
 #define LR_TOC_TITLE 220
 #define LR_TOC_HREF 400
 #define LR_TOC_MAX 5000
+#define LR_BM_PREVIEW 512
+#define LR_BM_ANCHOR 160
+#define LR_BM_MAX 1000
 
 typedef struct {
     int id;
     char title[LR_BOOK_TITLE];
     char author[LR_BOOK_AUTHOR];
     char chapter_title[LR_BOOK_CTITLE];
+    char cover[256]; /* server path, e.g. /images/cover_144.jpg */
     int chapter_index;
     double progress_percent;
     long mtime;
     long total_lines;
     int in_bookshelf;
 } lr_book;
+
+/* One row of GET /api/books/{id}/bookmarks. chapter_percent uses the App's
+ * 0..100 unit (one decimal), the same as lr_progress.chapter_percent. */
+typedef struct {
+    int id;
+    int chapter_index;
+    char chapter_title[LR_BOOK_CTITLE];
+    long scroll_top;
+    char text_preview[LR_BM_PREVIEW];
+    double chapter_percent;
+    char anchor_text[LR_BM_ANCHOR];
+    long created_at;
+} lr_bookmark;
 
 typedef struct {
     char title[LR_TOC_TITLE];
@@ -103,5 +120,19 @@ int lr_api_progress_get(lr_net *n, int book_id, lr_progress *out,
  * throttled (retry_after_s receives the wait, if non-NULL), -1 on error. */
 int lr_api_progress_put(lr_net *n, int book_id, const lr_progress *p,
                         int force, int *retry_after_s, char *err, size_t cap);
+
+/* GET /api/books/{id}/bookmarks. An empty list is success with *out = NULL and
+ * *count = 0. The caller frees *out with lr_api_bookmarks_free(). */
+int lr_api_bookmarks(lr_net *n, int book_id, lr_bookmark **out, int *count,
+                     char *err, size_t cap);
+void lr_api_bookmarks_free(lr_bookmark *bms);
+
+/* POST /api/books/{id}/bookmarks. new_id (may be NULL) receives the server's
+ * id when the reply carries one. */
+int lr_api_bookmark_add(lr_net *n, int book_id, const lr_bookmark *bm,
+                        int *new_id, char *err, size_t cap);
+
+/* DELETE /api/bookmarks/{bookmarkId}. */
+int lr_api_bookmark_delete(lr_net *n, int bookmark_id, char *err, size_t cap);
 
 #endif /* LR_API_H */

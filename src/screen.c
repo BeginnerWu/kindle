@@ -95,6 +95,7 @@ void lr_screen_message(lr_screen *s, const char *l1, const char *l2)
     int cy = s->fb.h / 2;
     int base = cy - s->line_h / 2;
 
+    lr_canvas_set_ink(&s->cv, 0);
     lr_canvas_clear(&s->cv, 255);
     if (l1) {
         lr_draw_fit_center(&s->cv, s->font, s->fb.w / 2, base, maxw, l1);

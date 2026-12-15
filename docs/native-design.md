@@ -1,6 +1,6 @@
 # 轻阅读 Kindle 原生版 · 技术设计
 
-版本：v0.4.1（2026-12-15）
+版本：v0.5.0（2026-12-15）
 路线：**从零写原生阅读器（C/C++）**
 设备假设：**Kindle Paperwhite 3（KPW3，第 7 代，2015）**，固件 **5.16.2.1.1**
 服务端：**不能改**，只适配现有 HTTP API
@@ -52,6 +52,21 @@ books/<id>/ch<index>.html     服务端原文，逐字节保存
   提示 1.5 秒后恢复原页）。
 - 缓存目前不会因服务端 TOC `mtime` 变化自动失效，需要时用 KUAL「清空缓存」整目录删除。
   章节缓存没有容量上限，未做 LRU 淘汰。
+
+v0.5.0（P2 首批：阅读菜单 / 主题 / 排版设置 / 书签）：
+- 阅读页点横向中间 20% 打开 2×3 菜单（目录、添加书签、书签列表、排版设置、主题、关闭），
+  点菜单外区域或长按关闭；长按在菜单/设置/书签页一律返回阅读页。
+- 主题表 `src/theme.c` 共 13 项：`light/dark/warm/apricot/sepia/green/mint/blue/pink/gray/night/slate/coffee`，
+  `e_ink`/`paper` 别名映射到 `light`，未知值回退 `light`；每项映射 `paper/ink/panel/line` 四个 8bpp 灰度值，
+  画布 `lr_canvas_set_ink()` 控制字形混合，`lr_canvas_clear()` 填纸色。
+- 排版设置页 6 行（字号 ±4、行距 ±0.05、左右边距 ±4、上下边距 ±4、对齐 left/justify、主题）；
+  修改即时重排并保留当前段落锚点，6 个键写回 `config.ini [reader]`，保留注释与其他 section/键，
+  先写 `.tmp` 再覆盖；加载与保存都会规范化 `theme` 和 `align`。
+- 书签接口：`GET/POST /api/books/{id}/bookmarks`、`DELETE /api/bookmarks/{id}`；添加时取当前页起始文本
+  的 UTF-8 安全前 100 字符为 `text_preview`、前 30 字符为 `anchor_text`，`chapter_percent` 一位小数。
+  列表缓存到 `cache/books/<id>/bookmarks.json`（空列表 `[]` 也算命中）；联网失败/离线回退缓存并提示，
+  离线添加/删除明确拒绝。书签跳转按 `chapter_index + chapter_percent/100` 直达。
+- 书架响应与缓存新增 `cover` 字段（P2 封面/图片渲染尚未接入）。
 
 HTTP 是自写的 socket 客户端（`src/net.c`），只支持 `http://`：Kindle 固件里没有可链接的
 TLS 库，`https://` 会在日志与屏幕上明确报错，等 P2 再考虑移植 mbedTLS。章节里的图片暂时
@@ -461,8 +476,9 @@ int api_pdf(int book_id, const char *dest);      // Range 续传
 
 ### 4.9 存储
 
-> 实现现状（v0.4.1）：尚未引入 SQLite。实际落盘为 `cache/` 下的 JSON 与原始 HTML
-> （布局见第 0 节），`state.db` 尚未创建；下表与 SQLite 表结构保留为 P2 书签/设置的设计目标。
+> 实现现状（v0.5.0）：尚未引入 SQLite。实际落盘为 `cache/` 下的 JSON 与原始 HTML
+> （布局见第 0 节），`state.db` 尚未创建；下表与 SQLite 表结构保留为 P2 后续批次的设计目标。
+> 书签列表缓存位于 `cache/books/<id>/bookmarks.json`。
 
 根目录：`/mnt/us/lightreader/`
 
