@@ -35,6 +35,7 @@ Kindle (C11, armel, 无第三方库)
          ├─ net      自写 HTTP/1.1（IPv4/IPv6、Content-Length、chunked）
          ├─ json     严格 JSON 解析（含 \uXXXX / 代理对）
          ├─ api      登录 / 书架 / 目录 SSE / 章节 / 进度
+         ├─ cache    章节 / 目录 / 书架 / 进度落盘（离线阅读）
          └─ html     章节 HTML 子集 → 段落文本
 ```
 
@@ -60,6 +61,7 @@ src/app.c                           书架 / 目录界面与登录流程
 src/net.c                           自写 HTTP/1.1 客户端（http only）
 src/json.c                          小型 JSON 解析与转义
 src/api.c                           登录 / 书架 / 目录 SSE / 章节 / 进度
+src/cache.c                         离线缓存：章节 / 目录 / 书架 / 进度的落盘与读取
 src/html.c                          章节 HTML 子集 → 段落文本
 src/probe.c                         P0 探针（保留，用于换机/换固件）
 src/config.c                        config.ini 读取与单行写回（字号）
@@ -71,6 +73,7 @@ tests/json_test.c                   JSON：CJK 转义、代理对、畸形输入
 tests/html_test.c                   HTML → 段落：标签、实体、脚本、图片、纯文本
 tests/http_test.c                   本机起真实 HTTP 服务：Content-Length / chunked / 204 / EOF
 tests/api_test.c                    假服务端：登录 / 书架 / SSE 目录 / 章节 / 进度 / 401
+tests/cache_test.c                  离线缓存读写往返、损坏文件当未命中（host 上跑）
 package/                            KUAL 安装包素材
   sample.txt                        本地样张（首次启动复制到数据目录）
   fonts/wqy-microhei.ttc            内置中文 TrueType 字体（Apache-2.0，5 MB）
@@ -87,7 +90,7 @@ docs/apk-analysis.md                APK / HarmonyOS 工程拆解、功能与 API
 docs/design.md                      备选方案（KOReader），仅作对照
 ```
 
-## 当前进度（P0/P1.0 真机通过，P1.1 待上机）
+## 当前进度（P0/P1.0/P1.1 真机通过，P1.2 离线缓存待上机）
 
 P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_length=1088 / mxc_epdc_fb`，
 触摸 `event1 = cyttsp4_mt`，坐标范围与屏幕一致（不需要坐标变换）。
@@ -107,7 +110,7 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
 - [x] **屏幕独占**：真机第二轮翻页与主页/商城混图、局部刷新不完整 —— 启动器改为运行期间
       停掉 `lab126_gui`，翻页改为整屏重写 + `UPDATE_MODE_FULL`，退出时恢复系统 UI
 - [x] host 单测：`ctest` 跑断行不变量（行不超宽、行首无标点、页码单调递增）+ 内置字体可渲染中文 + `config.ini` 只改一行
-- [ ] 上机确认 P1.0（第三轮）：40px 观感、滑动调字号、翻页不糊、残影可接受
+- [x] 上机确认 P1.0（第三轮）：40px 观感、滑动调字号、翻页不糊、残影可接受
 - [x] **P1.1 网络链路**（v0.3.0）：`config.ini` 登录 → 书架列表 → 目录 SSE（进度/完成/错误）
       → 章节按 `href` 或 `start/end` 拉取 → HTML 转段落 → 分页阅读 → 进度回写
 - [x] **P1.1 进度**：进入书时按 `chapter_index + chapter_percent` 还原；翻页 3 秒防抖
@@ -116,8 +119,14 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
       左翻到章首自动退上一章；长按逐级返回（阅读→目录→书架→退出）
 - [x] **P1.1 网络实现**：自写 HTTP/1.1（`getaddrinfo`、自管连接超时、Content-Length、
       chunked、SSE 行解析）、严格 JSON、URL 编码；HTTPS 会明确报错，待后续移植 TLS
-- [ ] 上机确认 P1.1：真实服务器登录/书架/目录/章节、翻页流畅、退出重进能回到原页、
+- [x] 上机确认 P1.1：真实服务器登录/书架/目录/章节、翻页流畅、退出重进能回到原页、
       手机端能看到同一条进度
+- [x] **P1.2 离线缓存**（v0.4.0）：书架、目录、章节、进度写入
+      `/mnt/us/lightreader/cache/`（先写 `.tmp` 再改名）；已读章节不再联网，
+      断网启动直接读书架缓存，阅读页页眉与书架标注「离线」，进度先进本地再尝试回写服务端；
+      阅读页左右翻章失败时提示后自动恢复当前页。写坏的 JSON 或残留 `.tmp` 不会被当成数据
+- [ ] 上机确认 P1.2：联网读几章后开飞行模式重启，仍能从书架进书、进已读章节、翻页；
+      未缓存章节给出「离线，本章尚未缓存」并停在原页；恢复网络后点书架底部重新联网
 
 ## 怎么开始
 
@@ -155,7 +164,8 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
 | --- | --- | --- |
 | P0 | 工具链、探针、KUAL 打包 | ✅ 真机通过 |
 | P1.0 | 本地文本：字体、断行、分页、翻页、刷新 | ✅ 真机三轮（40px 观感待确认） |
-| P1.1 | 登录、书架、目录、章节 HTML、进度 | ✅ 已实现，待真机验收 |
+| P1.1 | 登录、书架、目录、章节 HTML、进度 | ✅ 真机通过 |
+| P1.2 | 章节/目录/书架/进度缓存、离线阅读 | ✅ 已实现，待真机验收 |
 | P2 | 书库/搜索、封面图片、主题排版、书签、刷新调优 | 3–4 周 |
 | P3 | PDF（MuPDF）、笔记、下载管理 | 3–4 周 |
 | P4 | 开机直达（可选，含恢复脚本） | 1 周 |

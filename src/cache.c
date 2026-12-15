@@ -1,0 +1,397 @@
+#include "cache.h"
+
+#include <stdio.h>
+
+#include "json.h"
+
+static void copy_utf8(char *dst, size_t cap, const char *src)
+{
+    size_t n;
+
+    if (cap == 0) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1;
+        while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80) {
+            n--;
+        }
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static void write_atomic_cleanup(const char *tmp, const char *path)
+{
+    remove(tmp);
+    (void)path;
+}
+
+/* Write to <path>.tmp then rename over <path>: a power cut mid-write leaves
+ * the previous good copy in place instead of a truncated JSON file. */
+static int write_atomic(const char *path, const void *data, size_t len)
+{
+    char tmp[640];
+    int rc;
+
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    rc = lr_write_file(tmp, data, len);
+    if (rc == 0) {
+        if (rename(tmp, path) != 0) {
+            /* Some FAT layers refuse to replace through rename. */
+            remove(path);
+            rc = rename(tmp, path) == 0 ? 0 : -1;
+        }
+    }
+    if (rc != 0) {
+        write_atomic_cleanup(tmp, path);
+    }
+    return rc;
+}
+
+static int book_file(int book_id, const char *name, char *out, size_t cap,
+                     int make_dir)
+{
+    char dir[600];
+
+    if (book_id <= 0 || !name || !name[0]) {
+        return -1;
+    }
+    snprintf(dir, sizeof(dir), "%s/books/%d", lr_data_path("cache"), book_id);
+    if (make_dir && lr_mkdir_p(dir) != 0) {
+        return -1;
+    }
+    snprintf(out, cap, "%s/%s", dir, name);
+    return 0;
+}
+
+/* ---- chapters ---------------------------------------------------------- */
+
+int lr_cache_chapter_get(int book_id, int chapter, char **html, size_t *len)
+{
+    char name[32];
+    char path[700];
+    char *data;
+    size_t n = 0;
+
+    if (html) {
+        *html = NULL;
+    }
+    if (len) {
+        *len = 0;
+    }
+    if (chapter < 0) {
+        return -1;
+    }
+    snprintf(name, sizeof(name), "ch%d.html", chapter);
+    if (book_file(book_id, name, path, sizeof(path), 0) != 0) {
+        return -1;
+    }
+    data = lr_read_file(path, &n);
+    if (!data || n == 0) {
+        free(data);
+        return -1;
+    }
+    if (html) {
+        *html = data;
+    } else {
+        free(data);
+    }
+    if (len) {
+        *len = n;
+    }
+    return 0;
+}
+
+int lr_cache_chapter_put(int book_id, int chapter, const char *html, size_t len)
+{
+    char name[32];
+    char path[700];
+
+    if (chapter < 0 || !html || len == 0) {
+        return -1;
+    }
+    snprintf(name, sizeof(name), "ch%d.html", chapter);
+    if (book_file(book_id, name, path, sizeof(path), 1) != 0) {
+        return -1;
+    }
+    return write_atomic(path, html, len);
+}
+
+/* ---- table of contents ------------------------------------------------- */
+
+int lr_cache_toc_put(int book_id, const lr_toc *toc)
+{
+    lr_buf b;
+    char path[700];
+    int i;
+    int rc;
+
+    if (!toc || toc->count <= 0) {
+        return -1;
+    }
+    lr_buf_init(&b);
+    lr_buf_adds(&b, "{\"title\":");
+    lr_json_escape(&b, toc->title);
+    lr_buf_adds(&b, ",\"format\":");
+    lr_json_escape(&b, toc->format);
+    lr_buf_addf(&b, ",\"total_lines\":%ld,\"items\":[", toc->total_lines);
+    for (i = 0; i < toc->count; i++) {
+        const lr_toc_item *it = &toc->items[i];
+
+        if (i) {
+            lr_buf_addc(&b, ',');
+        }
+        lr_buf_adds(&b, "{\"title\":");
+        lr_json_escape(&b, it->title);
+        lr_buf_adds(&b, ",\"href\":");
+        lr_json_escape(&b, it->href);
+        lr_buf_addf(&b, ",\"line\":%ld}", it->line);
+    }
+    lr_buf_adds(&b, "]}");
+    rc = book_file(book_id, "toc.json", path, sizeof(path), 1) == 0
+             ? write_atomic(path, b.p, b.len)
+             : -1;
+    lr_buf_free(&b);
+    return rc;
+}
+
+int lr_cache_toc_get(int book_id, lr_toc *out)
+{
+    char path[700];
+    char *text;
+    size_t n = 0;
+    lr_json *v;
+    const lr_json *arr;
+    size_t cnt;
+    size_t i;
+    lr_toc toc;
+
+    if (!out) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    if (book_file(book_id, "toc.json", path, sizeof(path), 0) != 0) {
+        return -1;
+    }
+    text = lr_read_file(path, &n);
+    if (!text) {
+        return -1;
+    }
+    v = lr_json_parse(text, n);
+    free(text);
+    if (!v) {
+        return -1;
+    }
+    memset(&toc, 0, sizeof(toc));
+    copy_utf8(toc.title, sizeof(toc.title),
+              lr_json_obj_string(v, "title", ""));
+    copy_utf8(toc.format, sizeof(toc.format),
+              lr_json_obj_string(v, "format", ""));
+    toc.total_lines = lr_json_obj_int(v, "total_lines", 0);
+    arr = lr_json_get(v, "items");
+    if (!arr || lr_json_typeof(arr) != LR_JSON_ARRAY) {
+        lr_json_free(v);
+        return -1;
+    }
+    cnt = lr_json_count(arr);
+    if (cnt > LR_TOC_MAX) {
+        cnt = LR_TOC_MAX;
+    }
+    if (cnt > 0) {
+        toc.items = lr_xmalloc(cnt * sizeof(*toc.items));
+        for (i = 0; i < cnt; i++) {
+            const lr_json *e = lr_json_at(arr, i);
+            lr_toc_item *it = &toc.items[i];
+
+            memset(it, 0, sizeof(*it));
+            copy_utf8(it->title, sizeof(it->title),
+                      lr_json_obj_string(e, "title", ""));
+            copy_utf8(it->href, sizeof(it->href),
+                      lr_json_obj_string(e, "href", ""));
+            it->line = lr_json_obj_int(e, "line", 0);
+        }
+        toc.count = (int)cnt;
+    }
+    lr_json_free(v);
+    if (toc.count <= 0) {
+        free(toc.items);
+        return -1;
+    }
+    *out = toc;
+    return 0;
+}
+
+/* ---- bookshelf --------------------------------------------------------- */
+
+int lr_cache_shelf_put(const lr_book *books, int count)
+{
+    lr_buf b;
+    char path[700];
+    int i;
+    int rc;
+
+    if (!books || count <= 0) {
+        return -1;
+    }
+    lr_buf_init(&b);
+    lr_buf_addc(&b, '[');
+    for (i = 0; i < count; i++) {
+        const lr_book *bk = &books[i];
+
+        if (i) {
+            lr_buf_addc(&b, ',');
+        }
+        lr_buf_addf(&b, "{\"id\":%d,\"title\":", bk->id);
+        lr_json_escape(&b, bk->title);
+        lr_buf_adds(&b, ",\"author\":");
+        lr_json_escape(&b, bk->author);
+        lr_buf_adds(&b, ",\"chapter_title\":");
+        lr_json_escape(&b, bk->chapter_title);
+        lr_buf_addf(&b,
+                    ",\"chapter_index\":%d,\"progress_percent\":%.4f,"
+                    "\"mtime\":%ld,\"total_lines\":%ld,\"in_bookshelf\":%d}",
+                    bk->chapter_index, bk->progress_percent, bk->mtime,
+                    bk->total_lines, bk->in_bookshelf);
+    }
+    lr_buf_addc(&b, ']');
+    snprintf(path, sizeof(path), "%s/shelf.json", lr_data_path("cache"));
+    rc = lr_mkdir_p(lr_data_path("cache")) == 0
+             ? write_atomic(path, b.p, b.len)
+             : -1;
+    lr_buf_free(&b);
+    return rc;
+}
+
+int lr_cache_shelf_get(lr_book **out, int *count)
+{
+    char path[700];
+    char *text;
+    size_t n = 0;
+    lr_json *v;
+    size_t total;
+    size_t i;
+    lr_book *books;
+
+    if (out) {
+        *out = NULL;
+    }
+    if (count) {
+        *count = 0;
+    }
+    if (!out || !count) {
+        return -1;
+    }
+    snprintf(path, sizeof(path), "%s/shelf.json", lr_data_path("cache"));
+    text = lr_read_file(path, &n);
+    if (!text) {
+        return -1;
+    }
+    v = lr_json_parse(text, n);
+    free(text);
+    if (!v || lr_json_typeof(v) != LR_JSON_ARRAY) {
+        lr_json_free(v);
+        return -1;
+    }
+    total = lr_json_count(v);
+    if (total > 5000) {
+        total = 5000;
+    }
+    if (total == 0) {
+        lr_json_free(v);
+        return -1;
+    }
+    books = lr_xmalloc(total * sizeof(*books));
+    for (i = 0; i < total; i++) {
+        const lr_json *e = lr_json_at(v, i);
+        lr_book *bk = &books[i];
+
+        memset(bk, 0, sizeof(*bk));
+        bk->id = (int)lr_json_obj_int(e, "id", 0);
+        copy_utf8(bk->title, sizeof(bk->title),
+                  lr_json_obj_string(e, "title", ""));
+        copy_utf8(bk->author, sizeof(bk->author),
+                  lr_json_obj_string(e, "author", ""));
+        copy_utf8(bk->chapter_title, sizeof(bk->chapter_title),
+                  lr_json_obj_string(e, "chapter_title", ""));
+        bk->chapter_index = (int)lr_json_obj_int(e, "chapter_index", 0);
+        bk->progress_percent = lr_json_obj_number(e, "progress_percent", 0);
+        bk->mtime = lr_json_obj_int(e, "mtime", 0);
+        bk->total_lines = lr_json_obj_int(e, "total_lines", 0);
+        bk->in_bookshelf = (int)lr_json_obj_int(e, "in_bookshelf", 0);
+    }
+    lr_json_free(v);
+    *out = books;
+    *count = (int)total;
+    return 0;
+}
+
+/* ---- progress ---------------------------------------------------------- */
+
+int lr_cache_progress_put(int book_id, const lr_progress *p)
+{
+    lr_buf b;
+    char path[700];
+    int rc;
+
+    if (!p) {
+        return -1;
+    }
+    lr_buf_init(&b);
+    lr_buf_addf(&b, "{\"chapter_index\":%d,\"chapter_title\":",
+                p->chapter_index);
+    lr_json_escape(&b, p->chapter_title);
+    lr_buf_addf(&b,
+                ",\"chapter_percent\":%.4f,\"progress_percent\":%.4f,"
+                "\"scroll_top\":%ld,\"in_bookshelf\":%d}",
+                p->chapter_percent, p->progress_percent, p->scroll_top,
+                p->in_bookshelf);
+    rc = book_file(book_id, "progress.json", path, sizeof(path), 1) == 0
+             ? write_atomic(path, b.p, b.len)
+             : -1;
+    lr_buf_free(&b);
+    return rc;
+}
+
+int lr_cache_progress_get(int book_id, lr_progress *out)
+{
+    char path[700];
+    char *text;
+    size_t n = 0;
+    lr_json *v;
+    lr_progress p;
+
+    if (!out) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    if (book_file(book_id, "progress.json", path, sizeof(path), 0) != 0) {
+        return -1;
+    }
+    text = lr_read_file(path, &n);
+    if (!text) {
+        return -1;
+    }
+    v = lr_json_parse(text, n);
+    free(text);
+    if (!v || lr_json_typeof(v) != LR_JSON_OBJECT) {
+        lr_json_free(v);
+        return -1;
+    }
+    memset(&p, 0, sizeof(p));
+    p.chapter_index = (int)lr_json_obj_int(v, "chapter_index", 0);
+    copy_utf8(p.chapter_title, sizeof(p.chapter_title),
+              lr_json_obj_string(v, "chapter_title", ""));
+    p.chapter_percent = lr_json_obj_number(v, "chapter_percent", 0);
+    p.progress_percent = lr_json_obj_number(v, "progress_percent", 0);
+    p.scroll_top = lr_json_obj_int(v, "scroll_top", 0);
+    p.in_bookshelf = (int)lr_json_obj_int(v, "in_bookshelf", 0);
+    lr_json_free(v);
+    *out = p;
+    return 0;
+}

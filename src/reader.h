@@ -19,6 +19,9 @@ typedef struct {
     int id;
     char title[LR_BOOK_TITLE];
     lr_toc *toc;
+    /* 1 when the caller already knows there is no server: no network attempts,
+     * read from the cache, keep progress on disk. */
+    int offline;
 } lr_book_session;
 
 /* Local text file from cfg->text_file. Returns 0 on a normal exit. */

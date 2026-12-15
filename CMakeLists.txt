@@ -23,6 +23,7 @@ add_executable(lightreader
     src/json.c
     src/html.c
     src/api.c
+    src/cache.c
     src/screen.c
     src/app.c
 )
@@ -125,6 +126,21 @@ if(LR_BUILD_TESTS)
         -Werror=int-conversion
     )
     add_test(NAME json COMMAND lr_json_test)
+
+    # Offline cache: every put/get pair round-trips, misses stay misses and a
+    # torn file is never mistaken for data.
+    add_executable(lr_cache_test tests/cache_test.c src/cache.c src/json.c
+                   src/util.c)
+    target_include_directories(lr_cache_test PRIVATE src)
+    target_compile_options(lr_cache_test PRIVATE
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+        -Werror=implicit-function-declaration
+        -Werror=incompatible-pointer-types
+        -Werror=int-conversion
+    )
+    add_test(NAME cache COMMAND lr_cache_test)
 
     # A real loopback server in a thread: framing bugs fail on the host, not on
     # the Kindle. No external dependencies, no ports left open.

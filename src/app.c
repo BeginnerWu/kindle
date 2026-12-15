@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "api.h"
+#include "cache.h"
 #include "reader.h"
 #include "screen.h"
 #include "touch.h"
@@ -25,6 +26,7 @@ typedef struct {
     lr_book *books;
     int nbooks;
     int shelf_page;
+    int offline; /* working from the on-disk cache; no server round trip */
     char err[320];
 } app;
 
@@ -121,7 +123,8 @@ static void paint_shelf(app *a, int page, int rows)
     list_geometry(a, row_h, &top, &rows, NULL);
 
     lr_canvas_clear(c, 255);
-    lr_draw_text(c, f, mh, a->cfg->margin_v + ascent, "书架");
+    lr_draw_text(c, f, mh, a->cfg->margin_v + ascent,
+                 a->offline ? "书架（离线）" : "书架");
     snprintf(buf, sizeof(buf), "%d / %d", page + 1, pages);
     lr_draw_text_right(c, f, right, a->cfg->margin_v + ascent, buf);
     lr_canvas_hline(c, mh, top - (a->scr.line_h / 6) - 1, width, 1, 170);
@@ -156,7 +159,8 @@ static void paint_shelf(app *a, int page, int rows)
     lr_draw_text(c, f, mh, footer_base, buf);
     lr_canvas_hline(c, mh, footer_base - ascent - 6, width, 1, 170);
     lr_draw_fit_right(c, f, right, footer_base, width / 2 + 80,
-                      "点书打开·左右翻页·点此刷新");
+                      a->offline ? "点书打开·点此重新联网"
+                                 : "点书打开·左右翻页·点此刷新");
 }
 
 static int shelf_screen(app *a)
@@ -418,24 +422,30 @@ static int load_shelf(app *a)
     return 0;
 }
 
-/* Retries until it works, the user taps "give up" (long press) or the signal
- * arrives. A fresh Kindle often starts the app before Wi-Fi is up. */
-static int connect_server(app *a)
+/* Retries up to `attempts` times (each failure waits 10 s for Wi-Fi, or the
+ * user long-presses to stop waiting). A fresh Kindle often starts the app
+ * before Wi-Fi is up, so the first start without a cache gets 10 tries; once
+ * a cached shelf exists one try is enough and the app goes offline instead. */
+static int connect_server(app *a, int attempts)
 {
     int attempt;
 
-    for (attempt = 1; attempt <= 10; attempt++) {
+    for (attempt = 1; attempt <= attempts; attempt++) {
         lr_screen_message(&a->scr, "正在登录", a->cfg->user);
         a->err[0] = '\0';
         if (lr_api_login(&a->net, a->cfg->user, a->cfg->pass,
                          a->err, sizeof(a->err)) == 0) {
             return 0;
         }
-        lr_log("app: login attempt %d failed: %s", attempt, a->err);
+        lr_log("app: login attempt %d/%d failed: %s", attempt, attempts,
+               a->err);
         if (strstr(a->err, "HTTP 400")) {
             lr_screen_message(&a->scr, "登录失败：检查 config.ini", a->err);
         } else {
             lr_screen_message(&a->scr, "登录失败", a->err);
+        }
+        if (attempt >= attempts) {
+            break;
         }
         if (!wait_retry(a, 10) || g_quit) {
             return -1;
@@ -498,9 +508,25 @@ int lr_app_run(lr_config *cfg)
         goto done;
     }
 
-    if (connect_server(&a) != 0) {
-        rc = 9;
-        goto done;
+    {
+        lr_book *cached = NULL;
+        int ncached = 0;
+        int have_cache = lr_cache_shelf_get(&cached, &ncached) == 0;
+
+        if (connect_server(&a, have_cache ? 1 : 10) != 0) {
+            if (have_cache) {
+                a.books = cached;
+                a.nbooks = ncached;
+                a.offline = 1;
+                shelf_loaded = 1;
+                lr_log("app: offline; shelf from cache (%d books)", ncached);
+            } else {
+                rc = 9;
+                goto done;
+            }
+        } else {
+            free(cached);
+        }
     }
 
     for (;;) {
@@ -513,7 +539,14 @@ int lr_app_run(lr_config *cfg)
         if (!shelf_loaded) {
             if (load_shelf(&a) != 0) {
                 /* An expired token is the one failure a fresh login fixes. */
-                if (strstr(a.err, "过期") && connect_server(&a) == 0) {
+                if (strstr(a.err, "过期") && connect_server(&a, 3) == 0) {
+                    continue;
+                }
+                if (lr_cache_shelf_get(&a.books, &a.nbooks) == 0) {
+                    a.offline = 1;
+                    shelf_loaded = 1;
+                    lr_log("app: offline; shelf from cache (%d books)",
+                           a.nbooks);
                     continue;
                 }
                 lr_screen_message(&a.scr, "书架读取失败", a.err);
@@ -522,6 +555,8 @@ int lr_app_run(lr_config *cfg)
                 }
                 continue;
             }
+            lr_cache_shelf_put(a.books, a.nbooks);
+            a.offline = 0;
             shelf_loaded = 1;
         }
 
@@ -537,6 +572,21 @@ int lr_app_run(lr_config *cfg)
             a.books = NULL;
             a.nbooks = 0;
             shelf_loaded = 0;
+            if (a.offline) {
+                /* The footer is also the "reconnect" button while offline:
+                 * one quick login attempt, and on failure go straight back to
+                 * the cached shelf instead of a long retry loop. */
+                a.offline = 0;
+                if (connect_server(&a, 1) == 0) {
+                    lr_log("app: back online");
+                } else {
+                    lr_log("app: reconnect failed, staying offline");
+                    if (lr_cache_shelf_get(&a.books, &a.nbooks) == 0) {
+                        a.offline = 1;
+                        shelf_loaded = 1;
+                    }
+                }
+            }
             continue;
         }
         if (sel < 0 || sel >= a.nbooks) {
@@ -551,22 +601,54 @@ int lr_app_run(lr_config *cfg)
             int chapter;
 
             memset(&prog, 0, sizeof(prog));
-            if (lr_api_progress_get(&a.net, book->id, &prog, a.err,
-                                    sizeof(a.err)) != 0) {
+            if (a.offline) {
+                if (lr_cache_progress_get(book->id, &prog) == 0) {
+                    lr_log("app: progress for %d from cache (ch %d)",
+                           book->id, prog.chapter_index);
+                }
+            } else if (lr_api_progress_get(&a.net, book->id, &prog, a.err,
+                                           sizeof(a.err)) == 0) {
+                lr_cache_progress_put(book->id, &prog);
+            } else {
                 lr_log("app: progress for %d: %s", book->id, a.err);
-                memset(&prog, 0, sizeof(prog));
+                /* A 401 here has one fix: log in again, ask once more. */
+                if (strstr(a.err, "过期") && connect_server(&a, 3) == 0 &&
+                    lr_api_progress_get(&a.net, book->id, &prog, a.err,
+                                        sizeof(a.err)) == 0) {
+                    lr_cache_progress_put(book->id, &prog);
+                } else if (lr_cache_progress_get(book->id, &prog) != 0) {
+                    memset(&prog, 0, sizeof(prog));
+                }
             }
 
-            lr_screen_message(&a.scr, "正在加载目录", book->title);
-            if (lr_api_toc(&a.net, book->id, &toc, a.err, sizeof(a.err)) !=
-                0) {
-                lr_log("app: toc for %d: %s", book->id, a.err);
-                if (strstr(a.err, "过期") && connect_server(&a) == 0) {
+            if (a.offline) {
+                if (lr_cache_toc_get(book->id, &toc) != 0) {
+                    lr_log("app: offline and no cached toc for %d", book->id);
+                    lr_screen_message(&a.scr, "目录尚未缓存", book->title);
+                    wait_retry(&a, 5);
                     continue;
                 }
-                lr_screen_message(&a.scr, "目录加载失败", a.err);
-                wait_retry(&a, 10);
-                continue;
+                lr_log("app: toc for %d from cache (%d chapters)", book->id,
+                       toc.count);
+            } else {
+                lr_screen_message(&a.scr, "正在加载目录", book->title);
+                if (lr_api_toc(&a.net, book->id, &toc, a.err, sizeof(a.err)) !=
+                    0) {
+                    lr_log("app: toc for %d: %s", book->id, a.err);
+                    if (strstr(a.err, "过期") && connect_server(&a, 3) == 0) {
+                        continue;
+                    }
+                    if (lr_cache_toc_get(book->id, &toc) == 0) {
+                        lr_log("app: toc for %d from cache after error "
+                               "(%d chapters)", book->id, toc.count);
+                    } else {
+                        lr_screen_message(&a.scr, "目录加载失败", a.err);
+                        wait_retry(&a, 10);
+                        continue;
+                    }
+                } else {
+                    lr_cache_toc_put(book->id, &toc);
+                }
             }
             if (toc.count <= 0) {
                 lr_screen_message(&a.scr, "目录为空", book->title);
@@ -578,6 +660,7 @@ int lr_app_run(lr_config *cfg)
             memset(&session, 0, sizeof(session));
             session.net = &a.net;
             session.id = book->id;
+            session.offline = a.offline;
             snprintf(session.title, sizeof(session.title), "%s",
                      book->title);
             session.toc = &toc;

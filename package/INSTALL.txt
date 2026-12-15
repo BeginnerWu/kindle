@@ -1,12 +1,13 @@
-lightreader 0.2.0 - P1.0 reading kernel (KUAL)
-==============================================
+lightreader 0.4.0 - P1 reading app with offline cache (KUAL)
+===========================================================
 
 Target: Kindle Paperwhite 3 (KPW3, 7th gen), armel, firmware 5.16.2.1.1
 Requires: jailbreak + KUAL. Nothing here touches the system partition.
 
-0.2.0 replaces the probe-only binary with a real reader that draws a bundled
-sample text. There is no network code yet: the point of this build is to check
-fonts, line breaking, page turning and e-ink refresh on the actual panel.
+0.4.0 reads from the LightReading server (login, shelf, SSE table of contents,
+chapter HTML, progress sync) and caches the shelf, TOC, chapters and progress
+under /mnt/us/lightreader/cache/ so already-fetched books can be read with no
+network. 0.3.0 connected the network path; 0.2.0 was the local text kernel.
 
 
 1. COPY TO THE KINDLE
@@ -83,11 +84,23 @@ KUAL -> 轻阅读 -> "字体列表（写入日志）"
   Lists font candidates in the searched directories and which one the app would
   pick. Writes logs/fonts.txt and shows it.
 
-KUAL -> 轻阅读 -> "打开阅读器（本地文本）"
-  Draws sample.txt. Tap the right 60% to go forward, the left 40% to go back,
-  swipe left/right for the same, hold your finger for ~1 s to quit.
-  Swipe up for larger text, down for smaller; the size is saved to config.ini
-  (40 px by default, 24..72 in 4 px steps).
+KUAL -> 轻阅读 -> "接口自检（显示日志）"
+  Logs in, walks shelf -> TOC -> chapter and shows the last 30 log lines on
+  screen (ASCII only, 42 columns; the full log is logs/app.log).
+
+KUAL -> 轻阅读 -> "打开书架 / 阅读器"
+  Loads the shelf from the server, then tap a book -> tap a chapter -> read.
+  Tap right/left or swipe left/right to turn pages; chapters advance at the
+  end. Swipe up/down to change font size (4 px steps, saved to config.ini).
+  Long press goes one level back (reader -> TOC -> shelf -> exit).
+  Without [server] credentials it falls back to drawing sample.txt.
+
+  Offline: the shelf, TOCs, chapters and progress already fetched are kept in
+  /mnt/us/lightreader/cache/. If login fails at startup but a cached shelf
+  exists, the app starts offline instead: the shelf header and reader header
+  say "离线", cached chapters open normally, and progress is kept locally
+  until the next online session. Tap the shelf footer to try reconnecting.
+  A chapter that was never cached can only be read once the network is back.
 
   The launcher stops the Kindle UI job (lab126_gui) for as long as the reader
   owns the screen: the framework would otherwise keep painting the home/store
@@ -104,7 +117,8 @@ KUAL -> 轻阅读 -> "设备探针（写入日志）"
   The P0 probe, still useful after a firmware update.
 
 KUAL -> 轻阅读 -> "清空缓存"
-  Removes cache/ and state.db. Does not touch logs/ or config.ini.
+  Removes cache/* (cached shelf, TOCs, chapters, progress) and state.db.
+  Does not touch logs/ or config.ini. The next start needs the network again.
 
 
 4. WHAT TO CHECK

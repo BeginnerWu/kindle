@@ -1,0 +1,36 @@
+/*
+ * cache.h — on-disk copy of everything already fetched, for offline reading.
+ *
+ * Layout under /mnt/us/lightreader/cache/ (the "clear cache" KUAL entry wipes
+ * it):
+ *
+ *   books/<id>/toc.json        table of contents (same shape as our JSON)
+ *   books/<id>/progress.json   last position known on this device
+ *   books/<id>/ch<index>.html  chapter bytes exactly as the server sent them
+ *   shelf.json                 last bookshelf listing
+ *
+ * Every get returns 0 on a hit and -1 on a miss (missing or unreadable file).
+ * Puts are best effort: a cache that cannot be written (FAT full, permissions)
+ * must never stop the reader, so callers ignore their return value.
+ */
+
+#ifndef LR_CACHE_H
+#define LR_CACHE_H
+
+#include "api.h"
+#include "lr.h"
+
+int lr_cache_chapter_get(int book_id, int chapter, char **html, size_t *len);
+int lr_cache_chapter_put(int book_id, int chapter, const char *html,
+                         size_t len);
+
+int lr_cache_toc_get(int book_id, lr_toc *out);
+int lr_cache_toc_put(int book_id, const lr_toc *toc);
+
+int lr_cache_shelf_get(lr_book **out, int *count);
+int lr_cache_shelf_put(const lr_book *books, int count);
+
+int lr_cache_progress_get(int book_id, lr_progress *out);
+int lr_cache_progress_put(int book_id, const lr_progress *p);
+
+#endif /* LR_CACHE_H */

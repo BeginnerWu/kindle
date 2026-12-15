@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include "api.h"
+#include "cache.h"
 #include "html.h"
 #include "screen.h"
 #include "text.h"
@@ -169,22 +170,37 @@ static void save_progress(rstate *st, int force)
     p.progress_percent = global_percent(st);
     p.scroll_top = 0;
 
+    /* The device's own copy is written first and unconditionally: if the
+     * server cannot be reached, the next start still lands on this page. */
+    lr_cache_progress_put(st->book->id, &p);
+
     err[0] = '\0';
-    rc = lr_api_progress_put(st->book->net, st->book->id, &p, err,
-                             sizeof(err));
-    if (rc != 0 && strstr(err, "过期") &&
-        relogin(st, lerr, sizeof(lerr)) == 0) {
-        err[0] = '\0';
+    rc = 0;
+    if (st->book->offline) {
+        rc = -1;
+        snprintf(err, sizeof(err), "offline");
+    } else {
         rc = lr_api_progress_put(st->book->net, st->book->id, &p, err,
                                  sizeof(err));
+        if (rc != 0 && strstr(err, "过期") &&
+            relogin(st, lerr, sizeof(lerr)) == 0) {
+            err[0] = '\0';
+            rc = lr_api_progress_put(st->book->net, st->book->id, &p, err,
+                                     sizeof(err));
+        }
     }
+    st->saved_chapter = st->chapter;
+    st->saved_page = st->page;
+    st->saved_ms = now;
+    /* Keep the caller's progress current even when the push failed, so the
+     * shelf shows where reading really stopped. */
+    *st->prog = p;
     if (rc == 0) {
-        st->saved_chapter = st->chapter;
-        st->saved_page = st->page;
-        st->saved_ms = now;
-        *st->prog = p;
         lr_log("reader: progress chapter=%d page=%d (%.1f%% of book)",
                p.chapter_index, st->page, p.progress_percent);
+    } else if (st->book->offline) {
+        lr_log("reader: progress chapter=%d page=%d kept locally (offline)",
+               p.chapter_index, st->page);
     } else {
         lr_log("reader: progress save failed: %s", err);
     }
@@ -212,9 +228,18 @@ static void paint_page(rstate *st)
     /* Header: chapter (or file) name on the left, page counter on the right. */
     snprintf(buf, sizeof(buf), "%d / %d", st->page + 1, st->lay.npages);
     lr_draw_text_right(c, f, right, st->header_base, buf);
-    lr_draw_fit(c, f, mh, st->header_base,
-                st->width - lr_measure(f, buf, 0, strlen(buf)) - 24,
-                st->title);
+    {
+        char htitle[sizeof(st->title) + 16];
+
+        if (st->book && st->book->offline) {
+            snprintf(htitle, sizeof(htitle), "%s（离线）", st->title);
+        } else {
+            snprintf(htitle, sizeof(htitle), "%s", st->title);
+        }
+        lr_draw_fit(c, f, mh, st->header_base,
+                    st->width - lr_measure(f, buf, 0, strlen(buf)) - 24,
+                    htitle);
+    }
     lr_canvas_hline(c, mh, st->sep_top, st->width, 1, 170);
 
     /* Body. */
@@ -272,6 +297,15 @@ static void paint_page(rstate *st)
 static void present(rstate *st, int full)
 {
     lr_screen_present(st->scr, full);
+}
+
+/* open_chapter paints its error over the page. Let the reader see it for a
+ * moment, then put the current page back so reading continues where it was. */
+static void restore_page_after_failure(rstate *st)
+{
+    sleep_ms(1500);
+    paint_page(st);
+    present(st, 1);
 }
 
 /* Vertical swipes resize the text in place. The layout is rebuilt from the
@@ -419,28 +453,44 @@ static int open_chapter(rstate *st, int idx, double pct)
         }
     }
 
-    lr_screen_message(st->scr, "正在加载章节",
-                      item->title[0] ? item->title : st->book->title);
     err[0] = '\0';
-    rc = lr_api_chapter(st->book->net, st->book->id, idx, href, start, end,
-                        &html, &hlen, err, sizeof(err));
-    if (rc != 0 && strstr(err, "过期")) {
-        /* Same behaviour as the App: a 401 anywhere means log in again and
-         * replay the request once. */
-        char lerr[200];
-
-        if (relogin(st, lerr, sizeof(lerr)) == 0) {
-            err[0] = '\0';
+    if (lr_cache_chapter_get(st->book->id, idx, &html, &hlen) == 0) {
+        /* Already fetched once: instant, and works with no network at all. */
+        lr_log("reader: chapter %d from cache (%lu bytes)", idx,
+               (unsigned long)hlen);
+        rc = 0;
+    } else {
+        lr_screen_message(st->scr, "正在加载章节",
+                          item->title[0] ? item->title : st->book->title);
+        if (st->book->offline) {
+            rc = -1;
+            snprintf(err, sizeof(err), "离线，本章尚未缓存");
+        } else {
             rc = lr_api_chapter(st->book->net, st->book->id, idx, href, start,
                                 end, &html, &hlen, err, sizeof(err));
-        } else {
-            snprintf(err, sizeof(err), "%s", lerr);
+            if (rc != 0 && strstr(err, "过期")) {
+                /* Same behaviour as the App: a 401 anywhere means log in
+                 * again and replay the request once. */
+                char lerr[200];
+
+                if (relogin(st, lerr, sizeof(lerr)) == 0) {
+                    err[0] = '\0';
+                    rc = lr_api_chapter(st->book->net, st->book->id, idx, href,
+                                        start, end, &html, &hlen, err,
+                                        sizeof(err));
+                } else {
+                    snprintf(err, sizeof(err), "%s", lerr);
+                }
+            }
         }
-    }
-    if (rc != 0) {
-        lr_log("reader: chapter %d failed: %s", idx, err);
-        lr_screen_message(st->scr, "章节加载失败", err);
-        return -1;
+        if (rc != 0) {
+            lr_log("reader: chapter %d failed: %s", idx, err);
+            lr_screen_message(st->scr, "章节加载失败", err);
+            return -1;
+        }
+        if (lr_cache_chapter_put(st->book->id, idx, html, hlen) != 0) {
+            lr_log("reader: could not cache chapter %d", idx);
+        }
     }
     plain = lr_html_to_text(html, hlen, &tlen);
     free(html);
@@ -644,18 +694,24 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
             continue;
         }
         if (next >= st.lay.npages) {
-            if (book && st.chapter + 1 < book->toc->count &&
-                open_chapter(&st, st.chapter + 1, 0) == 0) {
-                paint_page(&st);
-                present(&st, 1);
+            if (book && st.chapter + 1 < book->toc->count) {
+                if (open_chapter(&st, st.chapter + 1, 0) == 0) {
+                    paint_page(&st);
+                    present(&st, 1);
+                } else {
+                    restore_page_after_failure(&st);
+                }
             }
             continue;
         }
         if (next < 0) {
-            if (book && st.chapter > 0 &&
-                open_chapter(&st, st.chapter - 1, -1) == 0) {
-                paint_page(&st);
-                present(&st, 1);
+            if (book && st.chapter > 0) {
+                if (open_chapter(&st, st.chapter - 1, -1) == 0) {
+                    paint_page(&st);
+                    present(&st, 1);
+                } else {
+                    restore_page_after_failure(&st);
+                }
             }
             continue;
         }
