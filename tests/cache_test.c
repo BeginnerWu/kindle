@@ -142,22 +142,24 @@ int main(void)
     free(bout);
     bout = NULL;
 
-    /* Progress keeps the 0..1 fraction, not a percentage. */
+    /* Progress keeps the App unit: chapter percent 0..100 with one decimal. */
     memset(&p, 0, sizeof(p));
     p.chapter_index = 4;
     snprintf(p.chapter_title, sizeof(p.chapter_title), "%s", "第五章");
-    p.chapter_percent = 0.375;
+    p.chapter_percent = 37.5;
     p.progress_percent = 23.44;
     p.scroll_top = 0;
+    p.pending = 1;
     expect(lr_cache_progress_put(7, &p) == 0, "progress put");
     memset(&pout, 0, sizeof(pout));
     expect(lr_cache_progress_get(7, &pout) == 0, "progress hit");
     expect(pout.chapter_index == 4, "progress chapter");
     expect(strcmp(pout.chapter_title, "第五章") == 0, "progress title");
-    expect(pout.chapter_percent > 0.374 && pout.chapter_percent < 0.376,
-           "progress fraction");
+    expect(pout.chapter_percent > 37.49 && pout.chapter_percent < 37.51,
+           "progress percent");
     expect(pout.progress_percent > 23.43 && pout.progress_percent < 23.45,
            "progress percent");
+    expect(pout.pending == 1, "progress pending flag");
     expect(lr_cache_progress_get(8, &pout) == -1, "progress is per book");
 
     /* A torn or foreign file is a miss, never garbage on screen. */

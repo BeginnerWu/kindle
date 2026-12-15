@@ -107,12 +107,25 @@ if (-not $tarball) {
     throw "The artifact archive did not contain lightreader-kindlepw2-*.tar.gz"
 }
 
+# Keep the real config.ini across downloads: artifacts only carry the example,
+# and wiping dist\ used to delete the user's credentials with it.
+$oldConfig = Join-Path $Out "extensions\lightreader\config.ini"
+$keepConfig = $null
+if (Test-Path $oldConfig) {
+    $keepConfig = [IO.File]::ReadAllBytes($oldConfig)
+}
+
 # bsdtar ships with Windows 10+; it handles .tar.gz directly.
 Remove-Item -Recurse -Force $Out -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $Out | Out-Null
 & tar.exe -xzf $tarball.FullName -C $Out
 if ($LASTEXITCODE -ne 0) {
     throw "tar.exe failed with exit code $LASTEXITCODE"
+}
+if ($null -ne $keepConfig) {
+    $newConfig = Join-Path $Out "extensions\lightreader\config.ini"
+    [IO.File]::WriteAllBytes($newConfig, $keepConfig)
+    Write-Host "kept existing config.ini ($($keepConfig.Length) bytes)"
 }
 
 Write-Host ""

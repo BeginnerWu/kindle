@@ -1,13 +1,29 @@
-lightreader 0.4.0 - P1 reading app with offline cache (KUAL)
+lightreader 0.4.1 - P1 reading app with offline cache (KUAL)
 ===========================================================
 
 Target: Kindle Paperwhite 3 (KPW3, 7th gen), armel, firmware 5.16.2.1.1
 Requires: jailbreak + KUAL. Nothing here touches the system partition.
 
-0.4.0 reads from the LightReading server (login, shelf, SSE table of contents,
+0.4.1 reads from the LightReading server (login, shelf, SSE table of contents,
 chapter HTML, progress sync) and caches the shelf, TOC, chapters and progress
 under /mnt/us/lightreader/cache/ so already-fetched books can be read with no
 network. 0.3.0 connected the network path; 0.2.0 was the local text kernel.
+
+Fixed in 0.4.1 (found while verifying P1.1 on the device):
+- Progress now matches the App's units: chapter_percent is 0..100 with one
+  decimal (e.g. 77.3), progress_percent is 0..100. 0.4.0 wrote a 0..1 fraction,
+  so other clients restored near the start of the chapter.
+- The server throttles ordinary saves to one per 30 s and still replies HTTP
+  200 with {"saved":false,"reason":"throttled","next_save_in":N}. The reader
+  now checks "saved", keeps throttled/failed saves pending and retries after
+  next_save_in. Chapter changes and leaving the reader send "force":true
+  (like the App on exit), so the final page always reaches the server.
+- Progress saved offline is marked pending and pushed with force once the
+  network is back (shelf footer reconnect, next online start, or opening the
+  book again).
+- Tapping a book on the shelf now opens the saved chapter and percentage
+  directly instead of stopping at the table of contents first. Long press in
+  the reader opens the TOC (long press there returns to the shelf).
 
 
 1. COPY TO THE KINDLE
@@ -89,18 +105,21 @@ KUAL -> 轻阅读 -> "接口自检（显示日志）"
   screen (ASCII only, 42 columns; the full log is logs/app.log).
 
 KUAL -> 轻阅读 -> "打开书架 / 阅读器"
-  Loads the shelf from the server, then tap a book -> tap a chapter -> read.
-  Tap right/left or swipe left/right to turn pages; chapters advance at the
-  end. Swipe up/down to change font size (4 px steps, saved to config.ini).
-  Long press goes one level back (reader -> TOC -> shelf -> exit).
+  Loads the shelf from the server, then tap a book -> it opens directly at the
+  saved chapter and percentage, like the App. Tap right/left or swipe
+  left/right to turn pages; chapters advance at the end. Swipe up/down to
+  change font size (4 px steps, saved to config.ini). Long press in the reader
+  opens the TOC; tap a chapter to jump, long press or tap the header to go
+  back to the shelf (reader -> TOC -> shelf -> exit).
   Without [server] credentials it falls back to drawing sample.txt.
 
   Offline: the shelf, TOCs, chapters and progress already fetched are kept in
   /mnt/us/lightreader/cache/. If login fails at startup but a cached shelf
   exists, the app starts offline instead: the shelf header and reader header
-  say "离线", cached chapters open normally, and progress is kept locally
-  until the next online session. Tap the shelf footer to try reconnecting.
-  A chapter that was never cached can only be read once the network is back.
+  say "离线", cached chapters open normally, and progress is kept locally as
+  pending until the next online session. Tap the shelf footer to try
+  reconnecting; pending progress is then pushed with force:true. A chapter
+  that was never cached can only be read once the network is back.
 
   The launcher stops the Kindle UI job (lab126_gui) for as long as the reader
   owns the screen: the framework would otherwise keep painting the home/store
@@ -129,7 +148,8 @@ b) Lines are flush on the right (justified) except the last line of a
 c) Page turns are fast, the page is fully replaced (no part of the previous
    page, the home screen or the store survives), and the image does not smear;
    every 8th turn flashes the whole screen (ghosting cleanup, not a bug).
-d) Taps near the left/right edge turn pages; a long press leaves the reader.
+d) Taps near the left/right edge turn pages; a long press in the reader opens
+   the TOC, and a long press there returns to the shelf.
 e) Swipe up: text grows and the line count shrinks; down: it shrinks. The
    change is on the same paragraph and survives a restart (check config.ini).
 

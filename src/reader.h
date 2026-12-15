@@ -28,7 +28,8 @@ typedef struct {
 int lr_reader_run(lr_config *cfg);
 
 /* Reads one book, starting at prog (may be NULL) and writing the last
- * position back into prog. Returns 0 when the user left for the toc. */
+ * position back into prog. Returns 0 when the user long-pressed out of the
+ * reader (the caller then shows the toc). */
 int lr_reader_run_book(lr_config *cfg, lr_screen *scr,
                        lr_book_session *book, lr_progress *prog);
 

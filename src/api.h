@@ -51,12 +51,17 @@ typedef struct {
 typedef struct {
     int chapter_index;
     char chapter_title[LR_BOOK_CTITLE];
-    /* Fraction of the current chapter, 0..1: this is what the App writes. */
+    /* Percent of the current chapter, 0..100 with one decimal: the App writes
+     * round(cur / (total - 1) * 1000) / 10, and the server stores that as-is
+     * (real rows look like 77.3, not 0.773). */
     double chapter_percent;
     /* Whole book, 0..100. */
     double progress_percent;
     long scroll_top;
     int in_bookshelf;
+    /* Local only: 1 when cache/progress.json holds a position the server has
+     * not accepted yet (saved offline, throttled or failed). Never sent. */
+    int pending;
 } lr_progress;
 
 /* Each returns 0 on success. Errors are written to err (UTF-8, shown on the
@@ -87,8 +92,16 @@ int lr_api_chapter(lr_net *n, int book_id, int chapter_index,
 int lr_api_progress_get(lr_net *n, int book_id, lr_progress *out,
                         char *err, size_t cap);
 
-/* POST /api/books/{id}/progress */
+/* POST /api/books/{id}/progress.
+ *
+ * The server limits normal saves to one per 30 s. Inside that window it still
+ * answers HTTP 200, but with {"saved":false,"reason":"throttled",
+ * "next_save_in":N}, and stores nothing. The App sends "force":true when it
+ * leaves the reader (and every 180 s), which bypasses the limit.
+ *
+ * Returns 0 when the server stored the progress, 1 when it refused as
+ * throttled (retry_after_s receives the wait, if non-NULL), -1 on error. */
 int lr_api_progress_put(lr_net *n, int book_id, const lr_progress *p,
-                        char *err, size_t cap);
+                        int force, int *retry_after_s, char *err, size_t cap);
 
 #endif /* LR_API_H */

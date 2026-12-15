@@ -1,6 +1,6 @@
 # 轻阅读 Kindle 原生版 · 技术设计
 
-版本：v0.4（2026-12-15）
+版本：v0.4.1（2026-12-15）
 路线：**从零写原生阅读器（C/C++）**
 设备假设：**Kindle Paperwhite 3（KPW3，第 7 代，2015）**，固件 **5.16.2.1.1**
 服务端：**不能改**，只适配现有 HTTP API
@@ -14,15 +14,21 @@
 P0 已在真机（KPW3 / 5.16.2.1.1）验证通过：framebuffer 为 `1072x1448, 8bpp, line_length=1088, mxc_epdc_fb`，
 触摸为 `/dev/input/event1`（`cyttsp4_mt`，坐标范围与屏幕一致，无需变换）。
 
-P1.1（v0.3.0）已在真机验证可用：启动时用 `config.ini` 的
-`url/username/password` 登录，读书架 → 选书 → SSE 目录 → 选章 → 章节 HTML → 分页阅读 →
-进度回写。触摸导航是「长按逐级返回」：阅读页 → 目录 → 书架 → 退出；阅读页右翻到章末自动
-进下一章、左翻到章首自动退上一章。进度进入时按 `chapter_index + chapter_percent` 还原，
-翻页 3 秒防抖 `POST /api/books/{id}/progress`，切章与退出强制保存，字段与 App 一致。
-注意 `chapter_percent` 与 App 相同，存的是 **0..1 的小数**（App 的阅读器用
-`cur / (total - 1)` 报告章内位置），而 `progress_percent` 是 0..100。
+P1.1（v0.3.0，v0.4.1 修复）：启动时用 `config.ini` 的 `url/username/password` 登录，
+书架选书后**直接进入上次读到的页面**（不再先停在目录），需要目录时在阅读页长按。
+触摸导航仍是「长按逐级返回」：阅读页 → 目录 → 书架 → 退出；阅读页右翻到章末自动进下一章、
+左翻到章首自动退上一章。进度进入时按 `chapter_index + chapter_percent` 还原。
 
-P1.2（v0.4.0）补上离线缓存，已实现待上机验收。实际缓存不用 SQLite 而是纯文本文件，
+v0.4.1 修正了两处进度同步问题：
+- `chapter_percent` 与 App 一样是 **0..100 的百分数**（一位小数，
+  `round(cur / (total - 1) * 1000) / 10`；服务端真实值如 `77.3`），不是 0..1 的小数。
+  `progress_percent = (chapter_index + chapter_percent / 100) / chapter_count * 100`，也是 0..100。
+- 服务端限流：30 秒内普通保存会返回 **HTTP 200** 但 body 为
+  `{"saved":false,"reason":"throttled","next_save_in":N}`，实际不落库。客户端必须检查 `saved`，
+  被限流/失败时把本地 `progress.json` 标成 `pending` 并按 `next_save_in` 重试；切章、退出
+  （以及补推离线进度）发送 `"force":true` 绕过限流，`anchor_text` 显式传 `null`。
+
+P1.2（v0.4.0，v0.4.1 补离线回写）补上离线缓存，待真机复验。实际缓存不用 SQLite 而是纯文本文件，
 位于 `/mnt/us/lightreader/cache/`：
 
 ```
@@ -39,7 +45,9 @@ books/<id>/ch<index>.html     服务端原文，逐字节保存
 - 联网拉到的章节/目录/进度/书架顺手落盘；已缓存的章节再次进入直接读盘，不发请求。
 - 启动时先读完缓存再登录：有缓存只试一次登录，失败就进离线模式（书架标题/阅读页页眉
   标「离线」）；无缓存保持原来的 10 次重试。离线时点书架底部即重新尝试联网。
-- 进度总是先写本地 `progress.json` 再尝试回写服务端；离线或失败时本地仍是最新位置。
+- 进度总是先写本地 `progress.json` 再尝试回写服务端；离线或失败时本地仍是最新位置并带
+  `pending=1`。重新联网（书架底部重连、下次在线启动或再次打开该书）后自动用 `force:true`
+  补推，成功才清掉 `pending`；存在 `pending` 本地进度时不会被服务端旧进度覆盖。
 - 离线读到未缓存章节会显示「离线，本章尚未缓存」，不覆盖当前页（翻章失败同理，
   提示 1.5 秒后恢复原页）。
 - 缓存目前不会因服务端 TOC `mtime` 变化自动失效，需要时用 KUAL「清空缓存」整目录删除。
@@ -358,11 +366,14 @@ typedef struct {
 
 - 章节加载后一次性排版（章节通常 5–50 页，内存可接受）。
 - `Page[]` 只存行号范围，不存位图。
-- `chapter_percent = current_page / max(1, total_pages) * 100`。
+- `chapter_percent = round(current_page / (total_pages - 1) * 1000) / 10`（0..100，一位小数；
+  单页章节按 App 的 `p=1` 记为 100.0）。
 - `progress_percent = (chapter_index + chapter_percent/100) / chapter_count * 100`（与 App 的 `updateGlobalPercent` 一致）。
-- 恢复：`chapter_index` + `chapter_percent` → `page = round(percent/100 * total_pages)`。
-- `scroll_top` 固定 0（App 也传 0）。
-- 进度上报节流：翻页后 3 秒或退出/休眠时。
+- 恢复：`chapter_index` + `chapter_percent` → `fraction = chapter_percent / 100` →
+  `page = round(fraction * (total_pages - 1))`。
+- `scroll_top` 固定 0，`anchor_text` 传 `null`（App 也传 0）。
+- 进度上报：翻页后 3 秒防抖发普通保存（受服务端 30 秒限流，需解析 `saved` 与
+  `next_save_in`，按窗口重试）；切章与退出带 `"force":true` 立即保存；离线/失败标 `pending`，联网后补推。
 
 ### 4.6 渲染与电子墨水
 
@@ -404,7 +415,7 @@ typedef struct {
   - 中间 50% 点按：菜单
   - 左滑/右滑：翻页
   - 上滑/下滑：字号加大/减小（P1.0 已实现，4px 一步，写回 `config.ini`）
-  - 长按：选中词（P2）；P1.0 暂定为退出阅读器
+  - 长按：返回上一级（阅读页 → 目录，目录 → 书架，书架 → 退出）；v0.4.1 起阅读页长按即打开目录
   - 从顶部下滑：目录（P1；届时只认屏幕最上方一条，避免和调字号冲突）
 - 触摸坐标需要按 framebuffer rotation 变换；用 FBInk 的 state 或实测校准。
 - 按键：`KEY_POWER` 用于熄屏/唤醒（由系统处理）；`KEY_HOME`（如有）返回首页。
@@ -450,7 +461,7 @@ int api_pdf(int book_id, const char *dest);      // Range 续传
 
 ### 4.9 存储
 
-> 实现现状（v0.4.0）：尚未引入 SQLite。实际落盘为 `cache/` 下的 JSON 与原始 HTML
+> 实现现状（v0.4.1）：尚未引入 SQLite。实际落盘为 `cache/` 下的 JSON 与原始 HTML
 > （布局见第 0 节），`state.db` 尚未创建；下表与 SQLite 表结构保留为 P2 书签/设置的设计目标。
 
 根目录：`/mnt/us/lightreader/`

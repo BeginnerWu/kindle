@@ -150,7 +150,7 @@ KUAL → 轻阅读：
 
 | 菜单项 | 作用 |
 | --- | --- |
-| 打开书架 / 阅读器 | 登录 → 书架 → 目录 → 阅读；断网时读离线缓存；未填 `[server]` 时自动回退到 `sample.txt` |
+| 打开书架 / 阅读器 | 登录 → 书架 → 点书直接进入当前进度页；长按进目录；断网时读离线缓存；未填 `[server]` 时自动回退到 `sample.txt` |
 | 接口自检（显示日志） | `lightreader --api`：登录、书架、目录、章节各走一遍，结果写日志并显示 20 秒 |
 | 设备探针（写入日志） | 跑探针，写 `probe.txt`，并把前 22 行直接画到屏幕上 |
 | 字体列表（写入日志） | 列出可用的 TrueType 字体与自动选中的那一个，写 `fonts.txt` |
@@ -262,11 +262,13 @@ reader: progress chapter=12 page=7 (4.2% of book)
    完整日志在 `/mnt/us/lightreader/logs/app.log`——USB 连接后在电脑上打开
    `E:\lightreader\logs\app.log`（盘符以实际为准）即可，不必拍照。
    本次运行单独一份：`/mnt/us/lightreader/logs/last-run.log`。
-2. KUAL →「打开书架 / 阅读器」：书架显示书名与百分比；点左右翻页、点书打开、
-   点底部刷新、长按退出。
-3. 目录页：点章节进入；左右滑翻页；点顶部或长按回书架。
+2. KUAL →「打开书架 / 阅读器」：书架显示书名与百分比；点左右翻页、点底部刷新、
+   长按退出。
+3. 点书打开：**直接进入上次读到的章节和页面**（按 `chapter_index + chapter_percent`
+   还原），不再先停在目录；需要换章时在阅读页长按进入目录。目录页：点章节进入；
+   左右滑翻页；点顶部或长按回书架。
 4. 阅读页：点右/左或左右滑翻页；到章末自动进下一章，到章首自动退上一章；
-   上下滑调字号；长按回目录。
+   上下滑调字号；长按进入目录。
 
 | 检查项 | 期望 | 不符合时 |
 | --- | --- | --- |
@@ -274,15 +276,19 @@ reader: progress chapter=12 page=7 (4.2% of book)
 | 登录报 HTTP 400 | 屏幕提示「检查 config.ini」 | 服务端只在这两个字段为空时回 400：`[server]` 下的 `username` / `password` 没填全（键名必须是这两个），自检会打印 `pass=N bytes` |
 | 登录回 200 但「没有 token」 | 日志里 `net: 200 N B POST /api/auth/login` 与 `api: login 200 NB, starts with:` | 看 `starts with` 后面：网页内容多半是热点/代理拦截，`{"error":...}` 则是服务端拒绝 |
 | 书架 | 书名按行截断加 `…`，右侧有百分比 | 若全 0%，服务端可能没返回 `progress_percent` |
-| 目录 | 首次约几秒（服务端现算目录，最多等 120 秒） | 超时看 `api: toc failed` |
+| 打开书 | 点书后直接出现在上次进度页，不是目录 | 看 `app.log` 的 `progress ...` 与 `reader: chapter ...` 起始页；旧缓存可用 KUAL「清空缓存」 |
+| 目录 | 阅读页长按进入目录，首次约几秒（服务端现算目录，最多等 120 秒） | 超时看 `api: toc failed` |
 | 章末 | 翻到最后一页自动加载下一章，整屏刷新 | 只有最后一章会停在最后一页 |
-| 进度 | 退出阅读页立即回写；从书架重进回到原页 | 手机端下拉刷新后应看到同一进度 |
+| 进度 | 翻页后日志出现 `progress saved ...`；被限流会显示 `progress deferred ...` 并在窗口后自动重试；退出时强制保存，重进回到原页 | 手机端下拉刷新或重进同一本书应看到同一进度与百分比；若仍停在旧位置，把 `app.log` 的 `progress` 行发我 |
+| 手机改进度 | 手机端读到新位置并保存后，Kindle 从书架重新打开同书，应落在新位置附近 | 若 Kindle 里有离线未同步的书，先在书架底部重新联网同步 |
 | 长按返回 | 阅读 → 目录 → 书架 → 退出，逐级返回 | 每级都会先清屏再画下一级 |
 
-进度按 App 的公式计算：`chapter_percent = 页 / (本章页数 - 1)`（0 到 1 的小数，
-与 App 写进 `chapter_percent` 的单位相同），
-`progress_percent = (chapter_index + chapter_percent) / 章节数 * 100`，
-以 `POST /api/books/{id}/progress` 写回，字段与 App 完全相同。
+进度按 App 的公式计算：`chapter_percent = round(页 / (本章页数 - 1) * 1000) / 10`
+（**0..100 的百分数，一位小数**，例如 `77.3`），`chapter_percent = 100.0` 表示单页/章末；
+`progress_percent = (chapter_index + chapter_percent / 100) / 章节数 * 100`，
+以 `POST /api/books/{id}/progress` 写回，字段与 App 相同（`anchor_text: null`，退出/切章带
+`"force": true`）。服务端对普通保存有 30 秒限流，限流时仍回 HTTP 200 但 body 是
+`{"saved":false,"reason":"throttled","next_save_in":N}`，客户端会检查 `saved` 并稍后重试。
 
 ### 3.4 P1.2：离线缓存与离线阅读
 
@@ -292,8 +298,9 @@ reader: progress chapter=12 page=7 (4.2% of book)
 - 已读过的章节再次打开直接读缓存，不联网、翻页更快；
 - 断网或服务器不可达时启动，书架显示「书架（离线）」，阅读页页眉章节名后带「（离线）」；
 - 离线翻章只会进入已经缓存过的章节，未缓存的章节提示「离线，本章尚未缓存」并停在原页；
-- 离线时进度先保存在本地，书架和下次进入仍回到上次位置；恢复网络后再回写服务端；
-- 书架底部按钮在离线时是「点此重新联网」，连上后恢复在线状态并刷新书架；
+- 离线时进度先保存在本地并标 `pending`，书架和下次进入仍回到上次位置；恢复网络后
+  （书架底部重连、下次在线启动或再次打开该书）自动强制回写服务端；
+- 书架底部按钮在离线时是「点此重新联网」，连上后恢复在线状态、刷新书架并补推离线进度；
 - 需要清掉全部缓存时用 KUAL 菜单的「清空缓存」。
 
 | 检查项 | 期望 | 不符合时 |
@@ -301,7 +308,7 @@ reader: progress chapter=12 page=7 (4.2% of book)
 | 在线缓存 | 连网读完一章后，USB 里能看到 `cache/books/<id>/ch0.html` 等文件 | 看 `app.log` 是否有 `could not cache chapter` |
 | 断网启动 | 飞行模式下启动，几秒内显示离线书架，标题为「书架（离线）」 | 日志应有 `app: offline; shelf from cache (N books)` |
 | 断网读书 | 点开读过的书，已缓存章节正常翻页；未缓存章节提示后回到当前页 | 未缓存时日志为 `offline，本章尚未缓存` 或对应错误 |
-| 离线进度 | 退出重进回到离线时的页码；恢复网络后书架底部点重新联网，稍后手机端同步 | 离线时日志为 `progress ... kept locally (offline)` |
+| 离线进度 | 退出重进回到离线时的页码；恢复网络后书架底部点重新联网，手机端同步到最新进度 | 离线时日志为 `progress ... kept locally (offline)`，重连后应有 `pushed pending progress for ...` |
 | 清空缓存 | KUAL「清空缓存」后 `cache/` 为空，下次启动必须联网重新拉取 | — |
 
 ---

@@ -571,22 +571,34 @@ int lr_api_progress_get(lr_net *n, int book_id, lr_progress *out,
 }
 
 int lr_api_progress_put(lr_net *n, int book_id, const lr_progress *p,
-                        char *err, size_t cap)
+                        int force, int *retry_after_s, char *err, size_t cap)
 {
     char path[96];
     lr_buf body;
     lr_http r;
+    lr_json *v;
     int rc;
+    int wait = 0;
 
+    if (retry_after_s) {
+        *retry_after_s = 0;
+    }
     snprintf(path, sizeof(path), "/api/books/%d/progress", book_id);
     lr_buf_init(&body);
     lr_buf_addf(&body, "{\"chapter_index\":%d,\"chapter_title\":",
                 p->chapter_index);
     lr_json_escape(&body, p->chapter_title);
+    /* Same body as the App: chapter_percent is 0..100 (one decimal), and
+     * anchor_text is sent explicitly as null so a stale anchor left by another
+     * client cannot override our chapter_percent. */
     lr_buf_addf(&body,
-                ",\"chapter_percent\":%.4f,\"progress_percent\":%.2f,"
-                "\"scroll_top\":%ld}",
+                ",\"chapter_percent\":%.1f,\"progress_percent\":%.2f,"
+                "\"anchor_text\":null,\"scroll_top\":%ld",
                 p->chapter_percent, p->progress_percent, p->scroll_top);
+    if (force) {
+        lr_buf_adds(&body, ",\"force\":true");
+    }
+    lr_buf_adds(&body, "}");
 
     rc = lr_http_do(n, "POST", path, body.p, "application/json",
                     &r, err, cap);
@@ -598,6 +610,40 @@ int lr_api_progress_put(lr_net *n, int book_id, const lr_progress *p,
         set_error(&r, "进度保存失败", err, cap);
         lr_http_free(&r);
         return -1;
+    }
+
+    /* HTTP 200 is not enough: the server says saved:false when it throttles.
+     * An empty body is accepted for older servers; a non-empty body must be a
+     * JSON object, otherwise a portal/proxy page must not count as synced. */
+    if (r.body && r.len > 0) {
+        v = lr_json_parse(r.body, r.len);
+        if (!v || lr_json_typeof(v) != LR_JSON_OBJECT) {
+            if (err && cap > 0) {
+                snprintf(err, cap, "%s", "进度保存响应无法解析");
+            }
+            lr_json_free(v);
+            lr_http_free(&r);
+            return -1;
+        }
+        if (!lr_json_obj_bool(v, "saved", 1)) {
+            const char *reason = lr_json_obj_string(v, "reason", "throttled");
+
+            wait = (int)lr_json_obj_int(v, "next_save_in", 30);
+            if (wait < 1) {
+                wait = 30;
+            }
+            if (retry_after_s) {
+                *retry_after_s = wait;
+            }
+            if (err && cap > 0) {
+                snprintf(err, cap, "服务端暂存失败（%s，%d 秒后重试）", reason,
+                         wait);
+            }
+            lr_json_free(v);
+            lr_http_free(&r);
+            return 1;
+        }
+        lr_json_free(v);
     }
     lr_http_free(&r);
     return 0;

@@ -220,7 +220,15 @@ static void *server_main(void *arg)
                   "{\"content\":\"<p>\xe4\xbd\xa0\xe5\xa5\xbd</p>\"}");
         } else if (strstr(path, "/api/books/11/progress")) {
             if (strcmp(s->method, "POST") == 0) {
-                reply(s, cfd, 204, NULL, NULL);
+                if (strstr(s->body, "\"chapter_percent\":41.0") != NULL) {
+                    /* What the real server says inside its 30 s window. */
+                    reply(s, cfd, 200, "application/json",
+                          "{\"saved\":false,\"reason\":\"throttled\","
+                          "\"next_save_in\":30}");
+                } else {
+                    reply(s, cfd, 200, "application/json",
+                          "{\"saved\":true,\"timestamp\":1700000000}");
+                }
             } else {
                 reply(s, cfd, 200, "application/json",
                       "{\"chapter_index\":1,\"chapter_title\":\"\xe7\xac\xac\xe4"
@@ -277,10 +285,11 @@ int main(void)
     int count = 0;
     lr_toc toc;
     lr_progress prog;
+    int wait_s = 0;
     char *content = NULL;
     size_t clen = 0;
 
-    if (start_server(&srv, &th, 11) != 0) {
+    if (start_server(&srv, &th, 13) != 0) {
         printf("api_test: cannot start the local server\n");
         return 1;
     }
@@ -354,13 +363,32 @@ int main(void)
 
     prog.chapter_percent = 40;
     prog.progress_percent = 13.75;
-    expect(lr_api_progress_put(&net, 11, &prog, err, sizeof(err)) == 0,
+    expect(lr_api_progress_put(&net, 11, &prog, 0, NULL, err, sizeof(err)) == 0,
            "progress put");
     expect(strcmp(srv.method, "POST") == 0, "progress put is a POST");
     expect(strstr(srv.body, "\"chapter_index\":1") != NULL, "put chapter");
-    expect(strstr(srv.body, "\"chapter_percent\":40.0000") != NULL,
-           "put chapter percent");
+    expect(strstr(srv.body, "\"chapter_percent\":40.0") != NULL,
+           "put chapter percent in 0..100");
+    expect(strstr(srv.body, "\"anchor_text\":null") != NULL,
+           "put clears the anchor");
+    expect(strstr(srv.body, "\"force\"") == NULL, "normal put is not forced");
     expect(strstr(srv.body, "\"scroll_top\":0") != NULL, "put scroll_top");
+
+    /* HTTP 200 with saved:false is a throttled write, not a success. */
+    prog.chapter_percent = 41.0;
+    wait_s = 0;
+    expect(lr_api_progress_put(&net, 11, &prog, 0, &wait_s, err,
+                               sizeof(err)) == 1,
+           "throttled reply is not saved");
+    expect(wait_s == 30, "throttled retry delay");
+
+    prog.chapter_percent = 42.5;
+    expect(lr_api_progress_put(&net, 11, &prog, 1, NULL, err, sizeof(err)) ==
+               0,
+           "forced progress put");
+    expect(strstr(srv.body, "\"chapter_percent\":42.5") != NULL,
+           "one decimal percent");
+    expect(strstr(srv.body, "\"force\":true") != NULL, "force flag");
 
     err[0] = '\0';
     expect(lr_api_progress_get(&net, 99, &prog, err, sizeof(err)) == 0,

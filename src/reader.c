@@ -38,9 +38,10 @@ typedef struct {
     lr_book_session *book;
     lr_progress *prog;
     int chapter;
-    int saved_chapter;
+    int saved_chapter; /* last position accepted by the server / local only */
     int saved_page;
     long long saved_ms;
+    long long retry_at_ms; /* server throttle (or failure) backoff */
 } rstate;
 
 static volatile sig_atomic_t g_stop;
@@ -100,11 +101,12 @@ static void compute_metrics(rstate *st)
 
 /* ---- progress ---------------------------------------------------------- */
 
-/* The App stores the position inside a chapter as a *fraction*: its reader
- * reports cur / (total - 1), saves that in chapter_percent, and restores with
- * page = round(p * (total - 1)). Keep the same unit so both clients land on
- * the same page. progress_percent, by contrast, is 0..100. */
-static double chapter_percent(const rstate *st)
+/* The App's reader reports cur / (total - 1) as a 0..1 fraction, then its
+ * saveProgress sends chapter_percent as that fraction * 100 rounded to one
+ * decimal (0..100). The server stores it verbatim (real rows are 77.3, not
+ * 0.773) and the App restores with page = round(percent / 100 * (total - 1)).
+ * progress_percent is the whole book, also 0..100. */
+static double chapter_fraction(const rstate *st)
 {
     if (st->lay.npages <= 0) {
         return 0;
@@ -115,15 +117,23 @@ static double chapter_percent(const rstate *st)
     return (double)st->page / (double)(st->lay.npages - 1);
 }
 
+static double chapter_percent_value(const rstate *st)
+{
+    double pct = chapter_fraction(st) * 100.0;
+    long long tenths = (long long)(pct * 10.0 + 0.5);
+
+    return (double)tenths / 10.0;
+}
+
 static double global_percent(const rstate *st)
 {
     int n;
 
     if (!st->book || !st->book->toc || st->book->toc->count <= 0) {
-        return chapter_percent(st) * 100.0;
+        return chapter_percent_value(st);
     }
     n = st->book->toc->count;
-    return ((double)st->chapter + chapter_percent(st)) * 100.0 / (double)n;
+    return ((double)st->chapter + chapter_fraction(st)) * 100.0 / (double)n;
 }
 
 /* A 401 anywhere (progress put, chapter fetch) means the token expired: log in
@@ -138,7 +148,11 @@ static int relogin(rstate *st, char *err, size_t cap)
     return lr_api_login(st->book->net, st->cfg->user, st->cfg->pass, err, cap);
 }
 
-/* Debounced on page turns, forced on chapter changes and when leaving. */
+/* Debounced on page turns, forced on chapter changes and when leaving.
+ * The server throttles normal saves to one per 30 s and still answers HTTP
+ * 200 with saved:false, so only an accepted save marks the page as synced.
+ * A forced save (sent with "force":true, like the App on exit) goes through
+ * even inside that window. */
 static void save_progress(rstate *st, int force)
 {
     lr_progress p;
@@ -146,6 +160,7 @@ static void save_progress(rstate *st, int force)
     char lerr[200];
     long long now;
     int rc;
+    int retry_after = 0;
 
     if (!st->book || !st->prog) {
         return;
@@ -166,42 +181,65 @@ static void save_progress(rstate *st, int force)
         snprintf(p.chapter_title, sizeof(p.chapter_title), "%s",
                  st->book->toc->items[st->chapter].title);
     }
-    p.chapter_percent = chapter_percent(st);
+    p.chapter_percent = chapter_percent_value(st);
     p.progress_percent = global_percent(st);
     p.scroll_top = 0;
+    p.in_bookshelf = st->prog->in_bookshelf;
+    /* Written as pending before any network I/O: if the process dies mid
+     * request (or the push is throttled/fails), the next online session still
+     * knows this position has not reached the server. Cleared only on saved. */
+    p.pending = 1;
 
     /* The device's own copy is written first and unconditionally: if the
      * server cannot be reached, the next start still lands on this page. */
     lr_cache_progress_put(st->book->id, &p);
-
-    err[0] = '\0';
-    rc = 0;
-    if (st->book->offline) {
-        rc = -1;
-        snprintf(err, sizeof(err), "offline");
-    } else {
-        rc = lr_api_progress_put(st->book->net, st->book->id, &p, err,
-                                 sizeof(err));
-        if (rc != 0 && strstr(err, "过期") &&
-            relogin(st, lerr, sizeof(lerr)) == 0) {
-            err[0] = '\0';
-            rc = lr_api_progress_put(st->book->net, st->book->id, &p, err,
-                                     sizeof(err));
-        }
-    }
-    st->saved_chapter = st->chapter;
-    st->saved_page = st->page;
-    st->saved_ms = now;
     /* Keep the caller's progress current even when the push failed, so the
      * shelf shows where reading really stopped. */
     *st->prog = p;
-    if (rc == 0) {
-        lr_log("reader: progress chapter=%d page=%d (%.1f%% of book)",
-               p.chapter_index, st->page, p.progress_percent);
-    } else if (st->book->offline) {
+
+    if (st->book->offline) {
+        st->saved_chapter = st->chapter;
+        st->saved_page = st->page;
+        st->saved_ms = now;
         lr_log("reader: progress chapter=%d page=%d kept locally (offline)",
-               p.chapter_index, st->page);
+               st->chapter, st->page);
+        return;
+    }
+
+    /* A throttled/failed attempt left the page dirty. Page turns still refresh
+     * the local cache, but do not retry the server before it asked us to. */
+    if (!force && now < st->retry_at_ms) {
+        st->saved_ms = now;
+        return;
+    }
+
+    err[0] = '\0';
+    rc = lr_api_progress_put(st->book->net, st->book->id, &p, force,
+                             &retry_after, err, sizeof(err));
+    if (rc < 0 && strstr(err, "过期") &&
+        relogin(st, lerr, sizeof(lerr)) == 0) {
+        err[0] = '\0';
+        rc = lr_api_progress_put(st->book->net, st->book->id, &p, force,
+                                 &retry_after, err, sizeof(err));
+    }
+    st->saved_ms = now;
+    if (rc == 0) {
+        p.pending = 0;
+        lr_cache_progress_put(st->book->id, &p);
+        *st->prog = p;
+        st->saved_chapter = st->chapter;
+        st->saved_page = st->page;
+        st->retry_at_ms = 0;
+        lr_log("reader: progress saved chapter=%d page=%d (%.1f%% of book)",
+               p.chapter_index, st->page, p.progress_percent);
+    } else if (rc > 0) {
+        st->retry_at_ms = now + (long long)retry_after * 1000LL;
+        lr_log("reader: progress deferred chapter=%d page=%d (retry in %ds)",
+               st->chapter, st->page, retry_after);
     } else {
+        /* Do not block every touch on a server that just went away; the
+         * forced save on exit tries once more immediately. */
+        st->retry_at_ms = now + 10000;
         lr_log("reader: progress save failed: %s", err);
     }
 }
@@ -277,7 +315,7 @@ static void paint_page(rstate *st)
         int pct = (int)(global_percent(st) + 0.5);
         int fy = st->footer_base - st->ascent - 6;
         char pctbuf[16];
-        const char *hint = st->book ? "点右翻页·上滑调字号·长按返回"
+        const char *hint = st->book ? "点右翻页·上滑调字号·长按目录"
                                     : "点右翻页·上下滑调字号·长按退出";
 
         lr_canvas_hline(c, mh, fy, st->width, 1, 170);
@@ -288,7 +326,7 @@ static void paint_page(rstate *st)
          * the docs still describe it. */
         if (lr_measure(f, pctbuf, 0, strlen(pctbuf)) + 28 +
                 lr_measure(f, hint, 0, strlen(hint)) > st->width) {
-            hint = st->book ? "点右翻页·长按返回" : "点右翻页·长按退出";
+            hint = st->book ? "点右翻页·长按目录" : "点右翻页·长按退出";
         }
         lr_draw_text_right(c, f, right, st->footer_base, hint);
     }
@@ -595,7 +633,13 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
         }
         if (prog) {
             chapter = prog->chapter_index;
-            restore_pct = prog->chapter_percent;
+            restore_pct = prog->chapter_percent / 100.0;
+            if (restore_pct < 0) {
+                restore_pct = 0;
+            }
+            if (restore_pct > 1) {
+                restore_pct = 1;
+            }
         }
         if (chapter < 0) {
             chapter = 0;
@@ -658,6 +702,13 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
             break;
         }
         if (!got) {
+            /* A throttled or failed push is retried once the server's window
+             * has passed, even if the reader has not turned another page. */
+            if (book &&
+                (st.saved_chapter != st.chapter || st.saved_page != st.page) &&
+                now_ms() >= st.retry_at_ms) {
+                save_progress(&st, 0);
+            }
             continue;
         }
 

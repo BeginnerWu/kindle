@@ -1,10 +1,11 @@
 /*
- * app.c — shelf → table of contents → chapter.
+ * app.c — shelf → reader (at the saved page) → table of contents.
  *
  * The Kindle has no keyboard, so the server, user and password live in
  * config.ini; this file never asks for them. Everything is driven by taps:
  * a tap on a row opens it, a horizontal swipe pages a list, a long press goes
- * one level up (and exits from the shelf), a tap on the footer reloads.
+ * one level up (reader → toc → shelf, and exits from the shelf), a tap on the
+ * footer reloads.
  */
 
 #include "app.h"
@@ -422,6 +423,39 @@ static int load_shelf(app *a)
     return 0;
 }
 
+/* Positions written to cache/progress.json while offline, throttled or after a
+ * failed push carry pending=1. Once we have a token and the shelf list again,
+ * push them with force:true so the server (and the other clients) catch up. */
+static void sync_pending_progress(app *a)
+{
+    int i;
+
+    for (i = 0; i < a->nbooks; i++) {
+        lr_book *b = &a->books[i];
+        lr_progress p;
+        char err[256];
+        int retry = 0;
+
+        if (lr_cache_progress_get(b->id, &p) != 0 || !p.pending) {
+            continue;
+        }
+        err[0] = '\0';
+        if (lr_api_progress_put(&a->net, b->id, &p, 1, &retry, err,
+                                sizeof(err)) != 0) {
+            lr_log("app: pending progress for %d not pushed: %s", b->id, err);
+            continue;
+        }
+        p.pending = 0;
+        lr_cache_progress_put(b->id, &p);
+        b->chapter_index = p.chapter_index;
+        b->progress_percent = p.progress_percent;
+        snprintf(b->chapter_title, sizeof(b->chapter_title), "%s",
+                 p.chapter_title);
+        lr_log("app: pushed pending progress for %d (ch %d, %.1f%%)", b->id,
+               p.chapter_index, p.progress_percent);
+    }
+}
+
 /* Retries up to `attempts` times (each failure waits 10 s for Wi-Fi, or the
  * user long-presses to stop waiting). A fresh Kindle often starts the app
  * before Wi-Fi is up, so the first start without a cache gets 10 tries; once
@@ -558,6 +592,7 @@ int lr_app_run(lr_config *cfg)
             lr_cache_shelf_put(a.books, a.nbooks);
             a.offline = 0;
             shelf_loaded = 1;
+            sync_pending_progress(&a);
         }
 
         sel = shelf_screen(&a);
@@ -601,23 +636,47 @@ int lr_app_run(lr_config *cfg)
             int chapter;
 
             memset(&prog, 0, sizeof(prog));
-            if (a.offline) {
-                if (lr_cache_progress_get(book->id, &prog) == 0) {
-                    lr_log("app: progress for %d from cache (ch %d)",
-                           book->id, prog.chapter_index);
-                }
-            } else if (lr_api_progress_get(&a.net, book->id, &prog, a.err,
-                                           sizeof(a.err)) == 0) {
-                lr_cache_progress_put(book->id, &prog);
-            } else {
-                lr_log("app: progress for %d: %s", book->id, a.err);
-                /* A 401 here has one fix: log in again, ask once more. */
-                if (strstr(a.err, "过期") && connect_server(&a, 3) == 0 &&
-                    lr_api_progress_get(&a.net, book->id, &prog, a.err,
-                                        sizeof(a.err)) == 0) {
+            {
+                lr_progress local;
+                int have_local =
+                    lr_cache_progress_get(book->id, &local) == 0;
+
+                if (a.offline) {
+                    if (have_local) {
+                        prog = local;
+                        lr_log("app: progress for %d from cache (ch %d)",
+                               book->id, prog.chapter_index);
+                    }
+                } else if (have_local && local.pending) {
+                    /* Offline work wins over an older server row; try once
+                     * more to push it before reading. */
+                    a.err[0] = '\0';
+                    if (lr_api_progress_put(&a.net, book->id, &local, 1, NULL,
+                                            a.err, sizeof(a.err)) == 0) {
+                        local.pending = 0;
+                        lr_cache_progress_put(book->id, &local);
+                        lr_log("app: pending progress for %d pushed (ch %d)",
+                               book->id, local.chapter_index);
+                    } else {
+                        lr_log("app: progress for %d stays local: %s", book->id,
+                               a.err);
+                    }
+                    prog = local;
+                } else if (lr_api_progress_get(&a.net, book->id, &prog, a.err,
+                                               sizeof(a.err)) == 0) {
                     lr_cache_progress_put(book->id, &prog);
-                } else if (lr_cache_progress_get(book->id, &prog) != 0) {
-                    memset(&prog, 0, sizeof(prog));
+                } else {
+                    lr_log("app: progress for %d: %s", book->id, a.err);
+                    /* A 401 here has one fix: log in again, ask once more. */
+                    if (strstr(a.err, "过期") && connect_server(&a, 3) == 0 &&
+                        lr_api_progress_get(&a.net, book->id, &prog, a.err,
+                                            sizeof(a.err)) == 0) {
+                        lr_cache_progress_put(book->id, &prog);
+                    } else if (have_local) {
+                        prog = local;
+                    } else {
+                        memset(&prog, 0, sizeof(prog));
+                    }
                 }
             }
 
@@ -680,18 +739,21 @@ int lr_app_run(lr_config *cfg)
                 if (g_quit) {
                     break;
                 }
-                picked = toc_screen(&a, &session, chapter);
-                if (picked < 0) {
-                    break;
-                }
-                prog.chapter_index = picked;
-                prog.chapter_percent = 0;
+                /* Open straight at the saved chapter and percentage, like the
+                 * App does; the TOC is one long press away. */
                 lr_reader_run_book(cfg, &a.scr, &session, &prog);
                 chapter = prog.chapter_index;
                 install_signals();
                 if (g_quit || lr_reader_stopped()) {
                     break;
                 }
+                picked = toc_screen(&a, &session, chapter);
+                if (picked < 0) {
+                    break;
+                }
+                prog.chapter_index = picked;
+                prog.chapter_percent = 0;
+                chapter = picked;
             }
 
             if (g_quit || lr_reader_stopped()) {
