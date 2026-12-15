@@ -40,6 +40,8 @@ const char *lr_root_path(const char *name);
 
 /* ---- growable byte buffer --------------------------------------------- */
 
+/* `len` is authoritative and the terminator at p[len] is never part of it, so
+ * a buffer that was built with these calls is always safe as a C string. */
 typedef struct {
     char *p;
     size_t len;

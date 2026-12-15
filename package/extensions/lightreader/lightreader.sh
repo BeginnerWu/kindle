@@ -33,9 +33,15 @@ if [ ! -f "$DATA/sample.txt" ] && [ -f "$DIR/sample.txt" ]; then
     cp "$DIR/sample.txt" "$DATA/sample.txt" 2>/dev/null || true
 fi
 
-# Same for config.ini: one-time copy, then the user owns it.
-if [ ! -f "$DATA/config.ini" ] && [ -f "$DIR/config.ini.example" ]; then
-    cp "$DIR/config.ini.example" "$DATA/config.ini" 2>/dev/null || true
+# Same for config.ini: one-time copy, then the user owns it. An edited
+# config.ini left next to the example (where people naturally put it) wins over
+# the blank example, so that the obvious file actually does something.
+if [ ! -f "$DATA/config.ini" ]; then
+    if [ -f "$DIR/config.ini" ]; then
+        cp "$DIR/config.ini" "$DATA/config.ini" 2>/dev/null || true
+    elif [ -f "$DIR/config.ini.example" ]; then
+        cp "$DIR/config.ini.example" "$DATA/config.ini" 2>/dev/null || true
+    fi
 fi
 
 export LD_LIBRARY_PATH="$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -122,6 +128,11 @@ gui_stop() {
 {
     echo "=== $(date) ==="
     echo "root=$DIR data=$DATA"
+    if [ -f "$DATA/config.ini" ]; then
+        echo "config=$DATA/config.ini ($(wc -c < "$DATA/config.ini" 2>/dev/null) bytes)"
+    else
+        echo "config=$DATA/config.ini MISSING"
+    fi
 } >> "$LOG"
 
 gui_stop

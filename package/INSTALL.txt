@@ -37,10 +37,22 @@ To read with another face, drop a .ttf/.ttc/.otf into /mnt/us/lightreader/fonts
 - that directory is searched before the bundled one.
 
 
-2. CONFIGURE (optional for this build)
---------------------------------------
-On first launch the app copies sample.txt and config.ini.example into
-/mnt/us/lightreader/ if they are not there yet. Edit that config.ini over USB:
+2. CONFIGURE
+------------
+The live config is always /mnt/us/lightreader/config.ini, never the copy next
+to the program. On first launch the app copies config.ini.example there, or an
+edited config.ini you left in /mnt/us/extensions/lightreader/ if there is one,
+so the obvious place works the first time. After that, edit
+/mnt/us/lightreader/config.ini over USB.
+
+    [server]
+    url = http://192.168.32.10:58082
+    username = your-account
+    password = your-password
+
+Only plain http:// is supported (no TLS in the binary). Both url and the two
+credentials are required: the server answers HTTP 400 when either field is
+empty, which the launcher reports as "check config.ini".
 
     [reader]
     font_size = 40
@@ -63,8 +75,6 @@ unless you provide a better one. Search order: /mnt/us/lightreader/fonts,
 /mnt/us/fonts, assets/fonts, /usr/java/lib/fonts, /usr/share/fonts. Drop your own
 .ttf/.ttc/.otf in the first directory (or set `font =` to its full path) to read
 with a different face.
-
-[server] url/username/password are read but unused until 0.3.0.
 
 
 3. RUN

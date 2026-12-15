@@ -69,6 +69,20 @@ if(LR_BUILD_TESTS)
     )
     add_test(NAME text COMMAND lr_text_test)
 
+    # The buffer terminator: request bodies built with lr_buf are passed to
+    # strlen(), and a dirty heap is what exposed the bug on the device.
+    add_executable(lr_buf_test tests/buf_test.c src/util.c)
+    target_include_directories(lr_buf_test PRIVATE src)
+    target_compile_options(lr_buf_test PRIVATE
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+        -Werror=implicit-function-declaration
+        -Werror=incompatible-pointer-types
+        -Werror=int-conversion
+    )
+    add_test(NAME buf COMMAND lr_buf_test)
+
     # The font test runs against the font that actually ships, so a face whose
     # outlines the rasteriser cannot read fails here instead of on the device.
     add_executable(lr_font_test tests/font_test.c src/font.c src/text.c src/util.c)

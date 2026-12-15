@@ -133,8 +133,12 @@ notepad "E:\lightreader\config.ini"
 ```
 
 `[reader]` 段可以调字号与行距；`font` 留空表示自动挑一个带中文的 TrueType 字体。
-`[server]` 的 `url`、`username`、`password` 现在会被读取但不使用（0.3.0 才联网）。
-`url` 用局域网 IP（`http://192.168.1.10:8000`），不要写 `lr.local`——Kindle 的 DNS 可能解析不了。
+**配置的正式位置永远是 `/mnt/us/lightreader/config.ini`**，不是扩展目录里的那份。
+第一次启动时，如果你把改好的 `config.ini` 放在 `E:\extensions\lightreader\`（挨着 `.example` 的地方），
+程序会优先用它初始化数据目录；之后只认数据目录那一份。
+`[server]` 的 `url` / `username` / `password` 三个键都必须有值：服务端在用户名或密码为空时回 400，
+程序会显示「登录失败：检查 config.ini」。`url` 用局域网 IP（`http://192.168.32.10:58082`），
+不要写 `lr.local`——Kindle 的 DNS 可能解析不了；只支持 `http://`。
 
 ### 2.3 安全弹出
 

@@ -164,6 +164,9 @@ void lr_buf_free(lr_buf *b)
 void lr_buf_reset(lr_buf *b)
 {
     b->len = 0;
+    if (b->p) {
+        b->p[0] = '\0';
+    }
 }
 
 static void lr_buf_grow(lr_buf *b, size_t need)
@@ -181,11 +184,20 @@ static void lr_buf_grow(lr_buf *b, size_t need)
     b->cap = cap;
 }
 
+/* Every buffer stays NUL-terminated, and the NUL is never counted in ->len.
+ * This is not decoration: request bodies and URLs are built here and then
+ * handed to strlen()/write(). Without the invariant the request is sized from
+ * whatever byte follows the buffer, which on the Kindle is usually garbage
+ * (a fresh allocation is dirty there, while CI's malloc happens to be zeroed)
+ * and the server answers 400. One spare byte per add is cheap insurance. */
 void lr_buf_add(lr_buf *b, const void *data, size_t n)
 {
-    lr_buf_grow(b, n);
-    memcpy(b->p + b->len, data, n);
-    b->len += n;
+    lr_buf_grow(b, n + 1);
+    if (n > 0) {
+        memcpy(b->p + b->len, data, n);
+        b->len += n;
+    }
+    b->p[b->len] = '\0';
 }
 
 void lr_buf_addc(lr_buf *b, char c)
