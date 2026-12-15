@@ -660,9 +660,9 @@ int lr_http_do(lr_net *n, const char *method, const char *path,
         out->len = want;
     }
     /* One line per exchange: on the device this is the only way to tell a real
-     * answer from a captive portal or a proxy page. */
-    lr_log("net: %s %s -> HTTP %d, %lu bytes", method, full, status,
-           (unsigned long)out->len);
+     * answer from a captive portal or a proxy page. Status and size come first
+     * because `eips` clips the on-screen log at 42 columns. */
+    lr_log("net: %d %luB %s %s", status, (unsigned long)out->len, method, full);
     rc = 0;
 
 out_raw:

@@ -255,10 +255,13 @@ reader: progress chapter=12 page=7 (4.2% of book)
 先在 `/mnt/us/lightreader/config.ini` 填好 `[server]`（`url` 形如
 `http://192.168.32.10:58082`，只支持 `http://`），然后：
 
-1. KUAL →「接口自检（显示日志）」。屏幕上应依次出现 `api: login ok`、
-   `api: shelf has N book(s)`、`api: toc ... chapter(s)`、`api: chapter 0 is ...
-   bytes of html`，20 秒后回到 KUAL。中文标题在 `eips` 上会丢，看
-   `/mnt/us/lightreader/logs/app.log` 里的完整行。
+1. KUAL →「接口自检（显示日志）」。屏幕上应依次出现 `api: login pass=... user=...`、
+   `net: 200 ... POST /api/auth/login`、`api: login ok`、`api: shelf has N book(s)`、
+   `api: toc ... chapter(s)`、`api: chapter 0 is ... bytes of html`，20 秒后回到 KUAL。
+   **屏幕只画本次运行的最后 30 行、每行截到 42 列、只保留 ASCII**（中文会消失），
+   完整日志在 `/mnt/us/lightreader/logs/app.log`——USB 连接后在电脑上打开
+   `E:\lightreader\logs\app.log`（盘符以实际为准）即可，不必拍照。
+   本次运行单独一份：`/mnt/us/lightreader/logs/last-run.log`。
 2. KUAL →「打开书架 / 阅读器」：书架显示书名与百分比；点左右翻页、点书打开、
    点底部刷新、长按退出。
 3. 目录页：点章节进入；左右滑翻页；点顶部或长按回书架。
@@ -269,7 +272,7 @@ reader: progress chapter=12 page=7 (4.2% of book)
 | --- | --- | --- |
 | 登录 | 5 秒内显示书架；Wi-Fi 未就绪时每 10 秒自动重试 | 自检看 `api: login failed` 的原因 |
 | 登录报 HTTP 400 | 屏幕提示「检查 config.ini」 | 服务端只在这两个字段为空时回 400：`[server]` 下的 `username` / `password` 没填全（键名必须是这两个），自检会打印 `pass=N bytes` |
-| 登录回 200 但「没有 token」 | 日志里 `net: ... -> HTTP 200, N bytes` 与 `starts with` | 看那行 `starts with`：网页内容多半是热点/代理拦截，`{"error":...}` 则是服务端拒绝 |
+| 登录回 200 但「没有 token」 | 日志里 `net: 200 N B POST /api/auth/login` 与 `api: login 200 NB, starts with:` | 看 `starts with` 后面：网页内容多半是热点/代理拦截，`{"error":...}` 则是服务端拒绝 |
 | 书架 | 书名按行截断加 `…`，右侧有百分比 | 若全 0%，服务端可能没返回 `progress_percent` |
 | 目录 | 首次约几秒（服务端现算目录，最多等 120 秒） | 超时看 `api: toc failed` |
 | 章末 | 翻到最后一页自动加载下一章，整屏刷新 | 只有最后一章会停在最后一页 |
@@ -316,13 +319,16 @@ KPW3 没有实体键盘，墨水屏上做软键盘又慢又难用。MVP 用 USB 
 
 ```
 net: connected to 192.168.32.10:58082
-net: POST /api/auth/login -> HTTP 200, N bytes
-api: login got HTTP 200, N bytes, starts with: ...
+net: 200 523B POST /api/auth/login
+api: login 200 523B, starts with: ...
 ```
 
-- `N bytes` 是 `text/html` 之类的内容（`starts with` 像网页）→ 中间有热点/运营商劫持页或代理，
+- 冒号后面是 `text/html` 之类的内容（`starts with` 像网页）→ 中间有热点/运营商劫持页或代理，
   换 Wi-Fi 或关掉 Kindle 的代理再试；
-- `starts with: {"error":"..."}` → 服务端明确拒绝了，按它说的改；
+- `starts with: {"error":...}` → 服务端明确拒绝了，日志会写成 `server says:`，按它说的改；
 - `net: connected to` 的地址不是你要的那台 → `config.ini` 的 `url` 被改过。
+
+日志在 `/mnt/us/lightreader/logs/app.log`（USB 挂载后 `E:\lightreader\logs\app.log`）。
+同一次运行单独存为 `last-run.log`，屏幕画的也是它。
 
 同一份账号用手机 App 能登录、Kindle 不能时，先看这几行，不要反复改密码。

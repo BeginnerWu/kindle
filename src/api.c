@@ -136,8 +136,8 @@ int lr_api_login(lr_net *n, const char *user, const char *pass,
 
     /* An empty username or password makes the server answer 400, which reads
      * like a protocol bug; the log should point at the config instead. */
-    lr_log("api: login user=\"%s\" pass=%lu bytes",
-           user ? user : "", (unsigned long)(pass ? strlen(pass) : 0));
+    lr_log("api: login pass=%luB user=\"%s\"",
+           (unsigned long)(pass ? strlen(pass) : 0), user ? user : "");
     rc = lr_http_do(n, "POST", "/api/auth/login", body.p, "application/json",
                     &r, err, cap);
     if (rc != 0) {
@@ -165,8 +165,8 @@ int lr_api_login(lr_net *n, const char *user, const char *pass,
         } else {
             set_error(&r, "登录失败", err, cap);
         }
-        lr_log("api: login sent %s (%lu bytes) -> %s", shown.p,
-               (unsigned long)strlen(body.p), err);
+        lr_log("api: login body %luB: %s -> %s", (unsigned long)body.len,
+               shown.p, err);
         lr_buf_free(&shown);
         lr_buf_free(&body);
         lr_http_free(&r);
@@ -191,15 +191,15 @@ int lr_api_login(lr_net *n, const char *user, const char *pass,
         }
         clip_body(&r, clip, sizeof(clip));
         if (why) {
-            lr_log("api: login got HTTP %d, %lu bytes, server says: %s",
-                   r.status, (unsigned long)r.len, why);
+            lr_log("api: login %d %luB, server says: %s", r.status,
+                   (unsigned long)r.len, why);
             snprintf(err, cap, "登录失败：%s", why);
         } else {
             /* Either the body is not JSON or it is JSON our parser rejected;
              * show what it starts with. A login reply that reached this point
              * has no token, so quoting it cannot leak one. */
-            lr_log("api: login got HTTP %d, %lu bytes, starts with: %s",
-                   r.status, (unsigned long)r.len, clip);
+            lr_log("api: login %d %luB, starts with: %s", r.status,
+                   (unsigned long)r.len, clip);
             snprintf(err, cap, "登录响应里没有 token (HTTP %d, %lu 字节)",
                      r.status, (unsigned long)r.len);
         }
