@@ -269,6 +269,7 @@ reader: progress chapter=12 page=7 (4.2% of book)
 | --- | --- | --- |
 | 登录 | 5 秒内显示书架；Wi-Fi 未就绪时每 10 秒自动重试 | 自检看 `api: login failed` 的原因 |
 | 登录报 HTTP 400 | 屏幕提示「检查 config.ini」 | 服务端只在这两个字段为空时回 400：`[server]` 下的 `username` / `password` 没填全（键名必须是这两个），自检会打印 `pass=N bytes` |
+| 登录回 200 但「没有 token」 | 日志里 `net: ... -> HTTP 200, N bytes` 与 `starts with` | 看那行 `starts with`：网页内容多半是热点/代理拦截，`{"error":...}` 则是服务端拒绝 |
 | 书架 | 书名按行截断加 `…`，右侧有百分比 | 若全 0%，服务端可能没返回 `progress_percent` |
 | 目录 | 首次约几秒（服务端现算目录，最多等 120 秒） | 超时看 `api: toc failed` |
 | 章末 | 翻到最后一页自动加载下一章，整屏刷新 | 只有最后一章会停在最后一页 |
@@ -309,3 +310,19 @@ KPW3 没有实体键盘，墨水屏上做软键盘又慢又难用。MVP 用 USB 
 所以先看 `/mnt/us/lightreader/config.ini`：[server] 段的键必须叫 `username` 和
 `password`，两行都要有值，值不要加引号。改完跑一次「接口自检」，
 日志里会打印 `api: login user="..." pass=N bytes`，`pass=0 bytes` 就是没读到密码。
+
+**Q：登录回 200 却显示「登录响应里没有 token」？**
+说明请求本身没问题，是回来的那份东西不像登录响应。日志里有三行可以直接区分：
+
+```
+net: connected to 192.168.32.10:58082
+net: POST /api/auth/login -> HTTP 200, N bytes
+api: login got HTTP 200, N bytes, starts with: ...
+```
+
+- `N bytes` 是 `text/html` 之类的内容（`starts with` 像网页）→ 中间有热点/运营商劫持页或代理，
+  换 Wi-Fi 或关掉 Kindle 的代理再试；
+- `starts with: {"error":"..."}` → 服务端明确拒绝了，按它说的改；
+- `net: connected to` 的地址不是你要的那台 → `config.ini` 的 `url` 被改过。
+
+同一份账号用手机 App 能登录、Kindle 不能时，先看这几行，不要反复改密码。
