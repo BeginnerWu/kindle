@@ -179,19 +179,30 @@ int lr_api_login(lr_net *n, const char *user, const char *pass,
     token = v ? lr_json_obj_string(v, "token", NULL) : NULL;
     if (!token || !token[0]) {
         char clip[160];
+        const char *why = NULL;
 
+        if (v) {
+            /* Parsed, but the key is missing: the server said something else,
+             * usually in "error". Quote that and never the whole object. */
+            why = lr_json_obj_string(v, "error", NULL);
+            if (!why) {
+                why = lr_json_obj_string(v, "message", NULL);
+            }
+        }
         clip_body(&r, clip, sizeof(clip));
-        if (r.body && r.body[0] == '{') {
-            /* JSON, but not the login reply: do not pour a token into the log. */
-            lr_log("api: login got HTTP %d, %lu bytes of json with no token key",
-                   r.status, (unsigned long)r.len);
-            clip[0] = '\0';
+        if (why) {
+            lr_log("api: login got HTTP %d, %lu bytes, server says: %s",
+                   r.status, (unsigned long)r.len, why);
+            snprintf(err, cap, "登录失败：%s", why);
         } else {
+            /* Either the body is not JSON or it is JSON our parser rejected;
+             * show what it starts with. A login reply that reached this point
+             * has no token, so quoting it cannot leak one. */
             lr_log("api: login got HTTP %d, %lu bytes, starts with: %s",
                    r.status, (unsigned long)r.len, clip);
+            snprintf(err, cap, "登录响应里没有 token (HTTP %d, %lu 字节)",
+                     r.status, (unsigned long)r.len);
         }
-        snprintf(err, cap, "登录响应里没有 token (HTTP %d, %lu 字节)",
-                 r.status, (unsigned long)r.len);
         lr_json_free(v);
         lr_http_free(&r);
         return -1;
