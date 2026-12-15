@@ -114,6 +114,7 @@ int lr_api_login(lr_net *n, const char *user, const char *pass,
                  char *err, size_t cap)
 {
     lr_buf body;
+    lr_buf shown;
     lr_http r;
     lr_json *v;
     const char *token;
@@ -126,21 +127,53 @@ int lr_api_login(lr_net *n, const char *user, const char *pass,
     lr_json_escape(&body, pass ? pass : "");
     lr_buf_addc(&body, '}');
 
+    /* Same body with the password masked: the log then shows exactly what was
+     * sent, which is what separates a config problem from a protocol one. */
+    lr_buf_init(&shown);
+    lr_buf_adds(&shown, "{\"username\":");
+    lr_json_escape(&shown, user ? user : "");
+    lr_buf_adds(&shown, ",\"password\":\"***\"}");
+
     /* An empty username or password makes the server answer 400, which reads
      * like a protocol bug; the log should point at the config instead. */
     lr_log("api: login user=\"%s\" pass=%lu bytes",
            user ? user : "", (unsigned long)(pass ? strlen(pass) : 0));
     rc = lr_http_do(n, "POST", "/api/auth/login", body.p, "application/json",
                     &r, err, cap);
-    lr_buf_free(&body);
     if (rc != 0) {
+        lr_log("api: login transport failed: %s", err);
+        lr_buf_free(&shown);
+        lr_buf_free(&body);
         return -1;
     }
     if (!ok_status(r.status)) {
-        set_error(&r, "登录失败", err, cap);
+        if (r.status == 401) {
+            /* The generic 401 text ("登录已过期") is wrong at this point: the
+             * token is empty and the server means the credentials. */
+            lr_json *e = r.body ? lr_json_parse(r.body, r.len) : NULL;
+            const char *m = e ? lr_json_obj_string(e, "error", NULL) : NULL;
+
+            if (!m && e) {
+                m = lr_json_obj_string(e, "message", NULL);
+            }
+            if (m) {
+                snprintf(err, cap, "用户名或密码不对：%s", m);
+            } else {
+                snprintf(err, cap, "用户名或密码不对 (HTTP 401)");
+            }
+            lr_json_free(e);
+        } else {
+            set_error(&r, "登录失败", err, cap);
+        }
+        lr_log("api: login sent %s (%lu bytes) -> %s", shown.p,
+               (unsigned long)strlen(body.p), err);
+        lr_buf_free(&shown);
+        lr_buf_free(&body);
         lr_http_free(&r);
         return -1;
     }
+    lr_buf_free(&shown);
+    lr_buf_free(&body);
 
     v = lr_json_parse(r.body, r.len);
     token = v ? lr_json_obj_string(v, "token", NULL) : NULL;

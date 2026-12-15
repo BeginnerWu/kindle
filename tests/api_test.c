@@ -188,8 +188,15 @@ static void *server_main(void *arg)
         path = s->path;
 
         if (strstr(path, "/api/auth/login")) {
-            reply(s, cfd, 200, "application/json",
-                  "{\"token\":\"tok-abc\",\"user\":{\"id\":1}}");
+            if (strstr(s->body, "\"username\":\"bad\"") != NULL) {
+                /* Wrong credentials: 401, but not an expired token, so the
+                 * reader must show the server's own text. */
+                reply(s, cfd, 401, "application/json",
+                      "{\"error\":\"bad password\"}");
+            } else {
+                reply(s, cfd, 200, "application/json",
+                      "{\"token\":\"tok-abc\",\"user\":{\"id\":1}}");
+            }
         } else if (strstr(path, "/api/books?in_bookshelf=1")) {
             reply(s, cfd, 200, "application/json",
                   "[{\"id\":11,\"title\":\"\xe4\xb8\x89\xe4\xbd\x93\","
@@ -273,7 +280,7 @@ int main(void)
     char *content = NULL;
     size_t clen = 0;
 
-    if (start_server(&srv, &th, 10) != 0) {
+    if (start_server(&srv, &th, 11) != 0) {
         printf("api_test: cannot start the local server\n");
         return 1;
     }
@@ -371,6 +378,12 @@ int main(void)
     err[0] = '\0';
     expect(lr_api_toc(&net, 13, &toc, err, sizeof(err)) != 0, "401 fails");
     expect(strstr(err, "登录") != NULL, "401 message mentions login");
+
+    err[0] = '\0';
+    expect(lr_api_login(&net, "bad", "x", err, sizeof(err)) != 0,
+           "wrong password fails");
+    expect(strstr(err, "bad password") != NULL,
+           "wrong password shows the server message");
 
     pthread_join(th, NULL);
 
