@@ -193,6 +193,26 @@ static void *server_main(void *arg)
             const char *b = "{\"ok\":true,\"title\":\"\xe4\xb8\xad\xe6\x96\x87\"}";
 
             reply(cfd, 200, "application/json", b, strlen(b), NULL);
+        } else if (strstr(s->path, "/exposed")) {
+            /* What the real server sends (Node/Express shape): a header that
+             * lists "Content-Length" as a comma-separated value BEFORE the
+             * actual Content-Length field. Reading the first substring match
+             * gave 0 and made every response look empty. */
+            const char *b = "{\"token\":\"tok-abc\"}";
+            char h[512];
+            int hn = snprintf(h, sizeof(h),
+                "HTTP/1.1 200 OK\r\n"
+                "X-Frame-Options: SAMEORIGIN\r\n"
+                "Vary: Origin, Accept-Encoding\r\n"
+                "Access-Control-Expose-Headers: Accept-Ranges,Content-Range,"
+                "Content-Length,Content-Disposition\r\n"
+                "Content-Type: application/json; charset=utf-8\r\n"
+                "Content-Length: %lu\r\n"
+                "Connection: close\r\n\r\n",
+                (unsigned long)strlen(b));
+
+            send_all(cfd, h, (size_t)hn);
+            send_all(cfd, b, strlen(b));
         } else if (strstr(s->path, "/chunked")) {
             reply_chunked(cfd, "data: {\"type\":\"progress\"}\n\n"
                                "data: {\"type\":\"complete\"}\n\n");
@@ -300,7 +320,7 @@ int main(void)
 
     test_url_parse();
 
-    if (start_server(&srv, &th, 8) != 0) {
+    if (start_server(&srv, &th, 9) != 0) {
         printf("http_test: cannot start the local server\n");
         return 1;
     }
@@ -363,6 +383,18 @@ int main(void)
     ok = lr_http_do(&net, "GET", "/big", NULL, NULL, &r, err, sizeof(err)) == 0;
     expect(ok && r.len == 5000, "content-length body");
     if (ok) {
+        lr_http_free(&r);
+    }
+
+    /* The real server lists "Content-Length" inside an exposed-headers header
+     * before the real field. Matching the substring read 0, so the body was
+     * dropped and login reported "200, 0 bytes, no token". */
+    ok = lr_http_do(&net, "GET", "/exposed", NULL, NULL, &r, err,
+                    sizeof(err)) == 0;
+    expect(ok && r.status == 200, "exposed-headers response arrives");
+    if (ok) {
+        expect(r.len > 0 && strstr(r.body, "tok-abc") != NULL,
+               "content-length found past the exposed-headers list");
         lr_http_free(&r);
     }
 

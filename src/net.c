@@ -24,31 +24,6 @@ static int starts_with_ci(const char *s, const char *prefix)
     return 1;
 }
 
-static int find_ci(const char *b, size_t n, const char *needle, size_t *at)
-{
-    size_t k = strlen(needle);
-    size_t i;
-
-    if (k == 0 || n < k) {
-        return 0;
-    }
-    for (i = 0; i + k <= n; i++) {
-        size_t j;
-
-        for (j = 0; j < k; j++) {
-            if (tolower((unsigned char)b[i + j]) !=
-                tolower((unsigned char)needle[j])) {
-                break;
-            }
-        }
-        if (j == k) {
-            *at = i;
-            return 1;
-        }
-    }
-    return 0;
-}
-
 static int find_bytes(const char *b, size_t n, const char *needle, size_t *at)
 {
     size_t k = strlen(needle);
@@ -323,41 +298,82 @@ static int write_all(int fd, const char *p, size_t n)
 
 /* ---- response parsing -------------------------------------------------- */
 
+/* Finds header field `name` (case-insensitive) and returns a pointer to its
+ * value inside [b, b+n), or NULL. A field name only matches at the start of a
+ * header line. That matters in practice: the real server sends
+ *
+ *   Access-Control-Expose-Headers: Accept-Ranges,Content-Range,Content-Length,...
+ *   ...
+ *   Content-Length: 274
+ *
+ * A substring search found "Content-Length" inside that exposed-headers list
+ * (followed by a comma, not a colon), read its value as 0, and every response
+ * on the device looked like a 200 with an empty body. */
+static const char *header_value(const char *b, size_t n, const char *name)
+{
+    size_t nlen = strlen(name);
+    size_t i = 0;
+
+    /* Skip the status line. */
+    while (i < n && b[i] != '\n') {
+        i++;
+    }
+    while (i < n) {
+        size_t start = i + 1;
+        size_t end = start;
+        size_t len;
+        size_t k;
+
+        while (end < n && b[end] != '\n') {
+            end++;
+        }
+        len = end - start;
+        if (len > 0 && b[start + len - 1] == '\r') {
+            len--;
+        }
+        if (len == 0) {
+            break; /* the empty line ends the header block */
+        }
+        if (len > nlen && b[start + nlen] == ':') {
+            for (k = 0; k < nlen; k++) {
+                if (tolower((unsigned char)b[start + k]) !=
+                    tolower((unsigned char)name[k])) {
+                    break;
+                }
+            }
+            if (k == nlen) {
+                size_t v = start + nlen + 1;
+
+                while (v < start + len &&
+                       (b[v] == ' ' || b[v] == '\t')) {
+                    v++;
+                }
+                return b + v;
+            }
+        }
+        i = end;
+    }
+    return NULL;
+}
+
 static long header_long(const char *b, size_t n, const char *name, int *found)
 {
-    size_t at;
+    const char *v = header_value(b, n, name);
 
-    *found = 0;
-    if (!find_ci(b, n, name, &at)) {
-        return 0;
-    }
-    at += strlen(name);
-    if (at < n && b[at] == ':') {
-        at++;
-    }
-    while (at < n && (b[at] == ' ' || b[at] == '\t')) {
-        at++;
-    }
-    *found = 1;
-    return strtol(b + at, NULL, 10);
+    *found = v != NULL;
+    return v ? strtol(v, NULL, 10) : 0;
 }
 
 static int header_has(const char *b, size_t n, const char *name,
                       const char *value)
 {
-    size_t at;
+    const char *v = header_value(b, n, name);
+    size_t vl = strlen(value);
 
-    if (!find_ci(b, n, name, &at)) {
+    if (!v || (size_t)(b + n - v) < vl) {
         return 0;
     }
-    at += strlen(name);
-    if (at < n && b[at] == ':') {
-        at++;
-    }
-    while (at < n && (b[at] == ' ' || b[at] == '\t')) {
-        at++;
-    }
-    return starts_with_ci(b + at, value);
+    return starts_with_ci(v, value);
 }
 
 /* Walks the chunked framing. Returns 1 when the whole body is present. */
