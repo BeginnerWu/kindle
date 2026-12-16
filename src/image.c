@@ -1,0 +1,308 @@
+#include "image.h"
+
+/* Only the formats a book actually ships: JPEG covers, PNG/GIF illustrations
+ * and the odd BMP. HDR, PSD, TGA, PIC and PNM are compiled out; every one of
+ * them would be dead code in the binary. stdio is not needed either, since
+ * bytes always arrive in memory (network response or cache file). */
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_STDIO
+#define STBI_NO_LINEAR
+#define STBI_NO_HDR
+#define STBI_NO_PSD
+#define STBI_NO_TGA
+#define STBI_NO_PNM
+#define STBI_NO_PIC
+#include "stb_image.h"
+
+/* A 512 MB Kindle cannot afford a 40 MP photo: 4 bytes per pixel at decode
+ * time is already 160 MB. Real covers are 200x300 and illustrations a few
+ * megapixels, so anything past this is a mistake, not a page. */
+#define LR_IMAGE_MAX_PIXELS (16LL * 1000LL * 1000LL)
+
+static unsigned char luma(unsigned r, unsigned g, unsigned b)
+{
+    return (unsigned char)((r * 299u + g * 587u + b * 114u + 500u) / 1000u);
+}
+
+/* Box filter downscale: each destination pixel is the mean of the source
+ * rectangle it covers. Area averaging is what keeps a 1000 px illustration
+ * from turning into noise at 960 px, and it is O(source) either way. */
+static unsigned char *resize_plane(const unsigned char *src, int sw, int sh,
+                                   int dw, int dh)
+{
+    unsigned char *dst = lr_xmalloc((size_t)dw * (size_t)dh);
+    int y;
+
+    for (y = 0; y < dh; y++) {
+        int y0 = (int)((long long)y * sh / dh);
+        int y1 = (int)((long long)(y + 1) * sh / dh);
+        int x;
+
+        if (y1 <= y0) {
+            y1 = y0 + 1;
+        }
+        for (x = 0; x < dw; x++) {
+            int x0 = (int)((long long)x * sw / dw);
+            int x1 = (int)((long long)(x + 1) * sw / dw);
+            unsigned long sum = 0;
+            int cnt = 0;
+            int yy;
+            int xx;
+
+            if (x1 <= x0) {
+                x1 = x0 + 1;
+            }
+            for (yy = y0; yy < y1; yy++) {
+                const unsigned char *row = src + (size_t)yy * (size_t)sw;
+
+                for (xx = x0; xx < x1; xx++) {
+                    sum += row[xx];
+                    cnt++;
+                }
+            }
+            dst[(size_t)y * (size_t)dw + x] =
+                (unsigned char)((sum + (unsigned long)cnt / 2) /
+                                (unsigned long)cnt);
+        }
+    }
+    return dst;
+}
+
+int lr_image_decode(const unsigned char *data, size_t len, int max_w,
+                    int max_h, lr_image *out)
+{
+    int w = 0;
+    int h = 0;
+    int n = 0;
+    int req;
+    int dw;
+    int dh;
+    int i;
+    unsigned char *src;
+    unsigned char *px;
+    unsigned char *alpha = NULL;
+    int has_alpha = 0;
+
+    if (!out) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!data || len == 0 || len > 0x7fffffffUL) {
+        return -1;
+    }
+    if (max_w < 8) {
+        max_w = 8;
+    }
+    if (max_h < 8) {
+        max_h = 8;
+    }
+
+    if (!stbi_info_from_memory(data, (int)len, &w, &h, &n)) {
+        lr_log("image: not a known format (%lu bytes)", (unsigned long)len);
+        return -1;
+    }
+    if (w <= 0 || h <= 0) {
+        return -1;
+    }
+    if ((long long)w * (long long)h > LR_IMAGE_MAX_PIXELS) {
+        lr_log("image: refusing %dx%d, too large for the device", w, h);
+        return -1;
+    }
+
+    /* Grey for opaque files, RGBA only when the format actually has an alpha
+     * channel: a JPEG then costs one byte per pixel instead of four. */
+    req = (n == 2 || n == 4) ? 4 : 1;
+    src = stbi_load_from_memory(data, (int)len, &w, &h, &n, req);
+    if (!src) {
+        lr_log("image: decode failed: %s", stbi_failure_reason());
+        return -1;
+    }
+
+    px = lr_xmalloc((size_t)w * (size_t)h);
+    if (req == 4) {
+        alpha = lr_xmalloc((size_t)w * (size_t)h);
+        for (i = 0; i < w * h; i++) {
+            unsigned a = src[(size_t)i * 4 + 3];
+
+            px[i] = luma(src[(size_t)i * 4], src[(size_t)i * 4 + 1],
+                         src[(size_t)i * 4 + 2]);
+            alpha[i] = (unsigned char)a;
+            if (a != 255) {
+                has_alpha = 1;
+            }
+        }
+    } else {
+        memcpy(px, src, (size_t)w * (size_t)h);
+    }
+    stbi_image_free(src);
+
+    if (!has_alpha) {
+        free(alpha);
+        alpha = NULL;
+    }
+
+    dw = w;
+    dh = h;
+    if (w > max_w || h > max_h) {
+        double sx = (double)max_w / (double)w;
+        double sy = (double)max_h / (double)h;
+        double s = sx < sy ? sx : sy;
+
+        dw = (int)((double)w * s + 0.5);
+        dh = (int)((double)h * s + 0.5);
+        if (dw < 1) {
+            dw = 1;
+        }
+        if (dh < 1) {
+            dh = 1;
+        }
+    }
+    if (dw != w || dh != h) {
+        unsigned char *scaled = resize_plane(px, w, h, dw, dh);
+
+        free(px);
+        px = scaled;
+        if (alpha) {
+            unsigned char *sa = resize_plane(alpha, w, h, dw, dh);
+
+            free(alpha);
+            alpha = sa;
+        }
+        w = dw;
+        h = dh;
+    }
+
+    out->w = w;
+    out->h = h;
+    out->px = px;
+    out->alpha = alpha;
+    return 0;
+}
+
+void lr_image_free(lr_image *img)
+{
+    if (!img) {
+        return;
+    }
+    free(img->px);
+    free(img->alpha);
+    memset(img, 0, sizeof(*img));
+}
+
+int lr_image_fit_height(const lr_image *img, int width, int max_h)
+{
+    int h;
+
+    if (!img || !img->px || img->w <= 0 || width <= 0) {
+        return 0;
+    }
+    h = (int)((long long)img->h * width / img->w);
+    if (h < 1) {
+        h = 1;
+    }
+    if (max_h > 0 && h > max_h) {
+        h = max_h;
+    }
+    return h;
+}
+
+void lr_image_draw_fit(lr_canvas *c, const lr_image *img, int x, int y,
+                       int width, int max_h)
+{
+    int dw;
+    int dh;
+    int dx;
+    int row;
+
+    if (!c || !img || !img->px || img->w <= 0 || img->h <= 0) {
+        return;
+    }
+    if (width < 1 || max_h < 1) {
+        return;
+    }
+
+    dw = width;
+    dh = (int)((long long)img->h * width / img->w);
+    if (dh < 1) {
+        dh = 1;
+    }
+    if (dh > max_h) {
+        /* Too tall for the column: shrink both sides so it still fits. */
+        dh = max_h;
+        dw = (int)((long long)img->w * dh / img->h);
+        if (dw > width) {
+            dw = width;
+        }
+        if (dw < 1) {
+            dw = 1;
+        }
+    }
+    dx = x + (width - dw) / 2;
+
+    for (row = 0; row < dh; row++) {
+        int dy = y + row;
+        int sy0 = (int)((long long)row * img->h / dh);
+        int sy1 = (int)((long long)(row + 1) * img->h / dh);
+        unsigned char *dst;
+        int col;
+
+        if (dy < 0 || dy >= c->h) {
+            continue;
+        }
+        if (sy1 <= sy0) {
+            sy1 = sy0 + 1;
+        }
+        dst = c->px + (size_t)dy * (size_t)c->w;
+
+        for (col = 0; col < dw; col++) {
+            int sx0 = (int)((long long)col * img->w / dw);
+            int sx1 = (int)((long long)(col + 1) * img->w / dw);
+            unsigned long sum = 0;
+            unsigned long asum = 0;
+            int cnt = 0;
+            int sx;
+            int sy;
+            int px;
+
+            if (sx1 <= sx0) {
+                sx1 = sx0 + 1;
+            }
+            for (sy = sy0; sy < sy1; sy++) {
+                const unsigned char *srow = img->px + (size_t)sy * (size_t)img->w;
+                const unsigned char *arow =
+                    img->alpha ? img->alpha + (size_t)sy * (size_t)img->w : NULL;
+
+                for (sx = sx0; sx < sx1; sx++) {
+                    sum += srow[sx];
+                    if (arow) {
+                        asum += arow[sx];
+                    }
+                    cnt++;
+                }
+            }
+            px = dx + col;
+            if (px < 0 || px >= c->w) {
+                continue;
+            }
+            if (img->alpha) {
+                unsigned g = (unsigned)((sum + (unsigned long)cnt / 2) /
+                                        (unsigned long)cnt);
+                unsigned a = (unsigned)((asum + (unsigned long)cnt / 2) /
+                                        (unsigned long)cnt);
+
+                if (a == 0) {
+                    continue; /* keep the paper behind a transparent pixel */
+                }
+                if (a >= 255) {
+                    dst[px] = (unsigned char)g;
+                } else {
+                    dst[px] = (unsigned char)((g * a +
+                                               dst[px] * (255u - a)) / 255u);
+                }
+            } else {
+                dst[px] = (unsigned char)((sum + (unsigned long)cnt / 2) /
+                                          (unsigned long)cnt);
+            }
+        }
+    }
+}

@@ -23,6 +23,7 @@ add_executable(lightreader
     src/net.c
     src/json.c
     src/html.c
+    src/image.c
     src/api.c
     src/cache.c
     src/screen.c
@@ -172,6 +173,21 @@ if(LR_BUILD_TESTS)
         -Werror=int-conversion
     )
     add_test(NAME html COMMAND lr_html_test)
+
+    # Covers and illustrations: a hand-built BMP, a downscale that must
+    # average, and junk that must be rejected without leaking.
+    add_executable(lr_image_test tests/image_test.c src/image.c src/util.c)
+    target_include_directories(lr_image_test PRIVATE src)
+    target_link_libraries(lr_image_test PRIVATE m)
+    target_compile_options(lr_image_test PRIVATE
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+        -Werror=implicit-function-declaration
+        -Werror=incompatible-pointer-types
+        -Werror=int-conversion
+    )
+    add_test(NAME image COMMAND lr_image_test)
 
     # The API layer against a canned server: login, shelf, SSE toc, chapter,
     # progress and the 401/404 paths.

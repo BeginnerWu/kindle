@@ -16,9 +16,22 @@
 
 #include "api.h"
 #include "cache.h"
+#include "image.h"
 #include "reader.h"
 #include "screen.h"
+#include "theme.h"
 #include "touch.h"
+
+#define APP_COVERS 16
+
+/* One decoded cover thumbnail. Slots are recycled round-robin; a book whose
+ * cover failed keeps loaded = -1 so the shelf does not ask again on every
+ * repaint (a missing cover is not worth a network round trip per page). */
+typedef struct {
+    int book_id;
+    lr_image img;
+    int loaded; /* 0 free, 1 decoded, -1 failed */
+} cover_slot;
 
 typedef struct {
     lr_config *cfg;
@@ -28,6 +41,11 @@ typedef struct {
     int nbooks;
     int shelf_page;
     int offline; /* working from the on-disk cache; no server round trip */
+    lr_folder *folders;
+    int nfolders;
+    int folder_sel; /* -1 = all books, otherwise a bookshelf folder id */
+    cover_slot covers[APP_COVERS];
+    int cover_next;
     char err[320];
 } app;
 
@@ -72,9 +90,103 @@ static void list_geometry(app *a, int row_h, int *body_top, int *rows,
     }
 }
 
+/* Thumbnails scale with the reading font so a large-face shelf does not look
+ * like a list of stamps; 3:4 is close to the 144x200 covers the server makes. */
+static void shelf_cover_size(const app *a, int *w, int *h)
+{
+    int ch = a->scr.line_h * 9 / 4;
+
+    if (ch < 120) {
+        ch = 120;
+    }
+    if (ch > 240) {
+        ch = 240;
+    }
+    *h = ch;
+    *w = ch * 3 / 4;
+}
+
 static int shelf_row_h(const app *a)
 {
-    return a->scr.line_h + a->scr.line_h / 2;
+    int cw;
+    int ch;
+    int text_h = 3 * a->scr.line_h + a->scr.line_h / 4;
+
+    shelf_cover_size(a, &cw, &ch);
+    (void)cw;
+    return ch + a->scr.line_h / 2 > text_h ? ch + a->scr.line_h / 2
+                                           : text_h;
+}
+
+/* The folder filter keeps original book indices, so opening a row still picks
+ * the right lr_book. folder_sel < 0 shows everything. */
+static int book_visible(const app *a, int i)
+{
+    if (a->folder_sel < 0) {
+        return 1;
+    }
+    return a->books[i].bookshelf_folder_id == a->folder_sel;
+}
+
+static int shelf_count(const app *a)
+{
+    int i;
+    int n = 0;
+
+    for (i = 0; i < a->nbooks; i++) {
+        if (book_visible(a, i)) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static int shelf_index_at(const app *a, int k)
+{
+    int i;
+    int n = 0;
+
+    for (i = 0; i < a->nbooks; i++) {
+        if (!book_visible(a, i)) {
+            continue;
+        }
+        if (n == k) {
+            return i;
+        }
+        n++;
+    }
+    return -1;
+}
+
+static const char *shelf_title(const app *a, char *buf, size_t cap)
+{
+    int i;
+
+    if (a->folder_sel >= 0) {
+        for (i = 0; i < a->nfolders; i++) {
+            if (a->folders[i].id == a->folder_sel) {
+                snprintf(buf, cap, "书架 · %s", a->folders[i].name);
+                return buf;
+            }
+        }
+    }
+    snprintf(buf, cap, "%s", a->offline ? "书架（离线）" : "书架");
+    return buf;
+}
+
+static int next_folder(const app *a, int cur)
+{
+    int i;
+
+    if (a->nfolders <= 0) {
+        return -1;
+    }
+    for (i = 0; i < a->nfolders; i++) {
+        if (a->folders[i].id == cur) {
+            return i + 1 < a->nfolders ? a->folders[i + 1].id : -1;
+        }
+    }
+    return a->folders[0].id;
 }
 
 static int toc_row_h(const app *a)
@@ -102,8 +214,124 @@ static int wait_retry(app *a, int seconds)
 
 /* ---- shelf ------------------------------------------------------------ */
 
+/* Returns the cached thumbnail for a book, decoding it on first use. With
+ * allow_fetch = 0 it never touches the network: the shelf paints at once and
+ * the caller warms the visible covers afterwards, so a slow server delays a
+ * few thumbnails instead of the whole screen. */
+static lr_image *cover_for(app *a, lr_book *b, int allow_fetch)
+{
+    int i;
+    cover_slot *slot = NULL;
+    char path[400];
+    char err[200];
+    char *data = NULL;
+    size_t len = 0;
+    int cw;
+    int ch;
+
+    for (i = 0; i < APP_COVERS; i++) {
+        if (a->covers[i].loaded != 0 && a->covers[i].book_id == b->id) {
+            return a->covers[i].loaded == 1 ? &a->covers[i].img : NULL;
+        }
+    }
+    if (!allow_fetch) {
+        return NULL;
+    }
+    for (i = 0; i < APP_COVERS; i++) {
+        if (a->covers[i].loaded == 0) {
+            slot = &a->covers[i];
+            break;
+        }
+    }
+    if (!slot) {
+        slot = &a->covers[a->cover_next];
+        a->cover_next = (a->cover_next + 1) % APP_COVERS;
+        lr_image_free(&slot->img);
+    }
+    slot->book_id = b->id;
+    slot->loaded = -1; /* failed unless the steps below succeed */
+
+    if (lr_cache_blob_get(b->id, "cover.img", &data, &len) != 0) {
+        /* No cover path means the per-book fallback, which this server
+         * answers with 404; not worth a request. */
+        if (a->offline || !b->cover[0]) {
+            return NULL;
+        }
+        data = NULL;
+    } else {
+        shelf_cover_size(a, &cw, &ch);
+        if (lr_image_decode((unsigned char *)data, len, cw, ch, &slot->img) ==
+            0) {
+            free(data);
+            slot->loaded = 1;
+            return &slot->img;
+        }
+        /* A torn cache file is a miss, not a permanent hole: fall through and
+         * fetch the cover again, which overwrites the bytes. */
+        lr_log("app: cached cover %d did not decode", b->id);
+        free(data);
+        data = NULL;
+        if (a->offline || !b->cover[0]) {
+            return NULL;
+        }
+    }
+
+    lr_api_cover_path(b->id, b->cover, path, sizeof(path));
+    err[0] = '\0';
+    if (lr_api_fetch_binary(&a->net, path, &data, &len, err, sizeof(err)) !=
+        0) {
+        lr_log("app: cover %d failed: %s", b->id, err);
+        return NULL;
+    }
+    if (lr_cache_blob_put(b->id, "cover.img", data, len) != 0) {
+        lr_log("app: could not cache cover %d", b->id);
+    }
+
+    shelf_cover_size(a, &cw, &ch);
+    if (lr_image_decode((unsigned char *)data, len, cw, ch, &slot->img) == 0) {
+        slot->loaded = 1;
+    } else {
+        lr_log("app: cover %d did not decode (%lu bytes)", b->id,
+               (unsigned long)len);
+    }
+    free(data);
+    return slot->loaded == 1 ? &slot->img : NULL;
+}
+
+/* Loads the covers of one shelf page. Returns how many arrived, so the caller
+ * knows whether a repaint is worth it. */
+static int warm_shelf_covers(app *a, int page, int rows)
+{
+    int added = 0;
+    int i;
+
+    for (i = 0; i < rows; i++) {
+        int idx = shelf_index_at(a, page * rows + i);
+        int j;
+        int known = 0;
+
+        if (idx < 0) {
+            break;
+        }
+        for (j = 0; j < APP_COVERS; j++) {
+            if (a->covers[j].loaded != 0 &&
+                a->covers[j].book_id == a->books[idx].id) {
+                known = 1;
+            }
+        }
+        if (known) {
+            continue;
+        }
+        if (cover_for(a, &a->books[idx], 1)) {
+            added++;
+        }
+    }
+    return added;
+}
+
 static void paint_shelf(app *a, int page, int rows)
 {
+    const lr_theme *th = lr_theme_get(a->cfg->theme);
     lr_canvas *c = &a->scr.cv;
     lr_font *f = a->scr.font;
     int mh = a->cfg->margin_h;
@@ -112,56 +340,112 @@ static void paint_shelf(app *a, int page, int rows)
     int ascent = lr_font_ascent(f);
     int descent = lr_font_descent(f);
     int row_h = shelf_row_h(a);
+    int cw;
+    int ch;
     int top;
-    int pages = (a->nbooks + rows - 1) / rows;
+    int total = shelf_count(a);
+    int pages;
     int footer_base = a->scr.fb.h - a->cfg->margin_v - descent;
-    char buf[80];
+    char buf[96];
+    char title[96];
     int i;
 
+    shelf_cover_size(a, &cw, &ch);
+    list_geometry(a, row_h, &top, &rows, NULL);
+    pages = (total + rows - 1) / rows;
     if (pages < 1) {
         pages = 1;
     }
-    list_geometry(a, row_h, &top, &rows, NULL);
 
-    lr_canvas_clear(c, 255);
-    lr_draw_text(c, f, mh, a->cfg->margin_v + ascent,
-                 a->offline ? "书架（离线）" : "书架");
+    lr_canvas_set_ink(c, th->ink);
+    lr_canvas_clear(c, th->paper);
+    lr_draw_fit(c, f, mh, a->cfg->margin_v + ascent, width - 140,
+                shelf_title(a, title, sizeof(title)));
     snprintf(buf, sizeof(buf), "%d / %d", page + 1, pages);
     lr_draw_text_right(c, f, right, a->cfg->margin_v + ascent, buf);
-    lr_canvas_hline(c, mh, top - (a->scr.line_h / 6) - 1, width, 1, 170);
+    lr_canvas_hline(c, mh, top - (a->scr.line_h / 6) - 1, width, 1, th->muted);
 
     for (i = 0; i < rows; i++) {
-        int idx = page * rows + i;
+        int k = page * rows + i;
+        int idx = shelf_index_at(a, k);
         lr_book *b;
+        lr_image *img;
         int rtop;
+        int ctop;
+        int tx;
         int base;
-        int mw;
-        char meta[32];
+        int maxw;
 
-        if (idx >= a->nbooks) {
+        if (idx < 0) {
             break;
         }
         b = &a->books[idx];
         rtop = top + i * row_h;
-        base = rtop + (row_h - ascent - descent) / 2 + ascent;
+        ctop = rtop + (row_h - ch) / 2;
 
-        snprintf(meta, sizeof(meta), "%.0f%%", b->progress_percent);
-        mw = lr_measure(f, meta, 0, strlen(meta));
-        lr_draw_text_right(c, f, right, base, meta);
-        lr_draw_fit(c, f, mh, base, width - mw - 24,
+        lr_canvas_fill_rect(c, mh, ctop, cw, ch, th->panel);
+        img = cover_for(a, b, 0);
+        if (img) {
+            lr_image_draw_fit(c, img, mh, ctop, cw, ch);
+        }
+        /* A thin frame keeps a white cover from bleeding into white paper. */
+        lr_canvas_hline(c, mh, ctop, cw, 1, th->muted);
+        lr_canvas_hline(c, mh, ctop + ch - 1, cw, 1, th->muted);
+        lr_canvas_fill_rect(c, mh, ctop, 1, ch, th->muted);
+        lr_canvas_fill_rect(c, mh + cw - 1, ctop, 1, ch, th->muted);
+
+        tx = mh + cw + a->scr.line_h / 2;
+        maxw = right - tx;
+        if (maxw < a->scr.line_h) {
+            maxw = a->scr.line_h;
+        }
+        base = rtop + (row_h - 3 * a->scr.line_h) / 2 + ascent;
+
+        lr_canvas_set_ink(c, th->ink);
+        lr_draw_fit(c, f, tx, base, maxw,
                     b->title[0] ? b->title : "(no title)");
+        base += a->scr.line_h;
 
-        if (idx + 1 < a->nbooks && i + 1 < rows) {
-            lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, 205);
+        lr_canvas_set_ink(c, th->muted);
+        lr_draw_fit(c, f, tx, base, maxw, b->author[0] ? b->author : " ");
+        base += a->scr.line_h;
+
+        if (b->chapter_title[0]) {
+            snprintf(buf, sizeof(buf), "%.0f%% · %s", b->progress_percent,
+                     b->chapter_title);
+        } else {
+            snprintf(buf, sizeof(buf), "%.0f%%", b->progress_percent);
+        }
+        lr_draw_fit(c, f, tx, base, maxw, buf);
+        lr_canvas_set_ink(c, th->ink);
+
+        if (i + 1 < rows && k + 1 < total) {
+            lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, th->muted);
         }
     }
 
-    snprintf(buf, sizeof(buf), "共 %d 本", a->nbooks);
+    snprintf(buf, sizeof(buf), "共 %d 本", total);
     lr_draw_text(c, f, mh, footer_base, buf);
-    lr_canvas_hline(c, mh, footer_base - ascent - 6, width, 1, 170);
-    lr_draw_fit_right(c, f, right, footer_base, width / 2 + 80,
-                      a->offline ? "点书打开·点此重新联网"
-                                 : "点书打开·左右翻页·点此刷新");
+    lr_canvas_hline(c, mh, footer_base - ascent - 6, width, 1, th->muted);
+    lr_canvas_set_ink(c, th->muted);
+    lr_draw_fit_right(c, f, right, footer_base, width / 2 + 120,
+                      a->offline
+                          ? "点书打开·点此重新联网"
+                          : (a->nfolders > 0
+                                 ? "点书打开·点标题分类·点此刷新"
+                                 : "点书打开·左右翻页·点此刷新"));
+    lr_canvas_set_ink(c, th->ink);
+}
+
+/* Paint, show, then let the covers arrive in a second, partial update. */
+static void shelf_show(app *a, int page, int rows, int full)
+{
+    paint_shelf(a, page, rows);
+    lr_screen_present(&a->scr, full);
+    if (warm_shelf_covers(a, page, rows) > 0) {
+        paint_shelf(a, page, rows);
+        lr_screen_present(&a->scr, 0);
+    }
 }
 
 static int shelf_screen(app *a)
@@ -173,9 +457,11 @@ static int shelf_screen(app *a)
     int pages;
     int page = a->shelf_page;
     int turns = 0;
+    int total;
 
     list_geometry(a, row_h, &top, &rows, &ftop);
-    pages = (a->nbooks + rows - 1) / rows;
+    total = shelf_count(a);
+    pages = (total + rows - 1) / rows;
     if (pages < 1) {
         pages = 1;
     }
@@ -211,8 +497,7 @@ static int shelf_screen(app *a)
         }
     }
 
-    paint_shelf(a, page, rows);
-    lr_screen_present(&a->scr, 1);
+    shelf_show(a, page, rows, 1);
 
     for (;;) {
         lr_touch_ev ev;
@@ -236,12 +521,29 @@ static int shelf_screen(app *a)
                 a->shelf_page = page;
                 return -2;
             }
+            if (ev.y < top) {
+                /* Header: cycle all → folder 1 → folder 2 → all. On a server
+                 * without shelf folders this quietly does nothing. */
+                if (a->nfolders > 0) {
+                    a->folder_sel = next_folder(a, a->folder_sel);
+                    page = 0;
+                    total = shelf_count(a);
+                    pages = (total + rows - 1) / rows;
+                    if (pages < 1) {
+                        pages = 1;
+                    }
+                    shelf_show(a, page, rows, 1);
+                }
+                break;
+            }
             {
                 int row = (ev.y - top) / row_h;
-                int idx = page * rows + row;
+                int idx = -1;
 
-                if (ev.y >= top && row >= 0 && row < rows && idx >= 0 &&
-                    idx < a->nbooks) {
+                if (row >= 0 && row < rows) {
+                    idx = shelf_index_at(a, page * rows + row);
+                }
+                if (idx >= 0) {
                     a->shelf_page = page;
                     return idx;
                 }
@@ -250,15 +552,13 @@ static int shelf_screen(app *a)
         case LR_GESTURE_SWIPE_LEFT:
             if (page + 1 < pages) {
                 page++;
-                paint_shelf(a, page, rows);
-                lr_screen_present(&a->scr, (++turns % 8) == 0);
+                shelf_show(a, page, rows, (++turns % 8) == 0);
             }
             break;
         case LR_GESTURE_SWIPE_RIGHT:
             if (page > 0) {
                 page--;
-                paint_shelf(a, page, rows);
-                lr_screen_present(&a->scr, (++turns % 8) == 0);
+                shelf_show(a, page, rows, (++turns % 8) == 0);
             }
             break;
         case LR_GESTURE_LONG:
@@ -275,6 +575,7 @@ static int shelf_screen(app *a)
 static void paint_toc(app *a, lr_book_session *bs, int current, int page,
                       int rows)
 {
+    const lr_theme *th = lr_theme_get(a->cfg->theme);
     lr_canvas *c = &a->scr.cv;
     lr_font *f = a->scr.font;
     int mh = a->cfg->margin_h;
@@ -294,12 +595,13 @@ static void paint_toc(app *a, lr_book_session *bs, int current, int page,
     }
     list_geometry(a, row_h, &top, &rows, NULL);
 
-    lr_canvas_clear(c, 255);
+    lr_canvas_set_ink(c, th->ink);
+    lr_canvas_clear(c, th->paper);
     snprintf(buf, sizeof(buf), "目录  %d / %d", page + 1, pages);
     lr_draw_fit(c, f, mh, a->cfg->margin_v + ascent,
                 width - lr_measure(f, buf, 0, strlen(buf)) - 24, bs->title);
     lr_draw_text_right(c, f, right, a->cfg->margin_v + ascent, buf);
-    lr_canvas_hline(c, mh, top - (a->scr.line_h / 6) - 1, width, 1, 170);
+    lr_canvas_hline(c, mh, top - (a->scr.line_h / 6) - 1, width, 1, th->muted);
 
     for (i = 0; i < rows; i++) {
         int idx = page * rows + i;
@@ -321,12 +623,12 @@ static void paint_toc(app *a, lr_book_session *bs, int current, int page,
                         ? bs->toc->items[idx].title
                         : "(untitled)");
         if (idx + 1 < bs->toc->count && i + 1 < rows) {
-            lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, 205);
+            lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, th->muted);
         }
     }
 
     lr_draw_text(c, f, mh, footer_base, "点章节打开·左右翻页·长按返回");
-    lr_canvas_hline(c, mh, footer_base - ascent - 6, width, 1, 170);
+    lr_canvas_hline(c, mh, footer_base - ascent - 6, width, 1, th->muted);
 }
 
 /* Returns the chapter the user picked, or -1 to go back to the shelf. */
@@ -409,6 +711,30 @@ static int toc_screen(app *a, lr_book_session *bs, int current)
 
 /* ---- startup ---------------------------------------------------------- */
 
+/* Shelf folders are a filter, not a requirement: a server that answers 404
+ * (or an offline start) simply leaves the shelf unfiltered. */
+static void load_folders(app *a)
+{
+    lr_folder *folders = NULL;
+    int count = 0;
+
+    lr_api_folders_free(a->folders);
+    a->folders = NULL;
+    a->nfolders = 0;
+    a->folder_sel = -1;
+    if (a->offline) {
+        return;
+    }
+    if (lr_api_shelf_folders(&a->net, &folders, &count, a->err,
+                             sizeof(a->err)) != 0) {
+        lr_log("app: shelf folders: %s", a->err);
+        return;
+    }
+    a->folders = folders;
+    a->nfolders = count;
+    lr_log("app: shelf has %d folder(s)", count);
+}
+
 static int load_shelf(app *a)
 {
     lr_screen_message(&a->scr, "正在加载书架", a->cfg->server);
@@ -420,6 +746,7 @@ static int load_shelf(app *a)
     }
     a->shelf_page = 0;
     lr_log("app: shelf has %d books", a->nbooks);
+    load_folders(a);
     return 0;
 }
 
@@ -498,6 +825,7 @@ int lr_app_run(lr_config *cfg)
 
     memset(&a, 0, sizeof(a));
     a.cfg = cfg;
+    a.folder_sel = -1; /* all books, never a folder with id 0 */
 
     rc = lr_screen_open(&a.scr, cfg);
     if (rc != 0) {
@@ -578,6 +906,8 @@ int lr_app_run(lr_config *cfg)
                 }
                 if (lr_cache_shelf_get(&a.books, &a.nbooks) == 0) {
                     a.offline = 1;
+                    a.folder_sel = -1;
+                    a.nfolders = 0;
                     shelf_loaded = 1;
                     lr_log("app: offline; shelf from cache (%d books)",
                            a.nbooks);
@@ -618,6 +948,8 @@ int lr_app_run(lr_config *cfg)
                     lr_log("app: reconnect failed, staying offline");
                     if (lr_cache_shelf_get(&a.books, &a.nbooks) == 0) {
                         a.offline = 1;
+                        a.folder_sel = -1;
+                        a.nfolders = 0;
                         shelf_loaded = 1;
                     }
                 }
@@ -774,6 +1106,14 @@ done:
         lr_canvas_clear(&a.scr.cv, 255);
         lr_screen_present(&a.scr, 1);
     }
+    {
+        int i;
+
+        for (i = 0; i < APP_COVERS; i++) {
+            lr_image_free(&a.covers[i].img);
+        }
+    }
+    lr_api_folders_free(a.folders);
     lr_api_books_free(a.books);
     lr_screen_close(&a.scr);
     return rc;

@@ -133,14 +133,23 @@ int main(void)
         int i;
 
         expect(t != NULL && strcmp(t->id, "light") == 0, "e_ink is light");
-        expect(strcmp(lr_theme_get("apricot")->id, "apricot") == 0,
+        expect(strcmp(lr_theme_get("sepia")->id, "sepia") == 0,
                "known theme kept");
-        expect(strcmp(lr_theme_get("WARM")->id, "warm") == 0,
+        expect(strcmp(lr_theme_get("DARK")->id, "dark") == 0,
                "theme id is case-insensitive");
+        /* Old App ids are mapped, so existing config.ini files keep a mood. */
+        expect(strcmp(lr_theme_get("WARM")->id, "sepia") == 0,
+               "warm maps to sepia");
+        expect(strcmp(lr_theme_get("apricot")->id, "sepia") == 0,
+               "apricot maps to sepia");
+        expect(strcmp(lr_theme_get("night")->id, "dark") == 0,
+               "night maps to dark");
+        expect(strcmp(lr_theme_get("green")->id, "light") == 0,
+               "green maps to light");
         expect(lr_theme_get("no-such-theme") == t, "unknown theme is light");
         expect(lr_theme_get(NULL) == t, "NULL theme is light");
         expect(strcmp(lr_theme_get("")->id, "light") == 0, "empty theme");
-        expect(lr_theme_count() >= 5, "at least the five App themes");
+        expect(lr_theme_count() == 3, "paper, warm paper and night only");
         for (i = 0; i < lr_theme_count(); i++) {
             const lr_theme *cur = lr_theme_at(i);
             const lr_theme *nxt = lr_theme_next(cur->id);
@@ -288,14 +297,14 @@ int main(void)
         cfg.margin_h = 30;
         cfg.margin_v = 30;
         snprintf(cfg.align, sizeof(cfg.align), "%s", "justify");
-        snprintf(cfg.theme, sizeof(cfg.theme), "%s", "green");
+        snprintf(cfg.theme, sizeof(cfg.theme), "%s", "dark");
         expect(lr_config_save_reader(path, &cfg) == 0,
                "save into ini without [reader]");
         expect(lr_config_load(&cfg, path) == 0, "reload without [reader]");
         expect(cfg.font_size == 52, "missing section got font_size");
         expect(cfg.margin_h == 30 && cfg.margin_v == 30,
                "missing section got margins");
-        expect(strcmp(cfg.theme, "green") == 0,
+        expect(strcmp(cfg.theme, "dark") == 0,
                "missing section got theme");
         expect(strcmp(cfg.server, "http://bare.test") == 0,
                "bare ini kept server");

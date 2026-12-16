@@ -74,6 +74,96 @@ static int tag_is(const char *name, size_t n, const char *want)
     return 1;
 }
 
+static int ci_eq(const char *a, const char *b, size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Replaces "&amp;" with "&": src attributes of comic servers are full of
+ * query strings that the publisher escaped once too often. */
+static void unescape_amp(char *s)
+{
+    char *dst = s;
+    const char *p = s;
+
+    while (*p) {
+        if (strncmp(p, "&amp;", 5) == 0) {
+            *dst++ = '&';
+            p += 5;
+        } else {
+            *dst++ = *p++;
+        }
+    }
+    *dst = '\0';
+}
+
+/* Copies the value of name="..." from the tag [start, end) (end is the '>'
+ * itself). Unquoted values are accepted, and the scan never runs past the
+ * tag, so a missing '>' cannot leak into the next paragraph. */
+static int attr_value(const char *tag, size_t start, size_t end,
+                      const char *name, char *out, size_t cap)
+{
+    size_t nlen = strlen(name);
+    size_t i = start;
+    size_t n = 0;
+
+    if (cap == 0) {
+        return -1;
+    }
+    out[0] = '\0';
+    while (i < end) {
+        size_t j;
+
+        if (!isalnum((unsigned char)tag[i]) && tag[i] != '_' && tag[i] != '-') {
+            i++;
+            continue;
+        }
+        j = i;
+        while (j < end && (isalnum((unsigned char)tag[j]) || tag[j] == '_' ||
+                           tag[j] == '-' || tag[j] == ':')) {
+            j++;
+        }
+        if (j - i == nlen && ci_eq(tag + i, name, nlen)) {
+            size_t k = j;
+
+            while (k < end && isspace((unsigned char)tag[k])) {
+                k++;
+            }
+            if (k >= end || tag[k] != '=') {
+                i = j;
+                continue;
+            }
+            k++;
+            while (k < end && isspace((unsigned char)tag[k])) {
+                k++;
+            }
+            if (k < end && (tag[k] == '"' || tag[k] == '\'')) {
+                char q = tag[k++];
+
+                while (k < end && tag[k] != q && n + 1 < cap) {
+                    out[n++] = tag[k++];
+                }
+            } else {
+                while (k < end && !isspace((unsigned char)tag[k]) &&
+                       n + 1 < cap) {
+                    out[n++] = tag[k++];
+                }
+            }
+            out[n] = '\0';
+            return n > 0 ? 0 : -1;
+        }
+        i = j;
+    }
+    return -1;
+}
+
 static int is_block(const char *name, size_t n)
 {
     static const char *const blocks[] = {
@@ -361,7 +451,26 @@ char *lr_html_to_text(const char *src, size_t len, size_t *out_len)
             }
             if (!closing && (tag_is(name, nlen, "img") ||
                              tag_is(name, nlen, "image"))) {
+                char img_src[LR_IMG_SRC];
+
+                /* Lazy-loading publishers park the real path in data-src. */
+                if (attr_value(src, start, i, "src", img_src,
+                               sizeof(img_src)) != 0) {
+                    (void)attr_value(src, start, i, "data-src", img_src,
+                                     sizeof(img_src));
+                }
+                unescape_amp(img_src);
                 c.images++;
+                /* data: URIs are a whole image inside the tag; the reader
+                 * cannot fetch them and they would blow up the layout, so
+                 * they become a plain (invisible) gap. */
+                if (img_src[0] && strncmp(img_src, "data:", 5) != 0) {
+                    put_nl(&c);
+                    lr_buf_addc(&c.out, LR_IMG_MARK);
+                    lr_buf_adds(&c.out, img_src);
+                    lr_buf_addc(&c.out, LR_IMG_END);
+                    put_nl(&c);
+                }
                 continue;
             }
             if (tag_is(name, nlen, "br") || tag_is(name, nlen, "hr")) {
@@ -430,7 +539,7 @@ char *lr_html_to_text(const char *src, size_t len, size_t *out_len)
     }
 
     if (c.images) {
-        lr_log("html: dropped %d image tag(s)", c.images);
+        lr_log("html: kept %d image marker(s)", c.images);
     }
     if (c.out.len == 0) {
         lr_buf_free(&c.out);

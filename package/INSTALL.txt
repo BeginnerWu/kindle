@@ -1,26 +1,62 @@
-lightreader 0.5.0 - P2 reading menu, themes, typography settings and bookmarks (KUAL)
-=======================================================================================
+lightreader 0.6.0 - P2 covers, chapter illustrations, status bar and shelf folders (KUAL)
+=========================================================================================
 
 Target: Kindle Paperwhite 3 (KPW3, 7th gen), armel, firmware 5.16.2.1.1
 Requires: jailbreak + KUAL. Nothing here touches the system partition.
 
-0.5.0 reads from the LightReading server (login, shelf, SSE table of contents,
-chapter HTML, progress sync, bookmarks) and caches the shelf, TOC, chapters,
-progress and bookmarks under /mnt/us/lightreader/cache/ so already-fetched
-books can be read with no network. 0.4.1 fixed progress units/throttle;
-0.3.0 connected the network path; 0.2.0 was the local text kernel.
+0.6.0 reads from the LightReading server (login, shelf, SSE table of contents,
+chapter HTML, progress sync, bookmarks, covers and illustrations) and caches
+the shelf, TOC, chapters, progress, bookmarks and image bytes under
+/mnt/us/lightreader/cache/ so already-fetched books can be read with no
+network. 0.5.0 added the reading menu, themes, typography and bookmarks;
+0.4.1 fixed progress units/throttle; 0.3.0 connected the network path; 0.2.0
+was the local text kernel.
+
+New in 0.6.0:
+- Covers: the shelf draws a 3:4 thumbnail (96x120 at the default 40 px face,
+  growing with the reading font) next to each book. The list paints first and
+  the covers arrive in a second, partial update, so a slow server delays a few
+  thumbnails instead of the whole screen. The cover path is the book's "cover"
+  field (/images/cover_144.jpg) fetched with the token; raw bytes are cached in
+  cache/books/<id>/cover.img and shown offline. A cover that fails is not
+  retried on every repaint.
+- Chapter illustrations: <img> becomes a marker in the chapter text and is
+  paginated onto a page of its own; it is scaled to the column width, centred
+  vertically, and a transparent PNG blends with the theme paper instead of
+  getting a white box. Paths match the App: "/" absolute passes through, a
+  relative path goes through /api/books/{id}/image?path=<urlencoded>, and
+  http(s):// links are skipped (the client only reaches one server). Raw bytes
+  are cached in cache/books/<id>/img_<hash>.bin.
+- Image decoding uses a vendored stb_image (JPEG/PNG/GIF/BMP only, 8bpp grey
+  plus optional alpha, area-averaged downscale). Images above 16 megapixels
+  are refused so one bad file cannot exhaust the 512 MB of RAM.
+- Reader footer now shows "全书 N% · 本章 M%" (whole book and chapter
+  percentages) and shortens the right-hand hint when a large font leaves no
+  room for it.
+- Shelf folders: when GET /api/books/bookshelf/folders returns data, tapping
+  the shelf title cycles all -> folder 1 -> ... -> all and filters by
+  bookshelf_folder_id. A server without that endpoint silently keeps "all".
+  The shelf and TOC now use the current theme's paper/ink colours.
+- Deferred: library search and folder management (an e-ink Kindle has no
+  keyboard and no Chinese IME) and a cover-wall layout (the shelf is a list
+  with thumbnails).
+
+Known deferred: P1.2 offline cache still awaits an on-device retest (it was
+not possible to toggle Wi-Fi on the Kindle during this round).
 
 New in 0.5.0:
 - Reading menu: tap the middle 20% of the page in the reader to open a 2x3
   menu (TOC, Add bookmark, Bookmarks, Typography, Theme, Close). Tapping
   outside the menu or a long press closes it. A long press in the menu, the
   settings page or the bookmark page always returns to the reading page.
-- Themes: 13 paper/ink palettes (light, dark, warm, apricot, sepia, green,
-  mint, blue, pink, gray, night, slate, coffee). The menu "Theme" cell
-  cycles through them immediately and writes the normalized id back to
-  config.ini [reader] theme. Old values e_ink/paper are read as light;
-  unknown values fall back to light. The shelf/TOC always use plain ink on
-  paper so dark themes never leak white text outside the reader.
+- Themes: only three palettes survive, because an e-ink panel spends power on
+  refreshes rather than on the colour under the pixels: light (plain paper),
+  sepia (warm paper) and dark (night). The menu "Theme" cell cycles through
+  them immediately and writes the normalized id back to config.ini [reader]
+  theme. Old App ids still load: warm/apricot -> sepia, night/slate/coffee ->
+  dark, other light tints plus e_ink/paper -> light; unknown values fall back
+  to light. The shelf/TOC always use plain ink on paper so dark themes never
+  leak white text outside the reader.
 - Typography settings: a 6-row page adjusts font size (+/-4 px, 24..72),
   line height (+/-0.05), left/right margin (+/-4 px), top/bottom margin
   (+/-4 px), alignment (left/justify) and theme. Every change reflows at the
@@ -119,8 +155,8 @@ larger text, down for smaller (4 px a step, 24..72), or use the Typography
 page in the reading menu. The value is written back to config.ini, comments
 included, so it survives a restart. The same page also adjusts line height,
 left/right and top/bottom margins, alignment and theme; valid theme names are
-light, dark, warm, apricot, sepia, green, mint, blue, pink, gray, night,
-slate and coffee (older e_ink/paper are read as light).
+light, sepia and dark (old ids such as warm, e_ink, night are mapped onto the
+nearest of the three when read).
 
 A stock Kindle does not reliably expose its Chinese face to a third-party app:
 the scan sees Amazon Ember, Bookerly and friends, and earlier builds gave up

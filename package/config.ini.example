@@ -29,8 +29,10 @@ margin_h = 56
 margin_v = 52
 ; left | justify
 align = justify
-; light | dark | warm | apricot | sepia | green | mint | blue | pink | gray |
-; night | slate | coffee (older values e_ink/paper are read as light)
+; E-ink spends power on refreshes, not on the palette, so only three useful
+; themes are kept: light | sepia | dark. Old App ids still load
+; (warm/apricot -> sepia, night/slate/coffee -> dark, other tints -> light;
+; e_ink/paper -> light).
 theme = light
 ; pages between full (GC16) refreshes; 0 disables
 full_refresh_every = 8

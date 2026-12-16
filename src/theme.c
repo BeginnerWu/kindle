@@ -3,25 +3,17 @@
 #include <ctype.h>
 
 /*
- * Grayscale equivalents of the App's ReaderThemes. Paper and ink are the
- * palette's bg/fg converted to luminance; the dark themes get a slightly
- * brighter ink than a strict conversion so they stay readable on e-ink.
- * Order is the tap-through order: light and dark first, then the paper tones.
+ * A deliberately small palette for an e-ink panel: power is spent on
+ * refreshes, not on the colour under the pixels, and a white paper background
+ * needs no frontlight in daylight. So the tap-through list keeps one plain
+ * paper, one warm paper and one night palette - enough for day, glare and
+ * dark rooms without the eleven near-identical tints the App carries.
+ * Removed App ids still load, mapped to the nearest surviving palette.
  */
 static const lr_theme THEMES[] = {
     {"light",   "简白",   249,  31, 170, 255, 0},
-    {"dark",    "夜间",    18, 190, 100,  32, 1},
-    {"warm",    "米黄",   247,  56, 165, 235, 0},
-    {"apricot", "浅杏",   236,  54, 158, 220, 0},
     {"sepia",   "羊皮纸", 234,  64, 150, 222, 0},
-    {"green",   "护眼绿", 226,  48, 140, 214, 0},
-    {"mint",    "青瓷",   232,  47, 145, 218, 0},
-    {"blue",    "晴空蓝", 238,  40, 150, 224, 0},
-    {"pink",    "樱粉",   239,  46, 155, 224, 0},
-    {"gray",    "素灰",   232,  48, 148, 219, 0},
-    {"night",   "纯黑",     0, 150,  75,  17, 1},
-    {"slate",   "深蓝灰",  36, 205, 110,  24, 1},
-    {"coffee",  "深咖啡",  34, 178, 100,  25, 1},
+    {"dark",    "夜间",    18, 190, 100,  32, 1},
 };
 
 static int same_id(const char *a, const char *b)
@@ -66,6 +58,15 @@ const lr_theme *lr_theme_get(const char *id)
     if (id && id[0]) {
         if (same_id(id, "e_ink") || same_id(id, "paper")) {
             return &THEMES[0];
+        }
+        /* The 0.5.0 palette was trimmed to three entries. Keep older configs
+         * readable instead of silently dropping them to plain white. */
+        if (same_id(id, "warm") || same_id(id, "apricot")) {
+            return &THEMES[1];
+        }
+        if (same_id(id, "night") || same_id(id, "slate") ||
+            same_id(id, "coffee")) {
+            return &THEMES[2];
         }
         for (i = 0; i < n; i++) {
             if (same_id(id, THEMES[i].id)) {

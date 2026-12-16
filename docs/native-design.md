@@ -1,6 +1,6 @@
 # 轻阅读 Kindle 原生版 · 技术设计
 
-版本：v0.5.0（2026-12-15）
+版本：v0.6.0（2026-12-16）
 路线：**从零写原生阅读器（C/C++）**
 设备假设：**Kindle Paperwhite 3（KPW3，第 7 代，2015）**，固件 **5.16.2.1.1**
 服务端：**不能改**，只适配现有 HTTP API
@@ -9,7 +9,7 @@
 
 ---
 
-## 0. 实现状态与偏差（2026-12-15 更新）
+## 0. 实现状态与偏差（2026-12-16 更新）
 
 P0 已在真机（KPW3 / 5.16.2.1.1）验证通过：framebuffer 为 `1072x1448, 8bpp, line_length=1088, mxc_epdc_fb`，
 触摸为 `/dev/input/event1`（`cyttsp4_mt`，坐标范围与屏幕一致，无需变换）。
@@ -56,9 +56,12 @@ books/<id>/ch<index>.html     服务端原文，逐字节保存
 v0.5.0（P2 首批：阅读菜单 / 主题 / 排版设置 / 书签）：
 - 阅读页点横向中间 20% 打开 2×3 菜单（目录、添加书签、书签列表、排版设置、主题、关闭），
   点菜单外区域或长按关闭；长按在菜单/设置/书签页一律返回阅读页。
-- 主题表 `src/theme.c` 共 13 项：`light/dark/warm/apricot/sepia/green/mint/blue/pink/gray/night/slate/coffee`，
-  `e_ink`/`paper` 别名映射到 `light`，未知值回退 `light`；每项映射 `paper/ink/panel/line` 四个 8bpp 灰度值，
-  画布 `lr_canvas_set_ink()` 控制字形混合，`lr_canvas_clear()` 填纸色。
+- 主题表 `src/theme.c` 只保留 3 项：`light`（简白）、`sepia`（羊皮纸）、`dark`（夜间）。
+  墨水屏的电量花在刷新上而不是底色上，浅色纸底在日光下不需要前光，因此不再保留十几种
+  近似色；旧 App id 会映射到最接近的一套（`warm`/`apricot` → `sepia`，
+  `night`/`slate`/`coffee` → `dark`，其余浅色与 `e_ink`/`paper` → `light`），未知值回退 `light`。
+  每项映射 `paper/ink/panel/line` 四个 8bpp 灰度值，画布 `lr_canvas_set_ink()` 控制字形混合，
+  `lr_canvas_clear()` 填纸色。
 - 排版设置页 6 行（字号 ±4、行距 ±0.05、左右边距 ±4、上下边距 ±4、对齐 left/justify、主题）；
   修改即时重排并保留当前段落锚点，6 个键写回 `config.ini [reader]`，保留注释与其他 section/键，
   先写 `.tmp` 再覆盖；加载与保存都会规范化 `theme` 和 `align`。
@@ -66,11 +69,34 @@ v0.5.0（P2 首批：阅读菜单 / 主题 / 排版设置 / 书签）：
   的 UTF-8 安全前 100 字符为 `text_preview`、前 30 字符为 `anchor_text`，`chapter_percent` 一位小数。
   列表缓存到 `cache/books/<id>/bookmarks.json`（空列表 `[]` 也算命中）；联网失败/离线回退缓存并提示，
   离线添加/删除明确拒绝。书签跳转按 `chapter_index + chapter_percent/100` 直达。
-- 书架响应与缓存新增 `cover` 字段（P2 封面/图片渲染尚未接入）。
+- 书架响应与缓存新增 `cover` 字段。
+
+v0.6.0（P2 第二批：封面 / 章节插图 / 状态栏 / 文件夹筛选）：
+- 图像层 `src/image.c` 用 vendored `stb_image.h`（v2.34）解码 JPEG/PNG/GIF/BMP，编译时关掉
+  stdio/HDR/PSD/TGA/PNM/PIC，只留书里会出现的格式；解码结果统一成 8bpp 灰度（`r*299+g*587+b*114`），
+  带 alpha 的格式额外保留一个 alpha 平面，无透明像素时丢掉 alpha。`16 MP` 以上的图直接拒绝，
+  避免一张 40 MP 的图把 512 MB 内存吃光。
+- 缩放是面积平均（box filter），只在原图比目标大时缩，不放大；绘制时按列宽等比缩放到目标矩形，
+  透明像素与已经在画布上的纸色混合，所以 sepia/night 下的透明 PNG 不会出现白框。
+- 章节模型：`src/html.c` 把 `<img>`/`<image>` 输出成独占一行的标记 `\x01src\x02`（`LR_IMG_MARK`/
+  `LR_IMG_END`），`<img>` 优先 `src`、回退 `data-src`，`data:` URI 直接丢弃；`src/text.c` 让标记行
+  不可断行，`paginate()` 让图片独占一页（前后强制分页），标记后的换行不产生空行。
+- 图片地址对齐 App 的 `chapterImageUrl()`：`/` 开头直接用；相对路径去掉 `./` 后走
+  `/api/books/{id}/image?path=<urlencode>`；`http(s)://` 外链跳过（客户端只连一个服务器）。
+- 阅读页按需下载/解码，按标记在文本里的字节偏移缓存 `rimage`（改字号重排不会重复下载/解码）；
+  原始压缩字节存 `cache/books/<id>/img_<fnv32>.bin`，离线时只能看已缓存的图，
+  否则画「图片未缓存 / 图片无法显示」。
+- 封面用书籍的 `cover` 字段（`/images/cover_144.jpg`），拼 `token=` 查询参数走
+  `lr_api_fetch_binary()`（同一个函数也用于章节图片）；没有 `cover` 时不请求站内回退路径
+  （该服务器对 `/api/books/{id}/cover` 返回 404）。封面字节存 `cache/books/<id>/cover.img`。
+- 书架：每本书 96×120 起、随字号放大的 3:4 缩略图，内存里 16 个槽位轮换；先画列表再补封面
+  （第二遍局部刷新），下载/解码失败的封面记住失败，不会每次重绘都重试。
+- 书架分类：`GET /api/books/bookshelf/folders` 有数据时，点书架标题循环「全部 → 文件夹 1 → … → 全部」，
+  按 `bookshelf_folder_id` 过滤；接口不存在或离线时静默退化为「全部」。书架/目录改用当前主题配色。
+- 阅读页页脚改为「全书 N% · 本章 M%」，字号变大放不下时依次缩短右侧提示。
 
 HTTP 是自写的 socket 客户端（`src/net.c`），只支持 `http://`：Kindle 固件里没有可链接的
-TLS 库，`https://` 会在日志与屏幕上明确报错，等 P2 再考虑移植 mbedTLS。章节里的图片暂时
-丢弃（`src/html.c` 只保留文字），图片排版仍属 P3。
+TLS 库，`https://` 会在日志与屏幕上明确报错，等 P2 再考虑移植 mbedTLS。
 
 实际实现与下文设计有几处**有意偏差**，以本文档其余章节为准时要先替换成这些结论：
 
@@ -78,6 +104,7 @@ TLS 库，`https://` 会在日志与屏幕上明确报错，等 P2 再考虑移�
 | --- | --- | --- |
 | FBInk 负责刷新 | 直接 `/dev/fb0` + `MXCFB_SEND_UPDATE`（`src/fb.c`） | 少一个 GPLv3 依赖；PW3 的 ioctl 结构已确认可用 |
 | FreeType 光栅化 | `stb_truetype.h` 单头文件（`src/font.c`） | 不需要交叉编译第三方库，CJK 在 28–34px 下质量够用 |
+| libjpeg/libpng 解封面 | `stb_image.h` 单头文件（`src/image.c`） | 同样不引入 `.so`；只需 JPEG/PNG/GIF/BMP |
 | 运行期依赖 `.so`（freetype/curl/sqlite） | **单文件静态依赖仅 libc + libm** | `readelf` 只需校验 soft-float，无 `LD_LIBRARY_PATH` 问题 |
 | Gumbo 解析 HTML | 自写 HTML 子集解析（P1.1，`src/html.c`） | 服务端 HTML 由其自身生成，标签集可控 |
 | SQLite 存进度 | 先 JSON/ini 落盘（`/mnt/us/lightreader/state.*`） | 单机单用户，不需要数据库 |
@@ -476,9 +503,10 @@ int api_pdf(int book_id, const char *dest);      // Range 续传
 
 ### 4.9 存储
 
-> 实现现状（v0.5.0）：尚未引入 SQLite。实际落盘为 `cache/` 下的 JSON 与原始 HTML
-> （布局见第 0 节），`state.db` 尚未创建；下表与 SQLite 表结构保留为 P2 后续批次的设计目标。
-> 书签列表缓存位于 `cache/books/<id>/bookmarks.json`。
+> 实现现状（v0.6.0）：尚未引入 SQLite。实际落盘为 `cache/` 下的 JSON、原始 HTML 与图片字节
+> （布局见第 0 节），`state.db` 尚未创建；下表与 SQLite 表结构保留为后续设计目标。
+> 书签列表缓存位于 `cache/books/<id>/bookmarks.json`，封面与插图分别是
+> `cache/books/<id>/cover.img` 和 `cache/books/<id>/img_<fnv32>.bin`。
 
 根目录：`/mnt/us/lightreader/`
 
@@ -486,10 +514,13 @@ int api_pdf(int book_id, const char *dest);      // Range 续传
 config.ini
 state.db            SQLite：token、设置、进度队列、书签
 cache/
-  covers/<book_id>.raw
-  chapters/<book_id>/<idx>.html
-  images/<book_id>/<hash>.raw
-  pdf/<book_id>.pdf
+  shelf.json
+  books/<id>/toc.json
+  books/<id>/progress.json
+  books/<id>/bookmarks.json
+  books/<id>/ch<idx>.html
+  books/<id>/cover.img          原始 JPEG/PNG 字节
+  books/<id>/img_<fnv32>.bin    章节插图的原始字节
 fonts/
 logs/
 ```
@@ -848,20 +879,20 @@ result: ok
 
 ## 附录 B：章节 HTML 解析清单
 
-- [ ] `<p>` / `<div>` 段落
-- [ ] `<br>` 换行
-- [ ] `<h1>`–`<h6>` 标题
-- [ ] `<b>/<strong>` 粗体
+- [x] `<p>` / `<div>` 段落（块级标签统一转换行）
+- [x] `<br>` 换行
+- [x] `<h1>`–`<h6>` 标题（按块级处理，暂不加粗/放大）
+- [ ] `<b>/<strong>` 粗体（不做字形合成，保留原字重）
 - [ ] `<i>/<em>` 斜体
 - [ ] `<u>` 下划线
-- [ ] `<blockquote>` 缩进
-- [ ] `<ul>/<ol>/<li>` 列表
-- [ ] `<hr>` 分隔线
-- [ ] `<img src>` 图片（含相对路径）
+- [ ] `<blockquote>` 缩进（只当作块级换行）
+- [ ] `<ul>/<ol>/<li>` 列表（只当作块级换行，不画项目符号）
+- [ ] `<hr>` 分隔线（只当作换行）
+- [x] `<img src>` 图片（含相对路径；`data-src` 回退、`data:` 丢弃、外链跳过）
 - [ ] `style="text-align/text-indent/font-size/font-weight"`
-- [ ] HTML 实体
-- [ ] 非法/未知标签降级
-- [ ] 超长章节分段加载
+- [x] HTML 实体
+- [x] 非法/未知标签降级
+- [ ] 超长章节分段加载（当前整章一次拉取与分页）
 
 ## 附录 C：开机直达（P4）思路
 

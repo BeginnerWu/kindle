@@ -7,6 +7,8 @@
  *   books/<id>/toc.json        table of contents (same shape as our JSON)
  *   books/<id>/progress.json   last position known on this device
  *   books/<id>/ch<index>.html  chapter bytes exactly as the server sent them
+ *   books/<id>/cover.img       cover bytes, so the shelf works offline
+ *   books/<id>/img_<hash>.bin  chapter illustrations, same idea
  *   shelf.json                 last bookshelf listing
  *
  * Every get returns 0 on a hit and -1 on a miss (missing or unreadable file).
@@ -37,5 +39,13 @@ int lr_cache_progress_put(int book_id, const lr_progress *p);
  * (out = NULL, count = 0); a missing/corrupt file is a miss. */
 int lr_cache_bookmarks_get(int book_id, lr_bookmark **out, int *count);
 int lr_cache_bookmarks_put(int book_id, const lr_bookmark *bms, int count);
+
+/* Raw bytes of an image already downloaded for a book: covers ("cover.img")
+ * and chapter illustrations ("img_<hash>.bin"). The data is the original
+ * compressed file, so a format the reader learns to decode later still works
+ * from the same cache. A miss (missing, empty) returns -1. */
+int lr_cache_blob_get(int book_id, const char *name, char **data, size_t *len);
+int lr_cache_blob_put(int book_id, const char *name, const void *data,
+                      size_t len);
 
 #endif /* LR_CACHE_H */

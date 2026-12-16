@@ -264,6 +264,32 @@ int main(void)
         expect(got.items == NULL && got.count == 0, "corrupt toc leaves empty");
     }
 
+    /* Binary blobs keep their bytes exactly (a cover is not JSON). */
+    {
+        static const unsigned char raw[] = {0x00, 0xFF, 0x10, 0x7F, 0x80, 0x01};
+        char *data = NULL;
+        size_t len = 0;
+
+        expect(lr_cache_blob_put(7, "cover.img", raw, sizeof(raw)) == 0,
+               "blob put");
+        expect(lr_cache_blob_get(7, "cover.img", &data, &len) == 0,
+               "blob hit");
+        expect(len == sizeof(raw) && data &&
+                   memcmp(data, raw, sizeof(raw)) == 0,
+               "blob bytes round trip");
+        free(data);
+        data = NULL;
+
+        expect(lr_cache_blob_get(7, "../escape", &data, &len) == -1,
+               "blob rejects ..");
+        expect(lr_cache_blob_get(7, "a/b", &data, &len) == -1,
+               "blob rejects slashes");
+        expect(lr_cache_blob_get(8, "cover.img", &data, &len) == -1,
+               "blob is per book");
+        expect(lr_cache_blob_put(7, "empty.bin", raw, 0) == -1,
+               "empty blob rejected");
+    }
+
     if (g_fail) {
         printf("cache_test: %d failure(s)\n", g_fail);
         return 1;

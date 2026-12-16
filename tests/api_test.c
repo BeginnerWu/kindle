@@ -69,6 +69,22 @@ static void reply(fake *s, int fd, int status, const char *ctype,
     (void)s;
 }
 
+static void reply_bin(int fd, int status, const char *ctype, const void *body,
+                      size_t len)
+{
+    char head[256];
+    int n = snprintf(head, sizeof(head),
+                     "HTTP/1.1 %d X\r\nContent-Type: %s\r\n"
+                     "Content-Length: %lu\r\nConnection: close\r\n\r\n",
+                     status, ctype ? ctype : "application/octet-stream",
+                     (unsigned long)len);
+
+    send_all(fd, head, (size_t)n);
+    if (len) {
+        send_all(fd, body, len);
+    }
+}
+
 static void read_request(fake *s, int fd)
 {
     char buf[16384];
@@ -204,8 +220,20 @@ static void *server_main(void *arg)
                   "\"chapter_index\":2,\"chapter_title\":\"\xe7\xac\xac\xe4\xba\x8c"
                   "\xe7\xab\xa0\",\"progress_percent\":12.5,"
                   "\"cover\":\"/images/cover_11.jpg\","
-                  "\"in_bookshelf\":1,\"mtime\":1700000000},"
+                  "\"in_bookshelf\":1,\"bookshelf_folder_id\":3,"
+                  "\"mtime\":1700000000},"
                   "{\"id\":12,\"title\":\"Empty\",\"in_bookshelf\":0}]");
+        } else if (strstr(path, "/api/books/bookshelf/folders")) {
+            reply(s, cfd, 200, "application/json",
+                  "[{\"id\":3,\"name\":\"\xe5\xb0\x8f\xe8\xaf\xb4\","
+                  "\"book_count\":1},"
+                  "{\"id\":4,\"name\":\"Tech\"}]");
+        } else if (strstr(path, "/images/cover_11.jpg")) {
+            /* Bytes that are not valid UTF-8: the body must be handed over
+             * untouched, never treated as text. */
+            static const unsigned char jpg[] = {0xFF, 0xD8, 0xFF, 0xD9,
+                                                0x00, 0x80, 0x01};
+            reply_bin(cfd, 200, "image/jpeg", jpg, sizeof(jpg));
         } else if (strstr(path, "/api/books/11/toc")) {
             reply_toc_chunked(cfd);
         } else if (strstr(path, "/api/books/12/toc")) {
@@ -330,7 +358,7 @@ int main(void)
     char *content = NULL;
     size_t clen = 0;
 
-    if (start_server(&srv, &th, 19) != 0) {
+    if (start_server(&srv, &th, 21) != 0) {
         printf("api_test: cannot start the local server\n");
         return 1;
     }
@@ -362,6 +390,7 @@ int main(void)
                "shelf cover");
         expect(books[1].cover[0] == '\0', "missing cover is empty");
         expect(books[0].in_bookshelf == 1, "shelf flag");
+        expect(books[0].bookshelf_folder_id == 3, "shelf folder id");
         expect(books[0].mtime == 1700000000L, "mtime");
         expect(books[1].id == 12 && !books[1].in_bookshelf, "second book");
     }
@@ -540,6 +569,54 @@ int main(void)
                "delete missing fails");
         expect(strstr(err, "not found") != NULL,
                "delete error shows server message");
+    }
+
+    /* ---- folders, covers: the shelf's extra data --------------------- */
+    {
+        lr_folder *folders = NULL;
+        int nf = -1;
+        char *data = NULL;
+        size_t dlen = 0;
+
+        err[0] = '\0';
+        expect(lr_api_shelf_folders(&net, &folders, &nf, err, sizeof(err)) ==
+                   0,
+               "shelf folders");
+        expect(nf == 2 && folders != NULL, "two folders");
+        if (nf == 2 && folders) {
+            expect(folders[0].id == 3, "folder id");
+            expect(strcmp(folders[0].name, "小说") == 0, "folder name utf8");
+            expect(folders[0].count == 1, "folder book_count");
+            expect(folders[1].id == 4 && folders[1].count == 0,
+                   "missing book_count is 0");
+        }
+        lr_api_folders_free(folders);
+
+        err[0] = '\0';
+        expect(lr_api_fetch_binary(&net, "/images/cover_11.jpg", &data, &dlen,
+                                   err, sizeof(err)) == 0,
+               "cover download");
+        expect(dlen == 7 && data != NULL, "cover length");
+        if (dlen == 7 && data) {
+            const unsigned char *p = (const unsigned char *)data;
+
+            expect(p[0] == 0xFF && p[3] == 0xD9 && p[5] == 0x80,
+                   "cover bytes are untouched");
+        }
+        expect(strstr(srv.path, "token=tok-abc") != NULL,
+               "cover request carries the token in the query");
+        free(data);
+
+        err[0] = '\0';
+        expect(lr_api_fetch_binary(&net, "relative.jpg", &data, &dlen, err,
+                                   sizeof(err)) != 0,
+               "non-absolute image path rejected");
+        expect(data == NULL && dlen == 0, "failed fetch clears outputs");
+
+        lr_api_cover_path(9, "/images/cover_9.jpg", err, sizeof(err));
+        expect(strcmp(err, "/images/cover_9.jpg") == 0, "cover path kept");
+        lr_api_cover_path(9, "", err, sizeof(err));
+        expect(strcmp(err, "/api/books/9/cover") == 0, "cover fallback path");
     }
 
     err[0] = '\0';

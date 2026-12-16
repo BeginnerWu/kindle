@@ -24,6 +24,14 @@
 #define LR_BM_PREVIEW 512
 #define LR_BM_ANCHOR 160
 #define LR_BM_MAX 1000
+#define LR_FOLDER_NAME 64
+#define LR_FOLDER_MAX 64
+
+typedef struct {
+    int id;
+    char name[LR_FOLDER_NAME];
+    int count; /* book_count, as reported by the server (may be 0) */
+} lr_folder;
 
 typedef struct {
     int id;
@@ -36,6 +44,7 @@ typedef struct {
     long mtime;
     long total_lines;
     int in_bookshelf;
+    int bookshelf_folder_id; /* 0 / absent when the book is not in a folder */
 } lr_book;
 
 /* One row of GET /api/books/{id}/bookmarks. chapter_percent uses the App's
@@ -93,6 +102,13 @@ int lr_api_bookshelf(lr_net *n, lr_book **out, int *count,
                      char *err, size_t cap);
 void lr_api_books_free(lr_book *books);
 
+/* GET /api/books/bookshelf/folders. Used by the shelf's "tap the title to
+ * switch folder" filter; a server without folders answers with an empty
+ * array, which is success. */
+int lr_api_shelf_folders(lr_net *n, lr_folder **out, int *count,
+                         char *err, size_t cap);
+void lr_api_folders_free(lr_folder *folders);
+
 /* GET /api/books/{id}/toc?stream=true */
 int lr_api_toc(lr_net *n, int book_id, lr_toc *out, char *err, size_t cap);
 void lr_api_toc_free(lr_toc *toc);
@@ -134,5 +150,17 @@ int lr_api_bookmark_add(lr_net *n, int book_id, const lr_bookmark *bm,
 
 /* DELETE /api/bookmarks/{bookmarkId}. */
 int lr_api_bookmark_delete(lr_net *n, int bookmark_id, char *err, size_t cap);
+
+/* GET one image (cover, illustration) and return the bytes untouched. path is
+ * a server path: "/images/cover_144.jpg" for covers, "/api/books/{id}/image?
+ * path=..." for illustrations. The token is appended as a query parameter as
+ * well as sent in the header, because the App's image loader can only do the
+ * former and some static handlers only look at the query. */
+int lr_api_fetch_binary(lr_net *n, const char *path, char **out, size_t *len,
+                        char *err, size_t cap);
+
+/* Cover path for a book, mirroring LrApi.coverUrl(): the book's "cover" field
+ * when it is an absolute path, otherwise the per-book fallback. */
+void lr_api_cover_path(int book_id, const char *cover, char *out, size_t cap);
 
 #endif /* LR_API_H */

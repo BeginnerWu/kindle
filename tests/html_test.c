@@ -1,6 +1,7 @@
 /*
- * html_test.c — chapter bodies to paragraphs: tags, entities, scripts and
- * images dropped, CJK spacing kept natural, plain-text books untouched.
+ * html_test.c — chapter bodies to paragraphs: tags, entities and scripts,
+ * images kept as markers, CJK spacing kept natural, plain-text books
+ * untouched.
  */
 
 #include <stdio.h>
@@ -47,7 +48,13 @@ int main(void)
 
     expect_text("<p>a < b 和 5<6</p>", "a < b 和 5<6", "lone < is text");
     expect_text("<p>visible</p><img src=\"x.png\"><p>after</p>",
-                "visible\nafter", "images are dropped");
+                "visible\n\x01x.png\x02\nafter",
+                "images become block markers");
+    expect_text("<p>a</p><img data-src=\"./pic/1.jpg?x=1&amp;y=2\"><p>b</p>",
+                "a\n\x01./pic/1.jpg?x=1&y=2\x02\nb",
+                "lazy src and &amp; in the path");
+    expect_text("<p>a</p><img src=\"data:image/png;base64,AAAA\"><p>b</p>",
+                "a\nb", "data: urls are not markers");
     expect_text("<p>before<span>inline</span>after</p>",
                 "beforeinlineafter", "inline tags do not break lines");
 

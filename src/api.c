@@ -228,6 +228,7 @@ static void fill_book(lr_book *b, const lr_json *v)
     b->mtime = lr_json_obj_int(v, "mtime", 0);
     b->total_lines = lr_json_obj_int(v, "total_lines", 0);
     b->in_bookshelf = lr_json_obj_int(v, "in_bookshelf", 0);
+    b->bookshelf_folder_id = (int)lr_json_obj_int(v, "bookshelf_folder_id", 0);
 }
 
 int lr_api_bookshelf(lr_net *n, lr_book **out, int *count,
@@ -278,6 +279,67 @@ int lr_api_bookshelf(lr_net *n, lr_book **out, int *count,
 void lr_api_books_free(lr_book *books)
 {
     free(books);
+}
+
+int lr_api_shelf_folders(lr_net *n, lr_folder **out, int *count,
+                         char *err, size_t cap)
+{
+    lr_http r;
+    lr_json *v;
+    size_t total;
+    size_t i;
+    lr_folder *folders;
+
+    if (!out || !count) {
+        return -1;
+    }
+    *out = NULL;
+    *count = 0;
+
+    if (lr_http_do(n, "GET", "/api/books/bookshelf/folders", NULL, NULL, &r,
+                   err, cap) != 0) {
+        return -1;
+    }
+    if (!ok_status(r.status)) {
+        set_error(&r, "文件夹读取失败", err, cap);
+        lr_http_free(&r);
+        return -1;
+    }
+    v = lr_json_parse(r.body, r.len);
+    if (!v || lr_json_typeof(v) != LR_JSON_ARRAY) {
+        if (err && cap > 0) {
+            snprintf(err, cap, "文件夹数据格式不对");
+        }
+        lr_json_free(v);
+        lr_http_free(&r);
+        return -1;
+    }
+
+    total = lr_json_count(v);
+    if (total > LR_FOLDER_MAX) {
+        total = LR_FOLDER_MAX;
+    }
+    folders = total ? lr_xmalloc(total * sizeof(*folders)) : NULL;
+    for (i = 0; i < total; i++) {
+        const lr_json *e = lr_json_at(v, i);
+
+        memset(&folders[i], 0, sizeof(folders[i]));
+        folders[i].id = (int)lr_json_obj_int(e, "id", 0);
+        copy_utf8(folders[i].name, sizeof(folders[i].name),
+                  lr_json_obj_string(e, "name", ""));
+        folders[i].count = (int)lr_json_obj_int(e, "book_count", 0);
+    }
+    lr_json_free(v);
+    lr_http_free(&r);
+
+    *out = folders;
+    *count = (int)total;
+    return 0;
+}
+
+void lr_api_folders_free(lr_folder *folders)
+{
+    free(folders);
 }
 
 static void fill_toc(lr_toc *toc, const lr_json *v)
@@ -796,6 +858,81 @@ int lr_api_bookmark_delete(lr_net *n, int bookmark_id, char *err, size_t cap)
         set_error(&r, "书签删除失败", err, cap);
         lr_http_free(&r);
         return -1;
+    }
+    lr_http_free(&r);
+    return 0;
+}
+
+/* ---- images ----------------------------------------------------------- */
+
+void lr_api_cover_path(int book_id, const char *cover, char *out, size_t cap)
+{
+    if (cap == 0) {
+        return;
+    }
+    if (cover && cover[0] == '/') {
+        snprintf(out, cap, "%s", cover);
+    } else {
+        snprintf(out, cap, "/api/books/%d/cover", book_id);
+    }
+}
+
+int lr_api_fetch_binary(lr_net *n, const char *path, char **out, size_t *len,
+                        char *err, size_t cap)
+{
+    lr_buf url;
+    lr_http r;
+    int rc;
+
+    if (out) {
+        *out = NULL;
+    }
+    if (len) {
+        *len = 0;
+    }
+    if (!n || !path || path[0] != '/') {
+        if (err && cap > 0) {
+            snprintf(err, cap, "图片地址无效");
+        }
+        return -1;
+    }
+
+    /* The image is fetched with the same socket client as everything else,
+     * so the Authorization header is already there; the query token is for
+     * the static handler that ignores headers. */
+    lr_buf_init(&url);
+    lr_buf_adds(&url, path);
+    if (n->token[0]) {
+        lr_buf_addc(&url, strchr(path, '?') ? '&' : '?');
+        lr_buf_adds(&url, "token=");
+        lr_url_encode(&url, n->token);
+    }
+
+    rc = lr_http_do(n, "GET", url.p, NULL, NULL, &r, err, cap);
+    lr_buf_free(&url);
+    if (rc != 0) {
+        return -1;
+    }
+    if (!ok_status(r.status)) {
+        if (err && cap > 0) {
+            snprintf(err, cap, "图片下载失败 (HTTP %d)", r.status);
+        }
+        lr_http_free(&r);
+        return -1;
+    }
+    if (!r.body || r.len == 0) {
+        if (err && cap > 0) {
+            snprintf(err, cap, "图片内容为空");
+        }
+        lr_http_free(&r);
+        return -1;
+    }
+    if (out) {
+        *out = r.body;
+        r.body = NULL; /* hand the buffer over, keep the length */
+    }
+    if (len) {
+        *len = r.len;
     }
     lr_http_free(&r);
     return 0;

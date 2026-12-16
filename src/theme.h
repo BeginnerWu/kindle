@@ -2,9 +2,10 @@
  * theme.h — reading themes reduced to the Kindle's 8bpp grayscale.
  *
  * The App's themes are colours; this panel has 16 shades of grey and no
- * colour, so each theme becomes a paper/ink pair (plus a slightly different
- * panel tone for menus). Names follow the App so a config.ini can use the
- * same ids; e_ink from older configs is treated as light.
+ * colour. Only three palettes survive the trimming: plain paper, warm paper
+ * and night. They are the ones that make sense on e-ink (see theme.c); the
+ * other App ids are accepted from old config.ini files and mapped onto the
+ * nearest survivor.
  */
 
 #ifndef LR_THEME_H

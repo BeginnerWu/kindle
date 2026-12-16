@@ -123,6 +123,77 @@ int lr_cache_chapter_put(int book_id, int chapter, const char *html, size_t len)
     return write_atomic(path, html, len);
 }
 
+/* ---- binary blobs (covers, illustrations) ------------------------------ */
+
+/* Names are generated here, never taken from a server path, so a short
+ * whitelist keeps "../" and drive letters out of the cache directory. */
+static int blob_name_ok(const char *name)
+{
+    const char *p;
+
+    if (!name || !name[0] || strlen(name) > 96) {
+        return 0;
+    }
+    for (p = name; *p; p++) {
+        char ch = *p;
+
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-') {
+            continue;
+        }
+        return 0;
+    }
+    return strstr(name, "..") == NULL;
+}
+
+int lr_cache_blob_get(int book_id, const char *name, char **data, size_t *len)
+{
+    char path[700];
+    char *buf;
+    size_t n = 0;
+
+    if (data) {
+        *data = NULL;
+    }
+    if (len) {
+        *len = 0;
+    }
+    if (!blob_name_ok(name)) {
+        return -1;
+    }
+    if (book_file(book_id, name, path, sizeof(path), 0) != 0) {
+        return -1;
+    }
+    buf = lr_read_file(path, &n);
+    if (!buf || n == 0) {
+        free(buf);
+        return -1;
+    }
+    if (data) {
+        *data = buf;
+    } else {
+        free(buf);
+    }
+    if (len) {
+        *len = n;
+    }
+    return 0;
+}
+
+int lr_cache_blob_put(int book_id, const char *name, const void *data,
+                      size_t len)
+{
+    char path[700];
+
+    if (!blob_name_ok(name) || !data || len == 0) {
+        return -1;
+    }
+    if (book_file(book_id, name, path, sizeof(path), 1) != 0) {
+        return -1;
+    }
+    return write_atomic(path, data, len);
+}
+
 /* ---- table of contents ------------------------------------------------- */
 
 int lr_cache_toc_put(int book_id, const lr_toc *toc)
@@ -257,9 +328,11 @@ int lr_cache_shelf_put(const lr_book *books, int count)
         lr_json_escape(&b, bk->chapter_title);
         lr_buf_addf(&b,
                     ",\"chapter_index\":%d,\"progress_percent\":%.4f,"
-                    "\"mtime\":%ld,\"total_lines\":%ld,\"in_bookshelf\":%d}",
+                    "\"mtime\":%ld,\"total_lines\":%ld,\"in_bookshelf\":%d,"
+                    "\"bookshelf_folder_id\":%d}",
                     bk->chapter_index, bk->progress_percent, bk->mtime,
-                    bk->total_lines, bk->in_bookshelf);
+                    bk->total_lines, bk->in_bookshelf,
+                    bk->bookshelf_folder_id);
     }
     lr_buf_addc(&b, ']');
     snprintf(path, sizeof(path), "%s/shelf.json", lr_data_path("cache"));
@@ -328,6 +401,8 @@ int lr_cache_shelf_get(lr_book **out, int *count)
         bk->mtime = lr_json_obj_int(e, "mtime", 0);
         bk->total_lines = lr_json_obj_int(e, "total_lines", 0);
         bk->in_bookshelf = (int)lr_json_obj_int(e, "in_bookshelf", 0);
+        bk->bookshelf_folder_id =
+            (int)lr_json_obj_int(e, "bookshelf_folder_id", 0);
     }
     lr_json_free(v);
     *out = books;

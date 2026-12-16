@@ -166,6 +166,45 @@ static void test_cjk_wrap(void)
     lr_layout_free(&lay);
 }
 
+/* An illustration marker owns its line and its page, and the text after it
+ * resumes on a fresh page instead of sharing the illustration's. */
+static void test_image_pages(void)
+{
+    static const char text[] = "a\n\x01p.png\x02\nb";
+    static const char text2[] = "a\nb\nc\n\x01p.png\x02\nd";
+    lr_layout lay;
+    int em = 10;
+
+    check(lr_layout_run(&lay, text, sizeof(text) - 1, mono_advance, &em, 1000,
+                        10, 20, 0) == 0, "image text lays out");
+    check(lay.nlines == 3, "marker is its own line");
+    if (lay.nlines == 3) {
+        check(lay.lines[1].end - lay.lines[1].start == 7,
+              "marker line covers the whole marker");
+        check(lr_line_is_image(text, lay.lines[1].start, lay.lines[1].end),
+              "marker line is detected");
+        check(!lr_line_is_image(text, lay.lines[0].start, lay.lines[0].end),
+              "text line is not a marker");
+    }
+    check(lay.npages == 3, "one page per text part around the marker");
+    if (lay.npages == 3) {
+        check(lay.pages[0] == 0 && lay.pages[1] == 1 && lay.pages[2] == 2,
+              "image page boundaries");
+    }
+    lr_layout_free(&lay);
+
+    /* Two lines fill a page; the marker gets the next one on its own. */
+    check(lr_layout_run(&lay, text2, sizeof(text2) - 1, mono_advance, &em,
+                        1000, 10, 20, 0) == 0, "image after a full page");
+    check(lay.npages == 4, "text, image and tail are separate pages");
+    if (lay.npages == 4) {
+        check(lay.pages[1] == 2, "second page starts at the third line");
+        check(lay.pages[2] == 3, "image page starts at the marker");
+        check(lay.pages[3] == 4, "text resumes after the image");
+    }
+    lr_layout_free(&lay);
+}
+
 int main(void)
 {
     test_utf8();
@@ -173,6 +212,7 @@ int main(void)
     test_empty();
     test_narrow();
     test_cjk_wrap();
+    test_image_pages();
 
     if (g_failures == 0) {
         printf("text_test: ok\n");

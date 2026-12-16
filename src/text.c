@@ -41,9 +41,12 @@ static int break_allowed(uint32_t prev, uint32_t cp)
     return 0;
 }
 
-static void paginate(lr_layout *l, int line_h, int max_height)
+static void paginate(lr_layout *l, const char *text, int line_h, int max_height)
 {
-    int cap = l->nlines > 0 ? l->nlines : 1;
+    /* Two page starts per line is the absolute worst case (an image both ends
+     * the page before it and starts the one after), so this never overflows
+     * however the text and the markers alternate. */
+    int cap = l->nlines * 2 + 2;
     int y = 0;
     int i;
 
@@ -58,12 +61,31 @@ static void paginate(lr_layout *l, int line_h, int max_height)
 
     l->pages[l->npages++] = 0;
     for (i = 0; i < l->nlines; i++) {
+        if (lr_line_is_image(text, l->lines[i].start, l->lines[i].end)) {
+            /* An illustration owns its page: break before it when text has
+             * already claimed part of the page, and after it always. Text
+             * resumes on a fresh page instead of being squeezed beside it. */
+            if (y > 0) {
+                l->pages[l->npages++] = i;
+            }
+            if (i + 1 < l->nlines) {
+                l->pages[l->npages++] = i + 1;
+            }
+            y = 0;
+            continue;
+        }
         if (y + line_h > max_height && y > 0) {
             l->pages[l->npages++] = i;
             y = 0;
         }
         y += line_h;
     }
+}
+
+int lr_line_is_image(const char *text, size_t start, size_t end)
+{
+    return text && end > start + 1 && text[start] == LR_IMG_MARK &&
+           text[end - 1] == LR_IMG_END;
 }
 
 int lr_layout_run(lr_layout *l, const char *text, size_t len, lr_advance_fn adv,
@@ -97,6 +119,30 @@ int lr_layout_run(lr_layout *l, const char *text, size_t len, lr_advance_fn adv,
         uint32_t cp;
         int a;
         int limit;
+
+        /* A block-image marker is one unbreakable line, even when its src is
+         * wider than the column: splitting it would turn a path into text. */
+        if (i == line_start && text[i] == LR_IMG_MARK) {
+            size_t j = i + 1;
+
+            while (j < len && text[j] != LR_IMG_END && text[j] != '\n') {
+                j++;
+            }
+            if (j < len && text[j] == LR_IMG_END) {
+                vec_push(&vec, i, j + 1);
+                i = j + 1;
+                /* The marker's own paragraph break is not an empty line. */
+                if (i < len && text[i] == '\n') {
+                    i++;
+                }
+                line_start = i;
+                x = 0;
+                first_line = 1;
+                have_break = 0;
+                prev = 0;
+                continue;
+            }
+        }
 
         if (!lr_utf8_next(text, len, &i, &cp)) {
             break;
@@ -181,7 +227,7 @@ int lr_layout_run(lr_layout *l, const char *text, size_t len, lr_advance_fn adv,
 
     l->lines = vec.v;
     l->nlines = vec.n;
-    paginate(l, line_h, max_height);
+    paginate(l, text, line_h, max_height);
     return 0;
 }
 

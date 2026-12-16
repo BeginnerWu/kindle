@@ -17,7 +17,7 @@
 #include <string.h>
 
 #define LR_APP_NAME "lightreader"
-#define LR_APP_VERSION "0.5.0"
+#define LR_APP_VERSION "0.6.0"
 
 /* ---- allocation / logging / paths ------------------------------------- */
 
@@ -57,8 +57,15 @@ void lr_buf_adds(lr_buf *b, const char *s);
 void lr_buf_addf(lr_buf *b, const char *fmt, ...);
 char *lr_buf_take(lr_buf *b); /* NUL-terminated, caller frees */
 
-/* ---- UTF-8 ------------------------------------------------------------ */
+/* ---- block illustrations ---------------------------------------------- */
 
+/* html.c passes <img> through as a marker paragraph: MARK src END. The
+ * typesetter gives it a line and a page, the reader decodes and draws it. */
+#define LR_IMG_MARK '\x01'
+#define LR_IMG_END '\x02'
+#define LR_IMG_SRC 320
+
+/* ---- UTF-8 ------------------------------------------------------------ */
 /* Decodes one codepoint; advances *i. Returns 0 at end of input. Invalid
  * bytes decode to U+FFFD and advance one byte, so layout can never loop. */
 int lr_utf8_next(const char *s, size_t len, size_t *i, uint32_t *cp);

@@ -8,6 +8,7 @@
 #include "api.h"
 #include "cache.h"
 #include "html.h"
+#include "image.h"
 #include "screen.h"
 #include "text.h"
 #include "theme.h"
@@ -25,6 +26,20 @@ typedef struct {
     int w;
     int h;
 } irect;
+
+/* A decoded illustration, keyed by the byte offset of its marker in st->text:
+ * offsets survive a relayout, so changing the font size never downloads or
+ * decodes the same image twice. Only READER_IMG_KEEP bitmaps stay in RAM; a
+ * chapter with 50 plates would otherwise hold 50 full-page greyscales. */
+#define READER_IMG_KEEP 6
+
+typedef struct {
+    size_t pos;
+    char src[LR_IMG_SRC];
+    lr_image img;
+    int loaded; /* 0 not tried yet, 1 decoded, -1 failed */
+    long used;  /* eviction order among decoded bitmaps */
+} rimage;
 
 enum {
     STYLE_FONT = 1,
@@ -77,6 +92,12 @@ typedef struct {
     int nbms;
     int bm_page;
     int bm_manage;
+
+    rimage *imgs;
+    int nimgs;
+    int img_wait; /* a page asked for a bitmap that is not loaded yet */
+    int img_load; /* the second paint may block on the network */
+    long img_tick; /* last-used clock for bitmap eviction */
 } rstate;
 
 static void repaint_view(rstate *st, int full);
@@ -283,7 +304,275 @@ static void save_progress(rstate *st, int force)
     }
 }
 
+/* ---- illustrations ----------------------------------------------------- */
+
+static void free_images(rstate *st)
+{
+    int i;
+
+    for (i = 0; i < st->nimgs; i++) {
+        lr_image_free(&st->imgs[i].img);
+    }
+    free(st->imgs);
+    st->imgs = NULL;
+    st->nimgs = 0;
+}
+
+static int marker_src(const char *text, size_t start, size_t end, char *out,
+                      size_t cap)
+{
+    size_t n;
+
+    if (!lr_line_is_image(text, start, end) || cap == 0) {
+        return -1;
+    }
+    n = end - start - 2;
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    memcpy(out, text + start + 1, n);
+    out[n] = '\0';
+    return out[0] ? 0 : -1;
+}
+
+static unsigned long src_hash(const char *s)
+{
+    unsigned long h = 2166136261UL; /* FNV-1a, 32-bit */
+
+    while (*s) {
+        h ^= (unsigned char)*s++;
+        h = (h * 16777619UL) & 0xffffffffUL;
+    }
+    return h;
+}
+
+/* Server path for a src attribute, mirroring chapterImageUrl() in the App:
+ * an absolute API path passes through, a path inside the book goes through
+ * /api/books/{id}/image?path=. Other hosts cannot be reached (plain HTTP
+ * client, one server) and are skipped. */
+static void image_path(const rstate *st, const char *src, char *out, size_t cap)
+{
+    lr_buf enc;
+
+    out[0] = '\0';
+    if (strncmp(src, "http://", 7) == 0 || strncmp(src, "https://", 8) == 0) {
+        return;
+    }
+    if (src[0] == '/') {
+        snprintf(out, cap, "%s", src);
+        return;
+    }
+    while (src[0] == '.' && src[1] == '/') {
+        src += 2;
+    }
+    lr_buf_init(&enc);
+    lr_url_encode(&enc, src);
+    snprintf(out, cap, "/api/books/%d/image?path=%s", st->book->id, enc.p);
+    lr_buf_free(&enc);
+}
+
+static void load_image(rstate *st, rimage *im)
+{
+    char path[LR_IMG_SRC + 64];
+    char name[48];
+    char err[200];
+    char *data = NULL;
+    size_t len = 0;
+
+    im->loaded = -1;
+    image_path(st, im->src, path, sizeof(path));
+    if (!path[0]) {
+        lr_log("reader: image %s skipped (external URL)", im->src);
+        return;
+    }
+    snprintf(name, sizeof(name), "img_%08lx.bin", src_hash(im->src));
+
+    if (lr_cache_blob_get(st->book->id, name, &data, &len) == 0) {
+        if (lr_image_decode((unsigned char *)data, len, st->width,
+                            st->body_h, &im->img) == 0) {
+            free(data);
+            im->loaded = 1;
+            return;
+        }
+        free(data);
+        data = NULL;
+        lr_log("reader: cached %s did not decode", path);
+    }
+    if (st->book->offline) {
+        lr_log("reader: image %s not cached (offline)", path);
+        return;
+    }
+    err[0] = '\0';
+    if (lr_api_fetch_binary(st->book->net, path, &data, &len, err,
+                            sizeof(err)) != 0) {
+        lr_log("reader: image %s failed: %s", path, err);
+        return;
+    }
+    if (lr_image_decode((unsigned char *)data, len, st->width, st->body_h,
+                        &im->img) != 0) {
+        lr_log("reader: %s did not decode (%lu bytes)", path,
+               (unsigned long)len);
+        free(data);
+        return;
+    }
+    lr_cache_blob_put(st->book->id, name, data, len);
+    free(data);
+    im->loaded = 1;
+    lr_log("reader: image %s %dx%d", path, im->img.w, im->img.h);
+}
+
+/* Finds the slot for the marker at [start, end), creating it if needed. The
+ * bitmap is loaded by image_for_line below, which may go to the network. */
+static rimage *find_image(rstate *st, size_t start, size_t end)
+{
+    char src[LR_IMG_SRC];
+    int i;
+
+    if (!st->book || marker_src(st->text, start, end, src, sizeof(src)) != 0) {
+        return NULL;
+    }
+    for (i = 0; i < st->nimgs; i++) {
+        if (st->imgs[i].pos == start) {
+            return &st->imgs[i];
+        }
+    }
+    st->imgs = lr_xrealloc(st->imgs,
+                           (size_t)(st->nimgs + 1) * sizeof(*st->imgs));
+    memset(&st->imgs[st->nimgs], 0, sizeof(st->imgs[0]));
+    st->imgs[st->nimgs].pos = start;
+    snprintf(st->imgs[st->nimgs].src, sizeof(st->imgs[0].src), "%s", src);
+    st->nimgs++;
+    return &st->imgs[st->nimgs - 1];
+}
+
+/* Drops the least recently shown bitmaps once more than READER_IMG_KEEP are
+ * decoded. The slot keeps its position and src, and its cached bytes stay on
+ * disk, so flipping back decodes again instead of downloading again. */
+static void image_trim(rstate *st, const rimage *keep)
+{
+    int i;
+    int loaded = 0;
+
+    for (i = 0; i < st->nimgs; i++) {
+        if (st->imgs[i].loaded == 1) {
+            loaded++;
+        }
+    }
+    while (loaded > READER_IMG_KEEP) {
+        rimage *victim = NULL;
+
+        for (i = 0; i < st->nimgs; i++) {
+            rimage *im = &st->imgs[i];
+
+            if (im->loaded != 1 || im == keep) {
+                continue;
+            }
+            if (!victim || im->used < victim->used) {
+                victim = im;
+            }
+        }
+        if (!victim) {
+            break;
+        }
+        lr_image_free(&victim->img);
+        victim->loaded = 0;
+        victim->used = 0;
+        loaded--;
+    }
+}
+
+/* Finds (or loads) the bitmap for the marker at [start, end). */
+static rimage *image_for_line(rstate *st, size_t start, size_t end)
+{
+    rimage *im = find_image(st, start, end);
+
+    if (im && im->loaded == 0) {
+        load_image(st, im);
+    }
+    if (im && im->loaded == 1) {
+        im->used = ++st->img_tick;
+        image_trim(st, im);
+    }
+    return im;
+}
+
+/* Draws the illustration page. The first paint of a page whose bitmap is not
+ * on disk yet shows "正在加载图片" and asks repaint_view() for a second pass,
+ * so a slow server never freezes the reader on a blank page. */
+static void paint_image(rstate *st, size_t start, size_t end)
+{
+    const lr_theme *th = lr_theme_get(st->cfg->theme);
+    lr_canvas *c = &st->scr->cv;
+    rimage *im = st->img_load ? image_for_line(st, start, end)
+                              : find_image(st, start, end);
+
+    if (im && im->loaded == 1) {
+        int h = lr_image_fit_height(&im->img, st->width, st->body_h);
+        int y = st->body_top + (st->body_h - h) / 2;
+
+        lr_image_draw_fit(c, &im->img, st->cfg->margin_h, y, st->width,
+                          st->body_h);
+        return;
+    }
+    lr_canvas_set_ink(c, th->muted);
+    if (im && im->loaded == 0) {
+        lr_draw_text_center(c, st->scr->font, st->scr->fb.w / 2,
+                            st->body_top + st->body_h / 2, "正在加载图片");
+        st->img_wait = 1;
+    } else {
+        lr_draw_text_center(c, st->scr->font, st->scr->fb.w / 2,
+                            st->body_top + st->body_h / 2,
+                            st->book && st->book->offline ? "图片未缓存"
+                                                          : "图片无法显示");
+    }
+    lr_canvas_set_ink(c, th->ink);
+}
+
 /* ---- painting ---------------------------------------------------------- */
+
+/* Draws the text lines [first, last) of the current page, one canvas row per
+ * layout line. A marker here is a leftover from a page that holds both text
+ * and an illustration; it is skipped rather than drawn as a path. */
+static void paint_text_lines(rstate *st, int first, int last, int justify)
+{
+    lr_canvas *c = &st->scr->cv;
+    lr_font *f = st->scr->font;
+    int mh = st->cfg->margin_h;
+    int i;
+
+    for (i = first; i < last && i < st->lay.nlines; i++) {
+        int idx = i - first;
+        int top = st->body_top + idx * st->line_h;
+        int baseline = top + (st->line_h - st->ascent - st->descent) / 2 +
+                       st->ascent;
+        size_t start = st->lay.lines[i].start;
+        size_t end = st->lay.lines[i].end;
+        int last_of_par = (end >= st->text_len) || (st->text[end] == '\n');
+        int new_par;
+        int indent;
+        int x;
+
+        if (lr_line_is_image(st->text, start, end)) {
+            continue;
+        }
+
+        /* A line starts a paragraph when it is the first line of the page's
+         * text or the previous line ended with a hard newline. The layout
+         * reserved room for the indent, so the drawing has to start there. */
+        if (i == 0) {
+            new_par = 1;
+        } else {
+            size_t prev_end = st->lay.lines[i - 1].end;
+
+            new_par = prev_end < st->text_len && st->text[prev_end] == '\n';
+        }
+        indent = new_par ? st->indent : 0;
+        x = mh + indent;
+
+        lr_draw_run(c, f, x, baseline, st->text, start, end,
+                    (justify && !last_of_par) ? st->width - indent : 0);
+    }
+}
 
 static void paint_page(rstate *st)
 {
@@ -295,13 +584,13 @@ static void paint_page(rstate *st)
     int justify = strcmp(st->cfg->align, "left") != 0;
     int first;
     int last;
-    int i;
     char buf[160];
 
     first = st->lay.pages ? st->lay.pages[st->page] : 0;
     last = (st->page + 1 < st->lay.npages) ? st->lay.pages[st->page + 1]
                                            : st->lay.nlines;
 
+    st->img_wait = 0;
     lr_canvas_set_ink(c, th->ink);
     lr_canvas_clear(c, th->paper);
 
@@ -322,52 +611,44 @@ static void paint_page(rstate *st)
     }
     lr_canvas_hline(c, mh, st->sep_top, st->width, 1, th->muted);
 
-    /* Body. */
-    for (i = first; i < last && i < st->lay.nlines; i++) {
-        int idx = i - first;
-        int top = st->body_top + idx * st->line_h;
-        int baseline = top + (st->line_h - st->ascent - st->descent) / 2 +
-                       st->ascent;
-        size_t start = st->lay.lines[i].start;
-        size_t end = st->lay.lines[i].end;
-        int last_of_par = (end >= st->text_len) || (st->text[end] == '\n');
-        int new_par;
-        int indent;
-        int x;
-
-        /* A line starts a paragraph when it is the first line of the page's
-         * text or the previous line ended with a hard newline. The layout
-         * reserved room for the indent, so the drawing has to start there. */
-        if (i == 0) {
-            new_par = 1;
-        } else {
-            size_t prev_end = st->lay.lines[i - 1].end;
-
-            new_par = prev_end < st->text_len && st->text[prev_end] == '\n';
-        }
-        indent = new_par ? st->indent : 0;
-        x = mh + indent;
-
-        lr_draw_run(c, f, x, baseline, st->text, start, end,
-                    (justify && !last_of_par) ? st->width - indent : 0);
+    /* Body. An illustration owns its page (text.c paginates it that way), so
+     * a page either starts with a marker or holds text; the loop below only
+     * has to skip a marker should one ever land mid-page. */
+    if (first < last && first < st->lay.nlines &&
+        lr_line_is_image(st->text, st->lay.lines[first].start,
+                         st->lay.lines[first].end)) {
+        paint_image(st, st->lay.lines[first].start,
+                    st->lay.lines[first].end);
+    } else {
+        paint_text_lines(st, first, last, justify);
     }
 
     /* Footer. */
     {
         int pct = (int)(global_percent(st) + 0.5);
+        int cpct = (int)(chapter_percent_value(st) + 0.5);
         int fy = st->footer_base - st->ascent - 6;
-        char pctbuf[16];
+        char pctbuf[64];
+        int pw;
         const char *hint = st->book ? "点中菜单·点右翻页·长按目录"
                                     : "点中菜单·点右翻页·长按退出";
 
         lr_canvas_hline(c, mh, fy, st->width, 1, th->muted);
-        snprintf(pctbuf, sizeof(pctbuf), "%d%%", pct);
+        if (st->book) {
+            snprintf(pctbuf, sizeof(pctbuf), "全书 %d%% · 本章 %d%%", pct,
+                     cpct);
+        } else {
+            snprintf(pctbuf, sizeof(pctbuf), "%d%%", pct);
+        }
         lr_draw_text(c, f, mh, st->footer_base, pctbuf);
+        pw = lr_measure(f, pctbuf, 0, strlen(pctbuf));
         /* The hint is drawn at reading size, so at large sizes it no longer
-         * fits beside the percentage; keep the shorter form then. */
-        if (lr_measure(f, pctbuf, 0, strlen(pctbuf)) + 28 +
-                lr_measure(f, hint, 0, strlen(hint)) > st->width) {
+         * fits beside the percentages; keep the shorter form then. */
+        if (pw + 28 + lr_measure(f, hint, 0, strlen(hint)) > st->width) {
             hint = st->book ? "点中菜单·长按目录" : "点右翻页·长按退出";
+        }
+        if (pw + 28 + lr_measure(f, hint, 0, strlen(hint)) > st->width) {
+            hint = st->book ? "长按目录" : "长按退出";
         }
         lr_draw_text_right(c, f, right, st->footer_base, hint);
     }
@@ -383,8 +664,7 @@ static void present(rstate *st, int full)
 static void restore_page_after_failure(rstate *st)
 {
     sleep_ms(1500);
-    paint_page(st);
-    present(st, 1);
+    repaint_view(st, 1);
 }
 
 /* ---- overlays: reader menu, typography, bookmarks --------------------- */
@@ -931,6 +1211,17 @@ static void repaint_view(rstate *st, int full)
     }
     draw_notice(st);
     present(st, full);
+
+    /* An illustration page painted its placeholder: fetch and decode now, then
+     * repaint just this page. Only the reading mode draws images. */
+    if (st->mode == RM_PAGE && st->img_wait) {
+        st->img_wait = 0;
+        st->img_load = 1;
+        paint_page(st);
+        st->img_load = 0;
+        draw_notice(st);
+        present(st, 0);
+    }
 }
 
 /* Applies one typography/theme change, keeps the paragraph at the top of the
@@ -1245,6 +1536,7 @@ static int open_chapter(rstate *st, int idx, double pct)
 
     free(st->text);
     lr_layout_free(&st->lay);
+    free_images(st);
     st->text = plain;
     st->text_len = tlen;
     st->lay = lay;
@@ -1640,8 +1932,7 @@ static void jump_to_bookmark(rstate *st, int idx)
     st->bm_manage = 0;
     clear_notice(st);
     st->turns++;
-    paint_page(st);
-    present(st, 1);
+    repaint_view(st, 1);
 }
 
 /* ---- overlay input ----------------------------------------------------- */
@@ -1923,8 +2214,7 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
     if (!scr->touch_open) {
         /* Still show the first page, but the user cannot turn it. */
         lr_log("reader: touch unavailable; showing one page");
-        paint_page(&st);
-        present(&st, 1);
+        repaint_view(&st, 1);
         sleep_ms(8000);
         rc = 5;
         goto out;
@@ -1934,8 +2224,7 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
     signal(SIGTERM, on_signal);
     signal(SIGHUP, on_signal);
 
-    paint_page(&st);
-    present(&st, 1);
+    repaint_view(&st, 1);
 
     while (!g_stop) {
         lr_touch_ev ev;
@@ -2060,8 +2349,7 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
         if (next >= st.lay.npages) {
             if (book && st.chapter + 1 < book->toc->count) {
                 if (open_chapter(&st, st.chapter + 1, 0) == 0) {
-                    paint_page(&st);
-                    present(&st, 1);
+                    repaint_view(&st, 1);
                 } else {
                     restore_page_after_failure(&st);
                 }
@@ -2071,8 +2359,7 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
         if (next < 0) {
             if (book && st.chapter > 0) {
                 if (open_chapter(&st, st.chapter - 1, -1) == 0) {
-                    paint_page(&st);
-                    present(&st, 1);
+                    repaint_view(&st, 1);
                 } else {
                     restore_page_after_failure(&st);
                 }
@@ -2083,13 +2370,11 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
         st.page = next;
         st.turns++;
         clear_notice(&st);
-        paint_page(&st);
-
         {
             int every = st.cfg->full_refresh_every;
             int full = every > 0 && (st.turns % every) == 0;
 
-            present(&st, full);
+            repaint_view(&st, full);
         }
         save_progress(&st, 0);
     }
@@ -2106,6 +2391,7 @@ out:
 
     lr_api_bookmarks_free(st.bms);
     st.bms = NULL;
+    free_images(&st);
     lr_layout_free(&st.lay);
     free(st.text);
     return rc;
