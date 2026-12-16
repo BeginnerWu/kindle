@@ -25,31 +25,41 @@ struct mxcfb_alt_buffer_data {
     struct mxcfb_rect alt_update_region;
 };
 
+/* PW2/PW3 (i.MX6 EPDC) layout. The Zelda/Rex Kindles put dither_mode and
+ * quant_bit before alt_buffer_data; on this hardware those slots are the
+ * Lab126 histogram waveform hints, followed by temp and flags. Both layouts
+ * are 72 bytes, so the ioctl number matches either way and a wrong field
+ * order fails silently instead of returning EINVAL. */
 struct mxcfb_update_data {
     struct mxcfb_rect update_region;
     uint32_t waveform_mode;
     uint32_t update_mode;
     uint32_t update_marker;
+    uint32_t hist_bw_waveform_mode;
+    uint32_t hist_gray_waveform_mode;
     int32_t temp;
     uint32_t flags;
-    int32_t dither_mode;
-    int32_t quant_bit;
     struct mxcfb_alt_buffer_data alt_buffer_data;
 };
 
+struct mxcfb_update_marker_data {
+    uint32_t update_marker;
+    uint32_t collision_test;
+};
+
 #define MXCFB_SEND_UPDATE _IOW('F', 0x2E, struct mxcfb_update_data)
-/* The real ABI takes a plain marker, not the big struct: FBInk uses the same
- * call to serialize refreshes on mxcfb devices. */
-#define MXCFB_WAIT_FOR_UPDATE_COMPLETE _IOW('F', 0x2F, uint32_t)
+#define MXCFB_WAIT_FOR_UPDATE_COMPLETE \
+    _IOWR('F', 0x2F, struct mxcfb_update_marker_data)
 
 #define WAVEFORM_MODE_DU 1
 #define WAVEFORM_MODE_GC16 2
-#define WAVEFORM_MODE_GL16 5
+#define WAVEFORM_MODE_GC16_FAST 3
 #define WAVEFORM_MODE_A2 4
+#define WAVEFORM_MODE_GL16 5
 
-/* TEMP_USE_AMBIENT: let the driver read the panel temperature instead of
- * pretending it is 0 °C, which makes waveform selection unpredictable. */
-#define TEMP_USE_AMBIENT 0x1000
+/* TEMP_USE_AUTO (PW2/PW3): the driver picks the waveform bin from the
+ * panel's ambient temperature instead of assuming 0 °C. */
+#define TEMP_USE_AUTO 0x1001
 
 #define UPDATE_MODE_PARTIAL 0
 #define UPDATE_MODE_FULL 1
@@ -163,10 +173,10 @@ static int send_update(lr_fb *fb, int x, int y, int w, int h, uint32_t wave,
     ud.waveform_mode = wave;
     ud.update_mode = mode;
     ud.update_marker = ++fb->marker;
-    ud.temp = TEMP_USE_AMBIENT;
+    ud.hist_bw_waveform_mode = WAVEFORM_MODE_DU;
+    ud.hist_gray_waveform_mode = WAVEFORM_MODE_GC16_FAST;
+    ud.temp = TEMP_USE_AUTO;
     ud.flags = 0;
-    ud.dither_mode = 0;
-    ud.quant_bit = 0;
 
     rc = ioctl(fb->fd, MXCFB_SEND_UPDATE, &ud);
     if (rc != 0) {
@@ -184,12 +194,17 @@ static int send_update(lr_fb *fb, int x, int y, int w, int h, uint32_t wave,
  * caller falls back to a sleep. */
 static int wait_update(lr_fb *fb)
 {
-    uint32_t marker = fb->marker;
+    struct mxcfb_update_marker_data md;
 
-    if (marker == 0) {
+    if (fb->marker == 0) {
         return -1;
     }
-    return ioctl(fb->fd, MXCFB_WAIT_FOR_UPDATE_COMPLETE, &marker) == 0 ? 0 : -1;
+    memset(&md, 0, sizeof(md));
+    md.update_marker = fb->marker;
+    md.collision_test = 0;
+    /* The Kindle kernel returns the remaining wait in jiffies (>= 0) once
+     * the update is complete; only a negative return is an error. */
+    return ioctl(fb->fd, MXCFB_WAIT_FOR_UPDATE_COMPLETE, &md) >= 0 ? 0 : -1;
 }
 
 int lr_fb_update(lr_fb *fb, int x, int y, int w, int h, int full)
@@ -210,20 +225,28 @@ int lr_fb_update(lr_fb *fb, int x, int y, int w, int h, int full)
         h = fb->h - y;
     }
 
-    /* Always UPDATE_MODE_FULL, even on a page turn. PARTIAL lets the driver
-     * skip pixels it believes are unchanged, and the framebuffer may have
-     * been written by the Kindle UI since the last update: those pixels then
-     * keep the other image (status bar, store page) on screen forever. FULL
-     * with the DU waveform still does not flash. */
-    if (send_update(fb, x, y, w, h, full ? WAVEFORM_MODE_GC16
-                                        : WAVEFORM_MODE_DU,
-                    UPDATE_MODE_FULL) != 0) {
-        /* Some kernels refuse a full-region update with a fast waveform.
-         * Falling back keeps page turns working; the caller blits the whole
-         * canvas either way, so the risk is a stale pixel, not a stale page. */
-        if (send_update(fb, x, y, w, h, full ? WAVEFORM_MODE_GC16
-                                             : WAVEFORM_MODE_DU,
+    /* DU only paints pixels whose new value is pure black or white; anything
+     * else is left as-is on the panel. The themes use near-black ink on
+     * tinted paper (e.g. 31 on 249), so DU page turns did not change a single
+     * pixel even though the reader had already advanced the page and saved
+     * progress. Page turns now use the grayscale fast waveform with a partial
+     * update (changed pixels only, no full-screen flash); the periodic clear
+     * still uses GC16 with UPDATE_MODE_FULL. The caller has already blitted
+     * the whole canvas, and lab126_gui is stopped while we own the screen. */
+    if (full) {
+        if (send_update(fb, x, y, w, h, WAVEFORM_MODE_GC16,
+                        UPDATE_MODE_FULL) != 0 &&
+            send_update(fb, x, y, w, h, WAVEFORM_MODE_GC16,
                         UPDATE_MODE_PARTIAL) != 0) {
+            return -1;
+        }
+    } else {
+        if (send_update(fb, x, y, w, h, WAVEFORM_MODE_GC16_FAST,
+                        UPDATE_MODE_PARTIAL) != 0 &&
+            send_update(fb, x, y, w, h, WAVEFORM_MODE_GC16,
+                        UPDATE_MODE_PARTIAL) != 0 &&
+            send_update(fb, x, y, w, h, WAVEFORM_MODE_GC16,
+                        UPDATE_MODE_FULL) != 0) {
             return -1;
         }
     }

@@ -30,7 +30,8 @@ void lr_fb_close(lr_fb *fb);
 void lr_fb_blit(lr_fb *fb, const unsigned char *canvas, int x, int y, int w,
                 int h);
 
-/* Refresh a region. full != 0 uses GC16 and a full update; otherwise DU. */
+/* Refresh a region. full != 0 uses GC16 with a full update (clear ghosting);
+ * otherwise the grayscale fast waveform with a partial update (page turns). */
 int lr_fb_update(lr_fb *fb, int x, int y, int w, int h, int full);
 
 /* Bring-up helper: probe which waveforms/ioctl structs the driver accepts. */

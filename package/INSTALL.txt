@@ -1,16 +1,33 @@
-lightreader 0.6.0 - P2 covers, chapter illustrations, status bar and shelf folders (KUAL)
-=========================================================================================
+lightreader 0.6.1 - page taps turn pages again; P2 covers, illustrations, status bar, folders (KUAL)
+=====================================================================================================
 
 Target: Kindle Paperwhite 3 (KPW3, 7th gen), armel, firmware 5.16.2.1.1
 Requires: jailbreak + KUAL. Nothing here touches the system partition.
 
-0.6.0 reads from the LightReading server (login, shelf, SSE table of contents,
+0.6.1 reads from the LightReading server (login, shelf, SSE table of contents,
 chapter HTML, progress sync, bookmarks, covers and illustrations) and caches
 the shelf, TOC, chapters, progress, bookmarks and image bytes under
 /mnt/us/lightreader/cache/ so already-fetched books can be read with no
 network. 0.5.0 added the reading menu, themes, typography and bookmarks;
 0.4.1 fixed progress units/throttle; 0.3.0 connected the network path; 0.2.0
 was the local text kernel.
+
+Fixed in 0.6.1 (left/right taps or swipes did not repaint the page):
+- The reader had used the DU waveform for page turns. DU only paints pixels
+  whose new value is pure black or white and leaves everything else on the
+  panel as it was. The three themes use near-black ink on tinted paper (for
+  example 31 on 249), so page turns advanced the page number and saved
+  progress while the screen stayed on the old page; menus, theme changes,
+  font changes and the periodic clear all use GC16 and kept working.
+- Page turns now use the grayscale GC16_FAST waveform with a partial update
+  (changed pixels only, no full-screen flash), falling back to GC16 partial
+  and then GC16 full if the driver rejects it. Every 8th turn still does a
+  GC16 full refresh to clear ghosting.
+- Fixed the PW3 mxcfb_update_data field layout sent to the driver (the 72
+  byte i.MX6 struct has hist_bw/hist_gray before temp/flags; the old layout
+  put temp=0x1000 and 0 into those slots) and the wait-for-update-complete
+  ioctl (8 byte struct mxcfb_update_marker_data with _IOWR), so updates now
+  block on the panel instead of logging "wait-for-complete unsupported".
 
 New in 0.6.0:
 - Covers: the shelf draws a 3:4 thumbnail (96x120 at the default 40 px face,

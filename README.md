@@ -31,7 +31,7 @@ Kindle (C11, armel, 无第三方库)
          ├─ font     stb_truetype 栅格化 + LRU 字形缓存（mmap 字体，不占内存）
          ├─ image    stb_image 解码（JPEG/PNG/GIF/BMP）→ 8bpp 灰度 + 面积平均缩放
          ├─ ui       8bpp 灰度画布（字形混合、两端对齐、省略号截断）
-         ├─ fb       /dev/fb0 + MXCFB ioctl（DU / GL16 / GC16）
+         ├─ fb       /dev/fb0 + MXCFB ioctl（翻页 GC16_FAST + PARTIAL，全刷 GC16 + FULL）
          ├─ touch    /dev/input/event1（cyttsp4_mt → 点击 / 滑动 / 长按）
          ├─ screen   framebuffer + 字体 + 触摸，只开一次
          ├─ net      自写 HTTP/1.1（IPv4/IPv6、Content-Length、chunked）
@@ -95,7 +95,7 @@ docs/apk-analysis.md                APK / HarmonyOS 工程拆解、功能与 API
 docs/design.md                      备选方案（KOReader），仅作对照
 ```
 
-## 当前进度（P1.0–P1.2 已实现；P2 v0.6.0 封面/插图/状态栏/文件夹已实现）
+## 当前进度（P1.0–P1.2 已实现；P2 v0.6.0 封面/插图/状态栏/文件夹已实现；v0.6.1 翻页修复）
 
 > 离线缓存（P1.2）已实现但真机验收暂缓：目前无法在 Kindle 上关闭/打开 Wi-Fi，等功能完善后再测。
 
@@ -106,7 +106,7 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
 - [x] 探针程序与 `eips` 结果回显
 - [x] KUAL 安装包、启动脚本（屏保抑制、FAT 执行位兜底）
 - [x] **P1.0 阅读内核**：字体自动发现、中英混排断行、避头尾、两端对齐、分页、翻页、长按退出
-- [x] **刷新策略**：翻页用 DU 波形整屏刷新（`UPDATE_MODE_FULL`），每 N 页一次 GC16 全屏清残影
+- [x] **刷新策略**：翻页用 `GC16_FAST` 灰度快刷（`UPDATE_MODE_PARTIAL`），每 N 页一次 GC16 整屏全刷清残影（v0.6.1 修复：DU 会跳过非纯黑/纯白像素，主题灰阶下翻页画面不动）
 - [x] **上机第一轮**：排版/分页/翻页/页眉页脚全部正常；但满屏方框。真因不是字体轮廓，
       而是候选扫描只认 `.ttf/.ttc`、48 个就停，固件里按字母序靠后的中文面根本没被看到，
       最后回退到西文字体。现已内置 `wqy-microhei.ttc`、扫 `.otf`、扫完整个目录，
@@ -115,7 +115,8 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
 - [x] **上机第三轮反馈**：32px 仍偏小 → 默认 40px（一行约 24 字）；并在阅读器里加
       上下滑实时调字号（4px 一步，24..72），新值写回 `config.ini`，不用再插 USB
 - [x] **屏幕独占**：真机第二轮翻页与主页/商城混图、局部刷新不完整 —— 启动器改为运行期间
-      停掉 `lab126_gui`，翻页改为整屏重写 + `UPDATE_MODE_FULL`，退出时恢复系统 UI
+      停掉 `lab126_gui`，每次整屏重写画布并在退出时恢复系统 UI（v0.6.1 起翻页刷新改为
+      `GC16_FAST + PARTIAL`，只有每 N 页清残影用 `GC16 + UPDATE_MODE_FULL`）
 - [x] host 单测：`ctest` 跑断行不变量（行不超宽、行首无标点、页码单调递增）+ 内置字体可渲染中文 + `config.ini` 只改一行
 - [x] 上机确认 P1.0（第三轮）：40px 观感、滑动调字号、翻页不糊、残影可接受
 - [x] **P1.1 网络链路**（v0.3.0）：`config.ini` 登录 → 书架列表 → 目录 SSE（进度/完成/错误）
@@ -159,6 +160,9 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
       `cache/books/<id>/cover.img` 与 `img_<fnv32>.bin`，离线可看已读过的图；图片地址规则与 App 一致
       （`/` 开头直接用，相对路径走 `/api/books/{id}/image?path=`，外部 `http(s)://` 跳过）
 - [x] **P2 v0.6.0 状态栏**（v0.6.0）：阅读页页脚改为「全书 N% · 本章 M%」，字号过大时自动缩短提示文案
+- [x] **v0.6.1 翻页修复**：主题纸色/墨色是灰阶，DU 波形只画纯黑/纯白像素，导致阅读页翻页
+      日志和进度都前进但屏幕画面不动；翻页改为 `GC16_FAST + PARTIAL`，并修正 PW3 的
+      `mxcfb_update_data` 字段布局与等待刷新完成 ioctl
 - [x] **P2 v0.6.0 书架分类**（v0.6.0）：`GET /api/books/bookshelf/folders` 有数据时，点书架标题循环
       全部 → 文件夹 1 → 文件夹 2 → 全部；服务端没有文件夹接口时静默退化为「全部」。
       书架/目录改用当前主题配色（纸底、墨色、面板灰），不再固定白底黑字

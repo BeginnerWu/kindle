@@ -1,6 +1,6 @@
 # 轻阅读 Kindle 原生版 · 技术设计
 
-版本：v0.6.0（2026-12-16）
+版本：v0.6.1（2026-12-16）
 路线：**从零写原生阅读器（C/C++）**
 设备假设：**Kindle Paperwhite 3（KPW3，第 7 代，2015）**，固件 **5.16.2.1.1**
 服务端：**不能改**，只适配现有 HTTP API
@@ -94,6 +94,18 @@ v0.6.0（P2 第二批：封面 / 章节插图 / 状态栏 / 文件夹筛选）�
 - 书架分类：`GET /api/books/bookshelf/folders` 有数据时，点书架标题循环「全部 → 文件夹 1 → … → 全部」，
   按 `bookshelf_folder_id` 过滤；接口不存在或离线时静默退化为「全部」。书架/目录改用当前主题配色。
 - 阅读页页脚改为「全书 N% · 本章 M%」，字号变大放不下时依次缩短右侧提示。
+
+v0.6.1（翻页刷新修复）：
+- 真机现象：阅读页点按/滑动翻页时日志 `progress saved ... page=` 在推进、触摸与进度
+  都正常，但屏幕整页不动；菜单、主题、字号、章节切换等 `full=1` 的 GC16 操作正常。
+- 根因：翻页走 `DU + UPDATE_MODE_FULL`。`DU` 只更新目标是纯黑/纯白的像素，而 v0.5.0
+  的主题把纸色/墨色改成灰阶（如 light 249/31），翻页在面板上零像素变化；同时旧的
+  `mxcfb_update_data` 把 `temp`/`flags`/`dither_mode` 放在了 PW3 的 hist 字段位置。
+- 修复：`src/fb.c` 按 FBInk 的 PW3 布局重写 `mxcfb_update_data`（`hist_bw_waveform_mode`、
+  `hist_gray_waveform_mode` 在 `temp`/`flags` 之前，`temp=TEMP_USE_AUTO`）；翻页改为
+  `GC16_FAST + UPDATE_MODE_PARTIAL`（失败依次回退 `GC16 PARTIAL`、`GC16 FULL`），
+  每 N 页清残影仍用 `GC16 + UPDATE_MODE_FULL`；等待完成用 8 字节
+  `mxcfb_update_marker_data` + `_IOWR`。
 
 HTTP 是自写的 socket 客户端（`src/net.c`），只支持 `http://`：Kindle 固件里没有可链接的
 TLS 库，`https://` 会在日志与屏幕上明确报错，等 P2 再考虑移植 mbedTLS。
@@ -422,16 +434,14 @@ typedef struct {
 - 画布：1072×1448，8bpp 灰度，约 1.5 MB。
 - 绘制：白底 → 文本/图片 → 输出到 framebuffer。
 - FBInk 初始化后，用 `fbink_print_raw_data()` 输出整屏或脏区；或用 `fbink_refresh()` 刷新。
-- 刷新策略（2026-12-14 真机修正）：
+- 刷新策略（2026-12-16 v0.6.1 真机修正）：
 
-| 场景 | 波形 | 说明 |
+| 场景 | 波形 / 模式 | 说明 |
 | --- | --- | --- |
-| 翻页 | DU + `UPDATE_MODE_FULL` | 快、不闪；必须整屏重写，见下 |
-| 每 8 页 | GC16 全刷 | 清残影 |
-| 打开菜单/目录 | GL16 局刷 + 必要时全刷 | 保证可读 |
-| 章节切换 | 全刷 | 清除上一章残影 |
-| 图片 | GC16 | 灰度层次 |
-| 输入/设置 | 局刷 | 避免闪烁 |
+| 翻页 | `GC16_FAST` + `UPDATE_MODE_PARTIAL` | 灰度快刷，只更新变化像素、不整屏闪 |
+| 每 8 页 | `GC16` + `UPDATE_MODE_FULL` | 整屏闪一下清残影 |
+| 首屏 / 章节切换 / 菜单 / 主题 / 排版 | `GC16` + `UPDATE_MODE_FULL` | 每次都重画整屏 |
+| 图片 | `GC16` + `UPDATE_MODE_FULL` | 灰度层次 |
 
 - **屏幕独占**：Kindle 框架（`lab126_gui`）在 KUAL 脚本运行时仍会往 `/dev/fb0` 里画
   主页/商城。真机上表现为「书页和商城画面混在一起」以及「翻页刷新不完全」——顶部
@@ -439,11 +449,20 @@ typedef struct {
   启动器在运行阅读器前 `initctl stop lab126_gui`（sysv 固件用
   `/etc/init.d/framework stop`），退出时再 `start`；停任务会向进程组发 SIGTERM，
   所以先 `trap '' TERM` 再停，避免把 KUAL 启动的脚本自己杀掉。
-- 即便如此，翻页也不再用「只更新变化像素」的局刷：每次都把整块画布写回 framebuffer，
-  刷新区域取整屏、`update_mode` 用 `FULL`。多一次 1.5 MB memcpy，但排除了面板与
-  framebuffer 不一致时留下的残像。
-- PW3 的 `MXCFB_SEND_UPDATE` 结构必须 72 字节匹配，否则 `EINVAL`（`src/fb.c` 已按
-  真机验证过的布局定义）。
+- 每次重绘仍把整块画布写回 framebuffer（1.5 MB memcpy），刷新区域取整屏；
+  翻页只是允许驱动按 `PARTIAL` 只处理变化像素。框架已停，不会有别的进程改 fb。
+- **为什么 v0.6.1 之前翻页“没反应”**：`DU` 波形只更新目标像素为纯黑或纯白的点，
+  非黑即白之外的内容会被留在原样。v0.5.0 引入主题后纸色/墨色变成近黑/近白灰阶
+  （如 light 的 249/31），翻页仍用 DU 时 ioctl 成功、页码和进度也在推进，但面板
+  一个像素都不动；菜单/主题/调字号/每 8 页全刷都是 GC16，所以看起来只有翻页坏。
+  修复：翻页改用支持灰度的 `GC16_FAST` + `PARTIAL`（被驱动拒绝时依次退回
+  `GC16 PARTIAL`、`GC16 FULL`），`DU` 不再用于页面刷新。
+- PW3 的 `MXCFB_SEND_UPDATE` 结构是 **72 字节、含 `hist_bw_waveform_mode` /
+  `hist_gray_waveform_mode` 在 `temp` 之前**的 i.MX6 布局（Zelda/Rex 的
+  `dither_mode`/`quant_bit` 字段不在这个位置）。两种布局刚好都是 72 字节，ioctl
+  号相同，字段顺序错时驱动不会报错而是静默读到错的 `temp`/`flags`/hist 值。
+  `src/fb.c` 已按正确布局定义；等待刷新完成用 8 字节
+  `struct mxcfb_update_marker_data`（`_IOWR`），不再走“不支持则延时”的回退。
 - 夜间模式：不建议硬件反色（KPW3 支持有限）；用深灰底 + 浅灰字，减少残影。
 - 禁止：动画、渐变、阴影、圆角、实时模糊。
 
