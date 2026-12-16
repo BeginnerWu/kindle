@@ -373,7 +373,8 @@ static void image_path(const rstate *st, const char *src, char *out, size_t cap)
 
 static void load_image(rstate *st, rimage *im)
 {
-    char path[LR_IMG_SRC + 64];
+    /* The URL-encoded path can be three times the marker's src. */
+    char path[LR_IMG_SRC * 3 + 64];
     char name[48];
     char err[200];
     char *data = NULL;

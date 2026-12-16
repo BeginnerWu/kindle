@@ -214,6 +214,21 @@ static int wait_retry(app *a, int seconds)
 
 /* ---- shelf ------------------------------------------------------------ */
 
+/* Recycles every slot: called after a successful shelf load, so covers that
+ * failed while offline (and were remembered as failures) get another chance
+ * once the network is back. */
+static void reset_covers(app *a)
+{
+    int i;
+
+    for (i = 0; i < APP_COVERS; i++) {
+        lr_image_free(&a->covers[i].img);
+        a->covers[i].book_id = 0;
+        a->covers[i].loaded = 0;
+    }
+    a->cover_next = 0;
+}
+
 /* Returns the cached thumbnail for a book, decoding it on first use. With
  * allow_fetch = 0 it never touches the network: the shelf paints at once and
  * the caller warms the visible covers afterwards, so a slow server delays a
@@ -746,6 +761,7 @@ static int load_shelf(app *a)
     }
     a->shelf_page = 0;
     lr_log("app: shelf has %d books", a->nbooks);
+    reset_covers(a);
     load_folders(a);
     return 0;
 }
