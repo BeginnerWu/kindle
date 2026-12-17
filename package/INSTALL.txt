@@ -1,5 +1,5 @@
-lightreader 0.7.0 - P2 complete: in-screen keyboard, library, shelf management, cover wall, notes/highlights (KUAL)
-=================================================================================================================
+lightreader 0.7.1 - P2 complete + library/shelf/selection-bar fixes from the device (KUAL)
+===================================================================================================
 
 Target: Kindle Paperwhite 3 (KPW3, 7th gen), armel, firmware 5.16.2.1.1
 Requires: jailbreak + KUAL. Nothing here touches the system partition.
@@ -57,6 +57,16 @@ New in 0.7.0:
     triggers one automatic re-login and retry.
 - P2 is now feature-complete. Still deferred on-device: the P1.2 offline-cache
   retest (Wi-Fi could not be toggled on the Kindle during these rounds).
+
+Fixed in 0.7.1 (device feedback):
+- Library screen no longer repaints the whole screen every 500ms while idle;
+  it only repaints after a page turn, tab switch or other action.
+- The text-selection action bar now has two button rows (highlight /
+  underline / wavy on top, write note / cancel below), so all three-character
+  labels fit at large font sizes.
+- Shelf titles use a slightly smaller shelf font (three quarters of the
+  reading size, clamped to 20..48 px) and wrap onto up to two lines in both
+  the list and the cover wall; the author/progress lines use the same face.
 
 Fixed in 0.6.1 (left/right taps or swipes did not repaint the page):
 - The reader had used the DU waveform for page turns. DU only paints pixels

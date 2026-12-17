@@ -2958,25 +2958,37 @@ static void select_bar_rects(rstate *st, irect *bar, irect *hint,
     int width = st->scr->fb.w - 2 * mh;
     int lh = st->line_h;
     int gap = 8;
-    int bw;
+    int pad = 12;
+    int hint_gap = 10;
+    int bw3;
+    int bw2;
     int i;
 
     bar->x = mh;
     bar->w = width;
-    bar->h = 2 * lh + 24 + 16;
+    /* Hint line + two button rows (3 + 2). One row of five buttons does not
+     * fit three-character labels like 下划线 / 波浪线 / 写笔记 at large type. */
+    bar->h = pad + lh + hint_gap + 2 * lh + gap + pad;
     bar->y = st->scr->fb.h - st->cfg->margin_v - bar->h;
     if (bar->y < st->body_top + lh) {
         bar->y = st->body_top + lh;
     }
     hint->x = bar->x + 12;
-    hint->y = bar->y + 10;
+    hint->y = bar->y + pad;
     hint->w = bar->w - 24;
     hint->h = lh;
-    bw = (bar->w - 24 - gap * (SEL_BTN_COUNT - 1)) / SEL_BTN_COUNT;
-    for (i = 0; i < SEL_BTN_COUNT; i++) {
-        btns[i].x = bar->x + 12 + i * (bw + gap);
-        btns[i].y = bar->y + 10 + lh + 8;
-        btns[i].w = bw;
+    bw3 = (bar->w - 24 - 2 * gap) / 3;
+    bw2 = (bar->w - 24 - gap) / 2;
+    for (i = 0; i < 3; i++) {
+        btns[i].x = bar->x + 12 + i * (bw3 + gap);
+        btns[i].y = hint->y + lh + hint_gap;
+        btns[i].w = bw3;
+        btns[i].h = lh;
+    }
+    for (i = 3; i < SEL_BTN_COUNT; i++) {
+        btns[i].x = bar->x + 12 + (i - 3) * (bw2 + gap);
+        btns[i].y = btns[0].y + lh + gap;
+        btns[i].w = bw2;
         btns[i].h = lh;
     }
 }

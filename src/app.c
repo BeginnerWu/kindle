@@ -57,6 +57,8 @@ typedef struct {
 typedef struct {
     lr_config *cfg;
     lr_screen scr;
+    lr_font *shelf_font; /* smaller face for shelf titles (2-line wrap) */
+    int shelf_px;
     lr_net net;
     lr_book *books;
     int nbooks;
@@ -143,6 +145,110 @@ static void list_geometry(app *a, int row_h, int *body_top, int *rows,
     }
 }
 
+/* The shelf uses a slightly smaller face than the reading page so long book
+ * titles wrap onto a second line instead of being cut with an ellipsis. */
+static int shelf_px_for(int font_px)
+{
+    int px = font_px * 3 / 4;
+
+    if (px < 20) {
+        px = 20;
+    }
+    if (px > 48) {
+        px = 48;
+    }
+    return px;
+}
+
+static lr_font *shelf_font_of(const app *a)
+{
+    return a->shelf_font ? a->shelf_font : a->scr.font;
+}
+
+static int shelf_line_h(const app *a)
+{
+    lr_font *f = shelf_font_of(a);
+    int px = a->shelf_font ? a->shelf_px : a->scr.font_px;
+    int lh = lr_font_ascent(f) + lr_font_descent(f) + px / 3;
+
+    return lh < px ? px : lh;
+}
+
+/* End byte offset of the next wrapped line starting at `start`. Always makes
+ * progress by at least one UTF-8 character. */
+static size_t shelf_line_end(lr_font *f, int maxw, const char *s, size_t len,
+                             size_t start)
+{
+    size_t i = start;
+    int w = 0;
+
+    while (i < len) {
+        size_t next = i;
+        uint32_t cp;
+        int adv;
+
+        if (!lr_utf8_next(s, len, &next, &cp)) {
+            break;
+        }
+        adv = lr_font_advance(f, cp);
+        if (i > start && w + adv > maxw) {
+            break;
+        }
+        w += adv;
+        i = next;
+    }
+    return i > start ? i : len;
+}
+
+static int shelf_title_lines(lr_font *f, int maxw, const char *s,
+                             int max_lines)
+{
+    size_t len = strlen(s);
+    size_t pos = 0;
+    int lines = 0;
+
+    while (pos < len && lines < max_lines) {
+        pos = shelf_line_end(f, maxw, s, len, pos);
+        lines++;
+    }
+    return lines > 0 ? lines : 1;
+}
+
+/* Draws a title wrapped to at most `max_lines`; the final line gets an
+ * ellipsis when the text still does not fit. `top` is the top of the first
+ * line box. */
+static void shelf_draw_title(lr_canvas *c, lr_font *f, int x, int cx,
+                             int centered, int top, int step, int maxw,
+                             const char *s, int max_lines)
+{
+    size_t len = strlen(s);
+    size_t pos = 0;
+    int asc = lr_font_ascent(f);
+    int desc = lr_font_descent(f);
+    int line = 0;
+
+    while (pos < len && line < max_lines) {
+        size_t end = shelf_line_end(f, maxw, s, len, pos);
+        int base = top + line * step + (step - asc - desc) / 2 + asc;
+
+        if (line == max_lines - 1 && end < len) {
+            if (centered) {
+                lr_draw_fit_center(c, f, cx, base, maxw, s + pos);
+            } else {
+                lr_draw_fit(c, f, x, base, maxw, s + pos);
+            }
+        } else if (centered) {
+            int w = lr_measure(f, s, pos, end);
+
+            lr_draw_run(c, f, cx - w / 2, base, s, pos, end, 0);
+        } else {
+            lr_draw_run(c, f, x, base, s, pos, end, 0);
+        }
+        pos = end;
+        line++;
+    }
+}
+
 /* Thumbnails scale with the reading font so a large-face shelf does not look
  * like a list of stamps; 3:4 is close to the 144x200 covers the server makes. */
 static void shelf_cover_size(const app *a, int *w, int *h)
@@ -163,7 +269,8 @@ static int shelf_row_h(const app *a)
 {
     int cw;
     int ch;
-    int text_h = 3 * a->scr.line_h + a->scr.line_h / 4;
+    int sh = shelf_line_h(a);
+    int text_h = 4 * sh + sh / 4; /* 2 title lines + author + progress */
 
     shelf_cover_size(a, &cw, &ch);
     (void)cw;
@@ -683,8 +790,8 @@ static void grid_geometry(app *a, int *top, int *ftop, int *rows, int *cw,
         gap = 8;
     }
     *cell_w = (width - (cols - 1) * gap) / cols;
-    *cell_h = *ch + a->scr.line_h / 3 + a->scr.line_h +
-              a->scr.line_h * 3 / 4 + a->scr.line_h / 3;
+    *cell_h = *ch + a->scr.line_h / 3 + 3 * shelf_line_h(a) +
+              shelf_line_h(a) / 4;
     *rows = (*ftop - *top) / *cell_h;
     if (*rows < 1) {
         *rows = 1;
@@ -750,6 +857,10 @@ static void paint_shelf_grid(app *a, int page)
     const lr_theme *th = lr_theme_get(a->cfg->theme);
     lr_canvas *c = &a->scr.cv;
     lr_font *f = a->scr.font;
+    lr_font *sf = shelf_font_of(a);
+    int sh = shelf_line_h(a);
+    int sasc = lr_font_ascent(sf);
+    int sdesc = lr_font_descent(sf);
     int mh = a->cfg->margin_h;
     int right = a->scr.fb.w - mh;
     int width = a->scr.fb.w - 2 * mh;
@@ -801,10 +912,10 @@ static void paint_shelf_grid(app *a, int page)
         int cx = mh + col * (cell_w + gap);
         int cy = top + row * cell_h;
         int ix = cx + (cell_w - cw) / 2;
+        int ty;
+        int nlines;
         int base;
-        size_t fit;
-        int cut;
-        int tw;
+        const char *t;
 
         if (idx < 0) {
             break;
@@ -820,20 +931,13 @@ static void paint_shelf_grid(app *a, int page)
         lr_canvas_fill_rect(c, ix, cy, 1, ch, th->muted);
         lr_canvas_fill_rect(c, ix + cw - 1, cy, 1, ch, th->muted);
 
-        base = cy + ch + a->scr.line_h / 3 + ascent;
+        t = b->title[0] ? b->title : "(no title)";
+        nlines = shelf_title_lines(sf, cell_w, t, 2);
+        ty = cy + ch + ((cell_h - ch) - (nlines + 1) * sh) / 2;
         lr_canvas_set_ink(c, th->ink);
-        {
-            const char *t = b->title[0] ? b->title : "(no title)";
-
-            tw = lr_fit_prefix(f, cell_w, t, &fit, &cut);
-            lr_draw_run(c, f, cx + (cell_w - (tw + (cut ? lr_font_advance(f, 0x2026) : 0))) / 2,
-                        base, t, 0, fit, 0);
-            if (cut) {
-                lr_draw_glyph(c, f, cx + (cell_w - (tw + lr_font_advance(f, 0x2026))) / 2 + tw,
-                              base, 0x2026);
-            }
-        }
-        base += a->scr.line_h * 3 / 4;
+        shelf_draw_title(c, sf, cx, cx + cell_w / 2, 1, ty, sh, cell_w, t,
+                         2);
+        base = ty + nlines * sh + (sh - sasc - sdesc) / 2 + sasc;
         lr_canvas_set_ink(c, th->muted);
         if (b->author[0]) {
             snprintf(buf, sizeof(buf), "%.0f%% · %s", b->progress_percent,
@@ -841,7 +945,7 @@ static void paint_shelf_grid(app *a, int page)
         } else {
             snprintf(buf, sizeof(buf), "%.0f%%", b->progress_percent);
         }
-        lr_draw_fit_center(c, f, cx + cell_w / 2, base, cell_w - 8, buf);
+        lr_draw_fit_center(c, sf, cx + cell_w / 2, base, cell_w - 8, buf);
         lr_canvas_set_ink(c, th->ink);
     }
 
@@ -867,6 +971,10 @@ static void paint_shelf(app *a, int page, int rows)
     const lr_theme *th = lr_theme_get(a->cfg->theme);
     lr_canvas *c = &a->scr.cv;
     lr_font *f = a->scr.font;
+    lr_font *sf = shelf_font_of(a);
+    int sh = shelf_line_h(a);
+    int sasc = lr_font_ascent(sf);
+    int sdesc = lr_font_descent(sf);
     int mh = a->cfg->margin_h;
     int right = a->scr.fb.w - mh;
     int width = a->scr.fb.w - 2 * mh;
@@ -915,6 +1023,9 @@ static void paint_shelf(app *a, int page, int rows)
         int tx;
         int base;
         int maxw;
+        int ty;
+        int nlines;
+        const char *t;
 
         if (idx < 0) {
             break;
@@ -939,16 +1050,17 @@ static void paint_shelf(app *a, int page, int rows)
         if (maxw < a->scr.line_h) {
             maxw = a->scr.line_h;
         }
-        base = rtop + (row_h - 3 * a->scr.line_h) / 2 + ascent;
+        t = b->title[0] ? b->title : "(no title)";
+        nlines = shelf_title_lines(sf, maxw, t, 2);
+        ty = rtop + (row_h - (nlines + 2) * sh) / 2;
 
         lr_canvas_set_ink(c, th->ink);
-        lr_draw_fit(c, f, tx, base, maxw,
-                    b->title[0] ? b->title : "(no title)");
-        base += a->scr.line_h;
+        shelf_draw_title(c, sf, tx, tx + maxw / 2, 0, ty, sh, maxw, t, 2);
 
+        base = ty + nlines * sh + (sh - sasc - sdesc) / 2 + sasc;
         lr_canvas_set_ink(c, th->muted);
-        lr_draw_fit(c, f, tx, base, maxw, b->author[0] ? b->author : " ");
-        base += a->scr.line_h;
+        lr_draw_fit(c, sf, tx, base, maxw, b->author[0] ? b->author : " ");
+        base += sh;
 
         if (b->chapter_title[0]) {
             snprintf(buf, sizeof(buf), "%.0f%% · %s", b->progress_percent,
@@ -956,7 +1068,7 @@ static void paint_shelf(app *a, int page, int rows)
         } else {
             snprintf(buf, sizeof(buf), "%.0f%%", b->progress_percent);
         }
-        lr_draw_fit(c, f, tx, base, maxw, buf);
+        lr_draw_fit(c, sf, tx, base, maxw, buf);
         lr_canvas_set_ink(c, th->ink);
 
         if (i + 1 < rows && k + 1 < total) {
@@ -2771,6 +2883,14 @@ static int library_screen(app *a)
 {
     int page;
     int turns = 0;
+    int dirty = 1;
+    int top = 0;
+    int rows = 1;
+    int ftop = 0;
+    int row_h = 1;
+    int nf = 0;
+    int nentries = 0;
+    int pages = 1;
 
     if (lib_ensure_online(a) != 0) {
         app_flash(a, "离线，书库不可用", "点书架底部重新联网");
@@ -2790,34 +2910,30 @@ static int library_screen(app *a)
     a->lib_page = 0;
 
     for (;;) {
-        int top;
-        int rows;
-        int ftop;
-        int row_h;
-        int nf;
-        int nentries;
-        int pages;
         lr_touch_ev ev;
         int got;
 
         if (g_quit) {
             return -1;
         }
-        lib_geometry(a, &top, &rows, &ftop, &row_h, NULL);
-        nf = lib_folder_count(a);
-        nentries = nf + a->nlib_books;
-        pages = (nentries + rows - 1) / rows;
-        if (pages < 1) {
-            pages = 1;
+        if (dirty) {
+            lib_geometry(a, &top, &rows, &ftop, &row_h, NULL);
+            nf = lib_folder_count(a);
+            nentries = nf + a->nlib_books;
+            pages = (nentries + rows - 1) / rows;
+            if (pages < 1) {
+                pages = 1;
+            }
+            if (page >= pages) {
+                page = pages - 1;
+            }
+            if (page < 0) {
+                page = 0;
+            }
+            paint_library(a, page, rows, top, ftop, row_h);
+            lr_screen_present(&a->scr, 1);
+            dirty = 0;
         }
-        if (page >= pages) {
-            page = pages - 1;
-        }
-        if (page < 0) {
-            page = 0;
-        }
-        paint_library(a, page, rows, top, ftop, row_h);
-        lr_screen_present(&a->scr, 1);
 
         got = lr_touch_wait(&a->scr.touch, 500, &ev);
         if (got < 0) {
@@ -2832,6 +2948,7 @@ static int library_screen(app *a)
             return 0;
         }
         if (ev.kind == LR_GESTURE_SWIPE_LEFT) {
+            dirty = 1;
             if (page + 1 < pages) {
                 page++;
                 turns++;
@@ -2844,6 +2961,7 @@ static int library_screen(app *a)
             continue;
         }
         if (ev.kind == LR_GESTURE_SWIPE_RIGHT) {
+            dirty = 1;
             if (page > 0) {
                 page--;
                 turns++;
@@ -2853,6 +2971,7 @@ static int library_screen(app *a)
         if (ev.kind != LR_GESTURE_TAP) {
             continue;
         }
+        dirty = 1;
 
         if (ev.y >= ftop) {
             a->lib_sort = (a->lib_sort + 1) % 5;
@@ -3482,6 +3601,14 @@ int lr_app_run(lr_config *cfg)
         goto done;
     }
 
+    a.shelf_px = shelf_px_for(cfg->font_size);
+    a.shelf_font = lr_font_open(a.scr.font_path, a.shelf_px);
+    if (!a.shelf_font) {
+        lr_log("app: shelf font at %d px failed; using reading font",
+               a.shelf_px);
+        a.shelf_px = cfg->font_size;
+    }
+
     if (!a.scr.touch_open) {
         lr_screen_message(&a.scr, "无法打开触摸屏", cfg->touch_device);
         lr_screen_wait_touch(&a.scr, 15000);
@@ -3625,6 +3752,10 @@ done:
     lr_api_public_free(a.pub_libs);
     lr_api_public_free(a.lib_folders);
     free(a.shelf_sel);
+    if (a.shelf_font) {
+        lr_font_close(a.shelf_font);
+        a.shelf_font = NULL;
+    }
     lr_screen_close(&a.scr);
     return rc;
 }
