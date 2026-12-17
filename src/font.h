@@ -52,6 +52,17 @@ int lr_font_can_render(lr_font *f, uint32_t cp);
  * Chinese face in .otf form or outside the scanned directories. */
 int lr_font_find(const char *explicit_path, int need_cjk, char *out,
                  size_t cap);
+/* One selectable face: discovered by the same scan as lr_font_find(), with a
+ * short display name (the file stem, or a friendly name for known fonts). */
+typedef struct {
+    char path[512];
+    char name[96];
+} lr_font_entry;
+
+/* Every discovered face that can actually rasterise Chinese, in discovery
+ * order (user fonts in lightreader/fonts first). Writes at most `max` entries
+ * and returns how many were written. */
+int lr_font_cjk_list(lr_font_entry *out, int max);
 /* Debug dump of every font candidate, for `lightreader --fonts`. */
 void lr_font_list(void);
 

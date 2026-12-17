@@ -27,9 +27,13 @@ typedef struct {
 /* Local text file from cfg->text_file. Returns 0 on a normal exit. */
 int lr_reader_run(lr_config *cfg);
 
+/* lr_reader_run_book() result codes: 0 when the user returned to the shelf
+ * (menu back icon) or reading ended, LR_READER_TO_TOC when the reader menu
+ * asked for the table of contents, and >1 on a startup failure. */
+enum { LR_READER_TO_TOC = 1 };
+
 /* Reads one book, starting at prog (may be NULL) and writing the last
- * position back into prog. Returns 0 when the user long-pressed out of the
- * reader (the caller then shows the toc). */
+ * position back into prog. */
 int lr_reader_run_book(lr_config *cfg, lr_screen *scr,
                        lr_book_session *book, lr_progress *prog);
 

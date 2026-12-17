@@ -442,6 +442,91 @@ int lr_font_find(const char *explicit_path, int need_cjk, char *out,
     return 1;
 }
 
+static void font_display_name(const char *path, char *out, size_t cap)
+{
+    static const struct {
+        const char *needle;
+        const char *label;
+    } known[] = {
+        {"wqy-microhei", "文泉驿微米黑"},
+        {"wqy-zenhei", "文泉驿正黑"},
+        {"lxgw", "霞鹜文楷"},
+        {"notoserif", "思源宋体"},
+        {"notosans", "思源黑体"},
+        {"sourcehan", "思源黑体"},
+    };
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? slash + 1 : path;
+    const char *dot = strrchr(base, '.');
+    size_t n = (dot && dot != base) ? (size_t)(dot - base) : strlen(base);
+    char lower[128];
+    size_t i;
+    size_t k;
+
+    if (n >= sizeof(lower)) {
+        n = sizeof(lower) - 1;
+    }
+    for (i = 0; i < n; i++) {
+        lower[i] = (char)tolower((unsigned char)base[i]);
+    }
+    lower[n] = '\0';
+
+    for (k = 0; k < sizeof(known) / sizeof(known[0]); k++) {
+        if (strstr(lower, known[k].needle) != NULL) {
+            snprintf(out, cap, "%s", known[k].label);
+            return;
+        }
+    }
+
+    if (n >= cap) {
+        n = cap - 1;
+        while (n > 0 && ((unsigned char)base[n] & 0xC0) == 0x80) {
+            n--;
+        }
+    }
+    memcpy(out, base, n);
+    out[n] = '\0';
+}
+
+int lr_font_cjk_list(lr_font_entry *out, int max)
+{
+    font_cand list[LR_MAX_CAND];
+    int count = collect_fonts(list);
+    int n = 0;
+    int i;
+
+    if (!out || max <= 0) {
+        return 0;
+    }
+    for (i = 0; i < count && n < max; i++) {
+        lr_font *f;
+        int dup = 0;
+        int k;
+
+        for (k = 0; k < n; k++) {
+            if (strcmp(out[k].path, list[i].path) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        f = lr_font_open(list[i].path, 16);
+        if (!f) {
+            continue;
+        }
+        if (lr_font_can_render(f, 0x4E2D) && lr_font_can_render(f, 0x6587)) {
+            snprintf(out[n].path, sizeof(out[n].path), "%s", list[i].path);
+            font_display_name(list[i].path, out[n].name,
+                              sizeof(out[n].name));
+            n++;
+        }
+        lr_font_close(f);
+    }
+    return n;
+}
+
 void lr_font_list(void)
 {
     font_cand list[LR_MAX_CAND];

@@ -15,8 +15,8 @@ typedef enum {
     LR_GESTURE_TAP,
     LR_GESTURE_SWIPE_LEFT,  /* finger moved left  → next page */
     LR_GESTURE_SWIPE_RIGHT, /* finger moved right → previous page */
-    LR_GESTURE_SWIPE_UP,    /* finger moved up    → larger text */
-    LR_GESTURE_SWIPE_DOWN,  /* finger moved down  → smaller text */
+    LR_GESTURE_SWIPE_UP,    /* finger moved up    → unused by reader */
+    LR_GESTURE_SWIPE_DOWN,  /* finger moved down  → unused by reader */
     LR_GESTURE_LONG         /* held roughly still */
 } lr_gesture;
 

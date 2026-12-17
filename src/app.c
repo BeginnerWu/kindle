@@ -165,6 +165,22 @@ static lr_font *shelf_font_of(const app *a)
     return a->shelf_font ? a->shelf_font : a->scr.font;
 }
 
+/* The reader can change the face and reading size while a book is open;
+ * reopen the shelf's smaller face so the lists keep matching config.ini. */
+static void refresh_shelf_font(app *a)
+{
+    int px = shelf_px_for(a->cfg->font_size);
+    lr_font *nf = lr_font_open(a->scr.font_path, px);
+
+    if (!nf) {
+        lr_log("app: shelf font at %d px failed; keeping previous", px);
+        return;
+    }
+    lr_font_close(a->shelf_font);
+    a->shelf_font = nf;
+    a->shelf_px = px;
+}
+
 static int shelf_line_h(const app *a)
 {
     lr_font *f = shelf_font_of(a);
@@ -3192,7 +3208,7 @@ static void paint_toc(app *a, lr_book_session *bs, int current, int page,
         }
     }
 
-    lr_draw_text(c, f, mh, footer_base, "点章节打开·左右翻页·长按返回");
+    lr_draw_text(c, f, mh, footer_base, "点章节打开·左右翻页·点顶部返回");
     lr_canvas_hline(c, mh, footer_base - ascent - 6, width, 1, th->muted);
 }
 
@@ -3388,17 +3404,22 @@ static int open_book_screen(app *a, lr_book *book)
 
     for (;;) {
         int picked;
+        int rrc;
 
         install_signals();
         if (g_quit) {
             break;
         }
         /* Open straight at the saved chapter and percentage, like the App
-         * does; the TOC is one long press away. */
-        lr_reader_run_book(a->cfg, &a->scr, &session, &prog);
+         * does. The TOC is reached from the reader menu; the menu's back
+         * icon returns here directly. */
+        rrc = lr_reader_run_book(a->cfg, &a->scr, &session, &prog);
         chapter = prog.chapter_index;
         install_signals();
         if (g_quit || lr_reader_stopped()) {
+            break;
+        }
+        if (rrc != LR_READER_TO_TOC) {
             break;
         }
         picked = toc_screen(a, &session, chapter);
@@ -3415,6 +3436,7 @@ static int open_book_screen(app *a, lr_book *book)
         return -1;
     }
 
+    refresh_shelf_font(a);
     book->progress_percent = prog.progress_percent;
     book->chapter_index = prog.chapter_index;
     snprintf(book->chapter_title, sizeof(book->chapter_title), "%s",

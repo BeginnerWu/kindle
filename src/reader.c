@@ -62,6 +62,7 @@ typedef struct {
 
 enum {
     STYLE_FONT = 1,
+    STYLE_FONT_FACE,
     STYLE_LINE,
     STYLE_MARGIN_H,
     STYLE_MARGIN_V,
@@ -70,6 +71,8 @@ enum {
     STYLE_THEME_PREV,
     STYLE_THEME_NEXT
 };
+
+#define READER_MAX_FONTS 32
 
 typedef struct {
     lr_config *cfg;
@@ -105,6 +108,7 @@ typedef struct {
 
     rmode mode;
     int go_toc; /* menu "目录" asks the caller to show the TOC */
+    int go_shelf; /* menu back icon returns straight to the shelf */
     char notice[512];
     long long notice_until;
     lr_bookmark *bms;
@@ -135,6 +139,14 @@ typedef struct {
     int img_wait; /* a page asked for a bitmap that is not loaded yet */
     int img_load; /* the second paint may block on the network */
     long img_tick; /* last-used clock for bitmap eviction */
+
+    /* Typography settings use a compact fixed-size face instead of the
+     * reading size, so the panel stays usable at 72 px body text. */
+    lr_font *ui_font;
+    int fonts_loaded;
+    lr_font_entry fonts[READER_MAX_FONTS];
+    int nfonts;
+    int font_sel;
 } rstate;
 
 static void repaint_view(rstate *st, int full);
@@ -1045,7 +1057,6 @@ static void paint_page(rstate *st)
     int justify = strcmp(st->cfg->align, "left") != 0;
     int first;
     int last;
-    char buf[160];
 
     first = st->lay.pages ? st->lay.pages[st->page] : 0;
     last = (st->page + 1 < st->lay.npages) ? st->lay.pages[st->page + 1]
@@ -1055,20 +1066,53 @@ static void paint_page(rstate *st)
     lr_canvas_set_ink(c, th->ink);
     lr_canvas_clear(c, th->paper);
 
-    /* Header: chapter (or file) name on the left, page counter on the right. */
-    snprintf(buf, sizeof(buf), "%d / %d", st->page + 1, st->lay.npages);
-    lr_draw_text_right(c, f, right, st->header_base, buf);
+    /* Header: chapter title on the left; page counter and reading progress on
+     * the right. When the type is too large for both percentages, drop the
+     * chapter one first and then the labels, keeping the title readable. */
     {
+        int pct = (int)(global_percent(st) + 0.5);
+        int cpct = (int)(chapter_percent_value(st) + 0.5);
+        char full[128];
+        char compact[96];
+        char plain[64];
+        const char *info;
+        int max_info;
+        int info_w;
+        int title_w;
         char htitle[sizeof(st->title) + 16];
+
+        if (st->book) {
+            snprintf(full, sizeof(full), "%d/%d · 全书 %d%% · 本章 %d%%",
+                     st->page + 1, st->lay.npages, pct, cpct);
+            snprintf(compact, sizeof(compact), "%d/%d · 全书 %d%%",
+                     st->page + 1, st->lay.npages, pct);
+            snprintf(plain, sizeof(plain), "%d/%d · %d%%",
+                     st->page + 1, st->lay.npages, pct);
+        } else {
+            snprintf(full, sizeof(full), "%d/%d · %d%%", st->page + 1,
+                     st->lay.npages, pct);
+            snprintf(compact, sizeof(compact), "%s", full);
+            snprintf(plain, sizeof(plain), "%s", full);
+        }
+        max_info = st->width * 66 / 100;
+        info = plain;
+        if (lr_measure(f, full, 0, strlen(full)) <= max_info) {
+            info = full;
+        } else if (lr_measure(f, compact, 0, strlen(compact)) <= max_info) {
+            info = compact;
+        }
+        info_w = lr_measure(f, info, 0, strlen(info));
+        lr_draw_text_right(c, f, right, st->header_base, info);
 
         if (st->book && st->book->offline) {
             snprintf(htitle, sizeof(htitle), "%s（离线）", st->title);
         } else {
             snprintf(htitle, sizeof(htitle), "%s", st->title);
         }
-        lr_draw_fit(c, f, mh, st->header_base,
-                    st->width - lr_measure(f, buf, 0, strlen(buf)) - 24,
-                    htitle);
+        title_w = st->width - info_w - 20;
+        if (title_w > 0) {
+            lr_draw_fit(c, f, mh, st->header_base, title_w, htitle);
+        }
     }
     lr_canvas_hline(c, mh, st->sep_top, st->width, 1, th->muted);
 
@@ -1084,34 +1128,13 @@ static void paint_page(rstate *st)
         paint_text_lines(st, first, last, justify);
     }
 
-    /* Footer. */
+    /* Footer: just the gesture reminder; page and progress live at the top. */
     {
-        int pct = (int)(global_percent(st) + 0.5);
-        int cpct = (int)(chapter_percent_value(st) + 0.5);
         int fy = st->footer_base - st->ascent - 6;
-        char pctbuf[64];
-        int pw;
-        const char *hint = st->book ? "点中菜单·点右翻页·长按目录"
-                                    : "点中菜单·点右翻页·长按退出";
 
         lr_canvas_hline(c, mh, fy, st->width, 1, th->muted);
-        if (st->book) {
-            snprintf(pctbuf, sizeof(pctbuf), "全书 %d%% · 本章 %d%%", pct,
-                     cpct);
-        } else {
-            snprintf(pctbuf, sizeof(pctbuf), "%d%%", pct);
-        }
-        lr_draw_text(c, f, mh, st->footer_base, pctbuf);
-        pw = lr_measure(f, pctbuf, 0, strlen(pctbuf));
-        /* The hint is drawn at reading size, so at large sizes it no longer
-         * fits beside the percentages; keep the shorter form then. */
-        if (pw + 28 + lr_measure(f, hint, 0, strlen(hint)) > st->width) {
-            hint = st->book ? "点中菜单·长按目录" : "点右翻页·长按退出";
-        }
-        if (pw + 28 + lr_measure(f, hint, 0, strlen(hint)) > st->width) {
-            hint = st->book ? "长按目录" : "长按退出";
-        }
-        lr_draw_text_right(c, f, right, st->footer_base, hint);
+        lr_draw_fit(c, f, mh, st->footer_base, st->width,
+                    "点中菜单·点左/右翻页");
     }
 }
 
@@ -1157,29 +1180,65 @@ static void draw_frame(lr_canvas *c, int x, int y, int w, int h,
     lr_canvas_fill_rect(c, x + w - thickness, y, thickness, h, v);
 }
 
-static void draw_box_button(rstate *st, const irect *r, const char *label,
-                            unsigned char fill, unsigned char border)
+static void draw_box_label(lr_canvas *c, lr_font *f, const irect *r,
+                           const char *label, unsigned char fill,
+                           unsigned char border)
 {
-    lr_canvas *c = &st->scr->cv;
-    lr_font *f = st->scr->font;
-
     lr_canvas_fill_rect(c, r->x, r->y, r->w, r->h, fill);
     draw_frame(c, r->x, r->y, r->w, r->h, 2, border);
     lr_draw_fit_center(c, f, r->x + r->w / 2, box_baseline(f, r),
                        r->w - 16, label);
 }
 
-/* The menu has eight large buttons: a 2x4 grid in the middle of the page.
- * The button height shrinks on very large type so the panel always fits. */
-enum { MENU_COUNT = 8, SETTINGS_ROWS = 6 };
+static void draw_box_button(rstate *st, const irect *r, const char *label,
+                            unsigned char fill, unsigned char border)
+{
+    draw_box_label(&st->scr->cv, st->scr->font, r, label, fill, border);
+}
 
-static void menu_layout(rstate *st, irect *panel, irect items[MENU_COUNT])
+/* A left-pointing arrow drawn from rectangles: no dependency on the font
+ * having U+2190, and crisp at any size. */
+static void draw_back_arrow(lr_canvas *c, const irect *r, unsigned char ink)
+{
+    int size = r->w < r->h ? r->w : r->h;
+    int len = size * 46 / 100;
+    int head = size * 28 / 100;
+    int th = size * 9 / 100;
+    int cx = r->x + r->w / 2;
+    int cy = r->y + r->h / 2;
+    int tipx;
+    int i;
+
+    if (th < 3) {
+        th = 3;
+    }
+    if (len < 12) {
+        len = 12;
+    }
+    tipx = cx - len / 2;
+    lr_canvas_fill_rect(c, tipx, cy - th / 2, len, th, ink);
+    for (i = 0; i < head; i++) {
+        int x = tipx + i;
+
+        lr_canvas_fill_rect(c, x, cy - i - th / 2, th, th, ink);
+        lr_canvas_fill_rect(c, x, cy + i - th / 2 + 1, th, th, ink);
+    }
+}
+
+/* The menu has eight large buttons: a 2x4 grid in the middle of the page.
+ * The button height shrinks on very large type so the panel always fits.
+ * The panel header carries a back button that returns straight to the shelf. */
+enum { MENU_COUNT = 8 };
+
+static void menu_layout(rstate *st, irect *panel, irect items[MENU_COUNT],
+                        irect *back)
 {
     int w = st->scr->fb.w;
     int h = st->scr->fb.h;
     int mx = w / 8;
     int pad = 28;
     int gap = 20;
+    int head_h = st->line_h < 76 ? 76 : st->line_h;
     int btn_h = st->line_h * 2;
     int cols = 2;
     int rows = 4;
@@ -1195,16 +1254,15 @@ static void menu_layout(rstate *st, irect *panel, irect items[MENU_COUNT])
     }
     panel_w = w - 2 * mx;
     item_w = (panel_w - 2 * pad - gap) / cols;
-    panel_h = pad + st->line_h + gap + rows * btn_h + (rows - 1) * gap + pad;
+    panel_h = pad + head_h + gap + rows * btn_h + (rows - 1) * gap + pad;
     if (panel_h > h - 80) {
-        int avail = h - 80 - 2 * pad - st->line_h - gap - (rows - 1) * gap;
+        int avail = h - 80 - 2 * pad - head_h - gap - (rows - 1) * gap;
 
         btn_h = avail / rows;
         if (btn_h < 40) {
             btn_h = 40;
         }
-        panel_h = pad + st->line_h + gap + rows * btn_h + (rows - 1) * gap +
-                  pad;
+        panel_h = pad + head_h + gap + rows * btn_h + (rows - 1) * gap + pad;
     }
     px = (w - panel_w) / 2;
     py = (h - panel_h) / 2;
@@ -1215,12 +1273,16 @@ static void menu_layout(rstate *st, irect *panel, irect items[MENU_COUNT])
     panel->y = py;
     panel->w = panel_w;
     panel->h = panel_h;
+    back->x = px + pad;
+    back->y = py + pad;
+    back->w = head_h;
+    back->h = head_h;
     for (i = 0; i < MENU_COUNT; i++) {
         int col = i % cols;
         int row = i / cols;
 
         items[i].x = px + pad + col * (item_w + gap);
-        items[i].y = py + pad + st->line_h + gap + row * (btn_h + gap);
+        items[i].y = py + pad + head_h + gap + row * (btn_h + gap);
         items[i].w = item_w;
         items[i].h = btn_h;
     }
@@ -1233,6 +1295,7 @@ static void paint_menu(rstate *st)
     lr_font *f = st->scr->font;
     irect panel;
     irect items[MENU_COUNT];
+    irect back;
     static const char *const labels[MENU_COUNT] = {
         "目录", "添加书签", "书签列表", "笔记列表",
         "文本选择", "排版设置", "主题", "关闭"
@@ -1242,12 +1305,16 @@ static void paint_menu(rstate *st)
 
     paint_page(st);
     lr_canvas_set_ink(c, th->ink);
-    menu_layout(st, &panel, items);
+    menu_layout(st, &panel, items, &back);
     /* A dark rim separates the panel from the page underneath. */
     lr_canvas_fill_rect(c, panel.x - 4, panel.y - 4, panel.w + 8,
                         panel.h + 8, th->muted);
     lr_canvas_fill_rect(c, panel.x, panel.y, panel.w, panel.h, th->panel);
-    lr_draw_text(c, f, panel.x + 28, panel.y + 28 + lr_font_ascent(f),
+    lr_canvas_fill_rect(c, back.x, back.y, back.w, back.h, th->paper);
+    draw_frame(c, back.x, back.y, back.w, back.h, 2, th->muted);
+    draw_back_arrow(c, &back, th->ink);
+    lr_canvas_set_ink(c, th->ink);
+    lr_draw_text(c, f, back.x + back.w + 18, box_baseline(f, &back),
                  "阅读菜单");
     for (i = 0; i < MENU_COUNT; i++) {
         const char *label = labels[i];
@@ -1261,98 +1328,192 @@ static void paint_menu(rstate *st)
     }
 }
 
-static int settings_line_h(rstate *st)
+/* ---- typography settings ---------------------------------------------- */
+
+/* A fixed compact face keeps all seven rows readable even when the reading
+ * font is 72 px; it is reopened with the same file when the face changes. */
+#define SETTINGS_UI_PX 36
+
+enum { SETTINGS_ROWS = 7 };
+enum {
+    SET_ROW_FONT = 0,
+    SET_ROW_SIZE,
+    SET_ROW_LINE,
+    SET_ROW_MARGIN_H,
+    SET_ROW_MARGIN_V,
+    SET_ROW_ALIGN,
+    SET_ROW_THEME
+};
+
+typedef struct {
+    irect back;
+    irect done;
+    irect minus[SETTINGS_ROWS];
+    irect val[SETTINGS_ROWS];
+    irect plus[SETTINGS_ROWS];
+    int row_top;
+    int row_h;
+    int label_x;
+    int hint_base;
+} settings_ui;
+
+static lr_font *ui_font_of(rstate *st)
 {
-    /* Very large reading sizes would push the six rows off the panel; the
-     * controls keep a fixed line box while labels still use the reader font. */
-    return st->line_h > 88 ? 88 : st->line_h;
+    return st->ui_font ? st->ui_font : st->scr->font;
 }
 
-static int settings_rows_top(rstate *st)
+static void ensure_ui_font(rstate *st)
 {
-    return st->body_top + 12;
+    if (st->ui_font) {
+        return;
+    }
+    st->ui_font = lr_font_open(st->scr->font_path, SETTINGS_UI_PX);
+    if (!st->ui_font) {
+        lr_log("reader: ui font at %d px failed; using reading font",
+               SETTINGS_UI_PX);
+    }
 }
 
-static int settings_row_h(rstate *st)
+static void font_stem_name(const char *path, char *out, size_t cap)
 {
-    int lh = settings_line_h(st);
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? slash + 1 : path;
+    const char *dot = strrchr(base, '.');
+    size_t n = (dot && dot != base) ? (size_t)(dot - base) : strlen(base);
 
-    return lh + lh / 4;
+    if (n >= cap) {
+        n = cap - 1;
+        while (n > 0 && ((unsigned char)base[n] & 0xC0) == 0x80) {
+            n--;
+        }
+    }
+    memcpy(out, base, n);
+    out[n] = '\0';
 }
 
-static void settings_row_rects(rstate *st, int row, irect *minus,
-                               irect *val, irect *plus)
+static void ensure_font_choices(rstate *st)
 {
-    int mh = st->cfg->margin_h;
-    int width = st->scr->fb.w - 2 * mh;
-    int right = st->scr->fb.w - mh;
-    int ry = settings_rows_top(st) + row * settings_row_h(st);
-    int rh = settings_row_h(st);
-    int bh = settings_line_h(st);
-    int bw = bh * 5 / 4;
-    int label_w = width * 32 / 100;
-    int ctrl_x;
+    int i;
+    int found = -1;
 
-    if (bw < 64) {
-        bw = 64;
+    if (st->fonts_loaded) {
+        return;
     }
-    if (label_w < 130) {
-        label_w = 130;
+    st->fonts_loaded = 1;
+    st->nfonts = lr_font_cjk_list(st->fonts, READER_MAX_FONTS);
+    for (i = 0; i < st->nfonts; i++) {
+        if (strcmp(st->fonts[i].path, st->scr->font_path) == 0) {
+            found = i;
+            break;
+        }
     }
-    ctrl_x = mh + label_w;
-    if (ctrl_x + 2 * bw + 20 > right) {
-        ctrl_x = right - 2 * bw - 20;
+    if (found < 0) {
+        if (st->nfonts < READER_MAX_FONTS) {
+            found = st->nfonts++;
+        } else {
+            found = READER_MAX_FONTS - 1;
+        }
+        snprintf(st->fonts[found].path, sizeof(st->fonts[found].path), "%s",
+                 st->scr->font_path);
+        font_stem_name(st->scr->font_path, st->fonts[found].name,
+                       sizeof(st->fonts[found].name));
     }
-    if (ctrl_x < mh) {
-        ctrl_x = mh;
-    }
-    minus->x = ctrl_x;
-    minus->y = ry + (rh - bh) / 2;
-    minus->w = bw;
-    minus->h = bh;
-    plus->x = right - bw;
-    plus->y = minus->y;
-    plus->w = bw;
-    plus->h = bh;
-    val->x = minus->x + bw + 8;
-    val->y = minus->y;
-    val->w = plus->x - 8 - val->x;
-    if (val->w < 8) {
-        val->w = 8;
-    }
-    val->h = bh;
+    st->font_sel = found;
+    lr_log("reader: %d selectable font(s), current=%s", st->nfonts,
+           st->fonts[found].name);
 }
 
-static irect settings_done_rect(rstate *st)
+static void settings_layout(rstate *st, settings_ui *u)
 {
-    irect r;
+    int w = st->scr->fb.w;
+    int h = st->scr->fb.h;
+    int edge = 64;
+    int label_w = 200;
+    int bw = 92;
+    int bh = 84;
+    int gap = 12;
+    int lx = edge;
+    int mx = lx + label_w + 16;
+    int px = w - edge - bw;
+    int vx = mx + bw + gap;
+    int vw = px - gap - vx;
+    int rows_end;
+    int i;
 
-    r.x = st->cfg->margin_h;
-    r.w = st->scr->fb.w - 2 * st->cfg->margin_h;
-    r.h = settings_line_h(st);
-    r.y = settings_rows_top(st) + SETTINGS_ROWS * settings_row_h(st) + 10;
-    return r;
+    memset(u, 0, sizeof(*u));
+    u->back.x = edge;
+    u->back.y = 36;
+    u->back.w = 84;
+    u->back.h = 84;
+    u->row_top = 168;
+    u->label_x = lx;
+    {
+        int avail = h - u->row_top - 340;
+        int rh = avail / SETTINGS_ROWS;
+
+        if (rh > 140) {
+            rh = 140;
+        }
+        if (rh < 100) {
+            rh = 100;
+        }
+        u->row_h = rh;
+    }
+    for (i = 0; i < SETTINGS_ROWS; i++) {
+        int ry = u->row_top + i * u->row_h;
+        int by = ry + (u->row_h - bh) / 2;
+
+        u->minus[i].x = mx;
+        u->minus[i].y = by;
+        u->minus[i].w = bw;
+        u->minus[i].h = bh;
+        u->plus[i].x = px;
+        u->plus[i].y = by;
+        u->plus[i].w = bw;
+        u->plus[i].h = bh;
+        u->val[i].x = vx;
+        u->val[i].y = by;
+        u->val[i].w = vw < 8 ? 8 : vw;
+        u->val[i].h = bh;
+    }
+    rows_end = u->row_top + SETTINGS_ROWS * u->row_h;
+    u->hint_base = rows_end + 54;
+    if (u->hint_base > h - 210) {
+        u->hint_base = h - 210;
+    }
+    u->done.x = edge;
+    u->done.w = w - 2 * edge;
+    u->done.h = 104;
+    u->done.y = h - 60 - u->done.h;
 }
 
-static void settings_value_text(const rstate *st, int row, char *buf,
-                                size_t cap)
+static void settings_value_text(rstate *st, int row, char *buf, size_t cap)
 {
     switch (row) {
-    case 0:
+    case SET_ROW_FONT:
+        ensure_font_choices(st);
+        if (st->nfonts > 0 && st->font_sel >= 0 &&
+            st->font_sel < st->nfonts) {
+            snprintf(buf, cap, "%s", st->fonts[st->font_sel].name);
+        } else {
+            snprintf(buf, cap, "%s", "默认字体");
+        }
+        break;
+    case SET_ROW_SIZE:
         snprintf(buf, cap, "%d px", st->cfg->font_size);
         break;
-    case 1:
+    case SET_ROW_LINE:
         snprintf(buf, cap, "%.2f", (double)st->cfg->line_height);
         break;
-    case 2:
+    case SET_ROW_MARGIN_H:
         snprintf(buf, cap, "%d px", st->cfg->margin_h);
         break;
-    case 3:
+    case SET_ROW_MARGIN_V:
         snprintf(buf, cap, "%d px", st->cfg->margin_v);
         break;
-    case 4:
+    case SET_ROW_ALIGN:
         snprintf(buf, cap, "%s",
-                 strcmp(st->cfg->align, "left") == 0 ? "左齐" : "两端");
+                 strcmp(st->cfg->align, "left") == 0 ? "左对齐" : "两端对齐");
         break;
     default:
         snprintf(buf, cap, "%s", lr_theme_get(st->cfg->theme)->label);
@@ -1364,60 +1525,73 @@ static void paint_settings(rstate *st)
 {
     const lr_theme *th = lr_theme_get(st->cfg->theme);
     lr_canvas *c = &st->scr->cv;
-    lr_font *f = st->scr->font;
-    int mh = st->cfg->margin_h;
-    int width = st->scr->fb.w - 2 * mh;
-    int right = st->scr->fb.w - mh;
-    int asc = st->ascent;
-    int desc = st->descent;
-    int row_h = settings_row_h(st);
-    int row_top = settings_rows_top(st);
-    irect hdr;
-    irect done;
-    unsigned char soft = lr_theme_shade(th, 25);
-    unsigned char hint_ink = lr_theme_shade(th, 70);
+    lr_font *uf;
+    settings_ui u;
+    int w = st->scr->fb.w;
+    int edge = 64;
+    int width = w - 2 * edge;
+    unsigned char sep_v = lr_theme_shade(th, 18);
+    unsigned char box_border = lr_theme_shade(th, 55);
+    unsigned char hint_ink = lr_theme_shade(th, 65);
     static const char *const labels[SETTINGS_ROWS] = {
-        "字号", "行距", "左右边距", "上下边距", "对齐", "主题"
+        "字体", "字号", "行距", "左右边距", "上下边距", "对齐", "主题"
     };
     int i;
+
+    ensure_ui_font(st);
+    ensure_font_choices(st);
+    uf = ui_font_of(st);
+    settings_layout(st, &u);
 
     lr_canvas_set_ink(c, th->ink);
     lr_canvas_clear(c, th->paper);
 
-    hdr.x = mh;
-    hdr.y = st->cfg->margin_v;
-    hdr.w = width;
-    hdr.h = st->line_h;
-    lr_draw_text(c, f, mh, box_baseline(f, &hdr), "排版设置");
-    lr_canvas_hline(c, mh, st->sep_top, width, 1, th->muted);
+    lr_canvas_fill_rect(c, u.back.x, u.back.y, u.back.w, u.back.h,
+                        th->panel);
+    draw_frame(c, u.back.x, u.back.y, u.back.w, u.back.h, 2, th->muted);
+    draw_back_arrow(c, &u.back, th->ink);
+    lr_canvas_set_ink(c, th->ink);
+    lr_draw_text(c, uf, u.back.x + u.back.w + 22, box_baseline(uf, &u.back),
+                 "排版设置");
+    lr_canvas_hline(c, edge, u.back.y + u.back.h + 22, width, 1, th->muted);
 
     for (i = 0; i < SETTINGS_ROWS; i++) {
-        irect minus;
-        irect val;
-        irect plus;
-        char value[64];
-        int base = row_top + i * row_h + (row_h - asc - desc) / 2 + asc;
+        int ry = u.row_top + i * u.row_h;
+        int lbase = ry + (u.row_h - lr_font_ascent(uf) -
+                          lr_font_descent(uf)) /
+                             2 +
+                    lr_font_ascent(uf);
+        char value[96];
+        int cycle = (i == SET_ROW_FONT || i == SET_ROW_ALIGN ||
+                     i == SET_ROW_THEME);
+        const char *minus_sym = cycle ? "<" : "-";
+        const char *plus_sym = cycle ? ">" : "+";
 
-        settings_row_rects(st, i, &minus, &val, &plus);
         settings_value_text(st, i, value, sizeof(value));
-        lr_draw_fit(c, f, mh, base, minus.x - 16 - mh, labels[i]);
-        draw_box_button(st, &minus, "-", th->panel, th->muted);
-        draw_box_button(st, &plus, "+", th->panel, th->muted);
-        lr_draw_fit_center(c, f, val.x + val.w / 2, base, val.w - 8, value);
+        lr_canvas_set_ink(c, th->ink);
+        lr_draw_fit(c, uf, u.label_x, lbase, 200, labels[i]);
+        draw_box_label(c, uf, &u.minus[i], minus_sym, th->panel,
+                       th->muted);
+        draw_box_label(c, uf, &u.plus[i], plus_sym, th->panel, th->muted);
+        lr_canvas_fill_rect(c, u.val[i].x, u.val[i].y, u.val[i].w,
+                            u.val[i].h, th->panel);
+        draw_frame(c, u.val[i].x, u.val[i].y, u.val[i].w, u.val[i].h, 2,
+                   box_border);
+        lr_canvas_set_ink(c, th->ink);
+        lr_draw_fit_center(c, uf, u.val[i].x + u.val[i].w / 2,
+                           box_baseline(uf, &u.val[i]), u.val[i].w - 24,
+                           value);
         if (i + 1 < SETTINGS_ROWS) {
-            lr_canvas_hline(c, mh, row_top + (i + 1) * row_h - 1, width, 1,
-                            soft);
+            lr_canvas_hline(c, u.label_x, ry + u.row_h - 1, width, 1,
+                            sep_v);
         }
     }
 
-    done = settings_done_rect(st);
-    draw_box_button(st, &done, "完成", th->panel, th->muted);
-
-    lr_canvas_hline(c, mh, st->footer_base - asc - 6, width, 1, th->muted);
     lr_canvas_set_ink(c, hint_ink);
-    lr_draw_fit_right(c, f, right, st->footer_base, width,
-                      "点 - / + 调整·长按返回");
+    lr_draw_fit_center(c, uf, edge + width / 2, u.hint_base, width,
+                       "点两侧按钮调整 · 点中间值切换 · 改动自动保存");
     lr_canvas_set_ink(c, th->ink);
+    draw_box_label(c, uf, &u.done, "完成", th->panel, th->muted);
 }
 
 static int bm_row_h(rstate *st)
@@ -1711,8 +1885,8 @@ static void repaint_view(rstate *st, int full)
 
 /* Applies one typography/theme change, keeps the paragraph at the top of the
  * page under the cursor, writes config.ini and repaints. Returns 1 when
- * something changed. Vertical swipes, the menu theme item and the settings
- * +/- buttons all come through here. */
+ * something changed. The menu theme item and the settings screen buttons all
+ * come through here. */
 static int change_style(rstate *st, int key, int delta)
 {
     lr_config *cfg = st->cfg;
@@ -1727,9 +1901,17 @@ static int change_style(rstate *st, int key, int delta)
     int old_line_h = st->line_h;
     int old_indent = st->indent;
     int old_px_open = st->scr->font_px;
+    char old_cfg_font[sizeof(cfg->font)];
+    char old_font_path[sizeof(st->scr->font_path)];
+    int old_font_sel = st->font_sel;
+    int face_changed = 0;
     int layout_changed = 0;
     int changed = 0;
     size_t i;
+
+    snprintf(old_cfg_font, sizeof(old_cfg_font), "%s", cfg->font);
+    snprintf(old_font_path, sizeof(old_font_path), "%s",
+             st->scr->font_path);
 
     if (st->lay.pages && st->page >= 0 && st->page < st->lay.npages) {
         anchor = st->lay.lines[st->lay.pages[st->page]].start;
@@ -1757,6 +1939,40 @@ static int change_style(rstate *st, int key, int delta)
         st->scr->font_px = px;
         cfg->font_size = px;
         st->indent = px * 2;
+        changed = 1;
+        layout_changed = 1;
+        break;
+    }
+    case STYLE_FONT_FACE: {
+        int target;
+
+        ensure_font_choices(st);
+        if (st->nfonts <= 1) {
+            return 0;
+        }
+        target = st->font_sel + delta;
+        target %= st->nfonts;
+        if (target < 0) {
+            target += st->nfonts;
+        }
+        if (target == st->font_sel) {
+            return 0;
+        }
+        if (strcmp(st->fonts[target].path, st->scr->font_path) == 0) {
+            st->font_sel = target;
+            return 0;
+        }
+        new_font = lr_font_open(st->fonts[target].path, cfg->font_size);
+        if (!new_font) {
+            lr_log("reader: cannot open font %s", st->fonts[target].path);
+            return 0;
+        }
+        st->scr->font = new_font;
+        snprintf(cfg->font, sizeof(cfg->font), "%s", st->fonts[target].path);
+        snprintf(st->scr->font_path, sizeof(st->scr->font_path), "%s",
+                 st->fonts[target].path);
+        st->font_sel = target;
+        face_changed = 1;
         changed = 1;
         layout_changed = 1;
         break;
@@ -1861,6 +2077,10 @@ static int change_style(rstate *st, int key, int delta)
                 lr_font_close(new_font);
             }
             st->scr->font_px = old_px_open;
+            snprintf(cfg->font, sizeof(cfg->font), "%s", old_cfg_font);
+            snprintf(st->scr->font_path, sizeof(st->scr->font_path), "%s",
+                     old_font_path);
+            st->font_sel = old_font_sel;
             cfg->font_size = old_px;
             cfg->line_height = old_lh;
             cfg->margin_h = old_mh;
@@ -1875,6 +2095,14 @@ static int change_style(rstate *st, int key, int delta)
         st->lay = nl;
         if (new_font) {
             lr_font_close(old_font);
+        }
+        if (face_changed && st->ui_font) {
+            lr_font *uf = lr_font_open(st->scr->font_path, SETTINGS_UI_PX);
+
+            if (uf) {
+                lr_font_close(st->ui_font);
+                st->ui_font = uf;
+            }
         }
         st->page = 0;
         for (i = 0; i < (size_t)st->lay.npages; i++) {
@@ -1894,9 +2122,10 @@ static int change_style(rstate *st, int key, int delta)
         }
     }
 
-    lr_log("reader: style font=%d line=%.2f margin=%d/%d align=%s theme=%s",
-           cfg->font_size, (double)cfg->line_height, cfg->margin_h,
-           cfg->margin_v, cfg->align, cfg->theme);
+    lr_log("reader: style font=%d face=%s line=%.2f margin=%d/%d align=%s "
+           "theme=%s",
+           cfg->font_size, st->scr->font_path, (double)cfg->line_height,
+           cfg->margin_h, cfg->margin_v, cfg->align, cfg->theme);
     if (lr_config_save_reader(lr_data_path("config.ini"), cfg) != 0) {
         lr_log("reader: could not save reader style to config.ini");
     }
@@ -3646,9 +3875,16 @@ static void menu_tap(rstate *st, const lr_touch_ev *ev)
 {
     irect panel;
     irect items[MENU_COUNT];
+    irect back;
     int i;
 
-    menu_layout(st, &panel, items);
+    menu_layout(st, &panel, items, &back);
+    if (rect_has(&back, ev->x, ev->y)) {
+        lr_log("reader: menu back -> shelf");
+        clear_notice(st);
+        st->go_shelf = 1;
+        return;
+    }
     for (i = 0; i < MENU_COUNT; i++) {
         if (rect_has(&items[i], ev->x, ev->y)) {
             break;
@@ -3704,60 +3940,65 @@ static void menu_tap(rstate *st, const lr_touch_ev *ev)
 
 static void settings_tap(rstate *st, const lr_touch_ev *ev)
 {
-    irect done = settings_done_rect(st);
+    settings_ui u;
     int i;
 
-    if (rect_has(&done, ev->x, ev->y)) {
+    settings_layout(st, &u);
+    if (rect_has(&u.back, ev->x, ev->y) ||
+        rect_has(&u.done, ev->x, ev->y)) {
         st->mode = RM_PAGE;
         clear_notice(st);
         repaint_view(st, 1);
         return;
     }
     for (i = 0; i < SETTINGS_ROWS; i++) {
-        irect minus;
-        irect val;
-        irect plus;
         int dir = 0;
 
-        settings_row_rects(st, i, &minus, &val, &plus);
-        if (rect_has(&minus, ev->x, ev->y)) {
+        if (rect_has(&u.minus[i], ev->x, ev->y)) {
             dir = -1;
-        } else if (rect_has(&plus, ev->x, ev->y)) {
+        } else if (rect_has(&u.plus[i], ev->x, ev->y)) {
             dir = 1;
-        } else if (rect_has(&val, ev->x, ev->y)) {
-            if (i == 4) {
+        } else if (rect_has(&u.val[i], ev->x, ev->y)) {
+            switch (i) {
+            case SET_ROW_FONT:
+                change_style(st, STYLE_FONT_FACE, 1);
+                return;
+            case SET_ROW_ALIGN:
                 change_style(st, strcmp(st->cfg->align, "left") == 0
                                      ? STYLE_JUSTIFY
                                      : STYLE_LEFT,
                              0);
                 return;
-            }
-            if (i == 5) {
+            case SET_ROW_THEME:
                 change_style(st, STYLE_THEME_NEXT, 0);
                 return;
+            default:
+                continue;
             }
-            continue;
         }
         if (dir == 0) {
             continue;
         }
         switch (i) {
-        case 0:
+        case SET_ROW_FONT:
+            change_style(st, STYLE_FONT_FACE, dir);
+            break;
+        case SET_ROW_SIZE:
             change_style(st, STYLE_FONT, dir * 4);
             break;
-        case 1:
+        case SET_ROW_LINE:
             change_style(st, STYLE_LINE, dir * 5);
             break;
-        case 2:
+        case SET_ROW_MARGIN_H:
             change_style(st, STYLE_MARGIN_H, dir * 4);
             break;
-        case 3:
+        case SET_ROW_MARGIN_V:
             change_style(st, STYLE_MARGIN_V, dir * 4);
             break;
-        case 4:
+        case SET_ROW_ALIGN:
             change_style(st, dir < 0 ? STYLE_LEFT : STYLE_JUSTIFY, 0);
             break;
-        case 5:
+        case SET_ROW_THEME:
             change_style(st, dir < 0 ? STYLE_THEME_PREV : STYLE_THEME_NEXT,
                          0);
             break;
@@ -3964,13 +4205,12 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
             continue;
         }
 
-        /* A long press in an overlay closes it; on the page itself it is the
-         * way up the hierarchy (toc, then shelf, then exit). */
+        /* A long press in an overlay closes it. On the page itself it is
+         * ignored: the menu's back icon returns to the shelf and its TOC
+         * button opens the table of contents. */
         if (ev.kind == LR_GESTURE_LONG) {
             if (st.mode == RM_PAGE) {
-                lr_log("reader: long press at %d,%d -> %s", ev.x, ev.y,
-                       book ? "toc" : "exit");
-                goto out;
+                continue;
             }
             if (st.mode == RM_NOTE_EDIT) {
                 st.mode = RM_NOTES;
@@ -3994,7 +4234,11 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
             if (ev.kind == LR_GESTURE_TAP) {
                 menu_tap(&st, &ev);
                 if (st.go_toc) {
-                    lr_log("reader: long press equivalent: menu -> toc");
+                    lr_log("reader: menu -> toc");
+                    rc = LR_READER_TO_TOC;
+                    goto out;
+                }
+                if (st.go_shelf) {
                     goto out;
                 }
             }
@@ -4073,8 +4317,9 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
             continue;
         }
 
-        /* RM_PAGE: taps turn pages, the middle fifth opens the menu, and
-         * vertical swipes adjust the font size like the phone App. */
+        /* RM_PAGE: taps turn pages and the middle fifth opens the menu;
+         * horizontal swipes turn pages too. Font size lives only in the
+         * typography panel now. */
         switch (ev.kind) {
         case LR_GESTURE_TAP:
             if (ev.x > scr->fb.w * 3 / 5) {
@@ -4094,13 +4339,6 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
         case LR_GESTURE_SWIPE_RIGHT:
             next = st.page - 1;
             break;
-        case LR_GESTURE_SWIPE_UP:
-            /* Same vocabulary as a phone: up = bigger. */
-            change_style(&st, STYLE_FONT, 4);
-            continue;
-        case LR_GESTURE_SWIPE_DOWN:
-            change_style(&st, STYLE_FONT, -4);
-            continue;
         default:
             break;
         }
@@ -4158,6 +4396,8 @@ out:
     free_ranges(&st);
     free_flat(&st);
     free_images(&st);
+    lr_font_close(st.ui_font);
+    st.ui_font = NULL;
     lr_layout_free(&st.lay);
     free(st.text);
     return rc;

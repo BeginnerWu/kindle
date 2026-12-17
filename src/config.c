@@ -43,8 +43,7 @@ void lr_config_defaults(lr_config *c)
 
     /* Tuned on a 1072 px wide KPW3: 40 px (one em, see font.c) leaves 24
      * characters a line. 32 px was still reported as too small after the
-     * second device round; vertical swipes in the reader change it on the
-     * spot. */
+     * second device round; the reader's typography panel changes it. */
     c->font_size = 40;
     c->line_height = 1.65f;
     c->margin_h = 56;
@@ -409,16 +408,18 @@ int lr_config_save_font_size(const char *path, int px)
 
 int lr_config_save_reader(const char *path, const lr_config *c)
 {
-    const char *keys[6];
-    const char *vals[6];
+    const char *keys[7];
+    const char *vals[7];
     char v_size[32];
     char v_line[32];
     char v_mh[32];
     char v_mv[32];
+    char v_font[sizeof(c->font)];
     int px;
     float lh;
     int mh;
     int mv;
+    int fi;
 
     if (!c) {
         return -1;
@@ -449,19 +450,28 @@ int lr_config_save_reader(const char *path, const lr_config *c)
     snprintf(v_line, sizeof(v_line), "%.2f", (double)lh);
     snprintf(v_mh, sizeof(v_mh), "%d", mh);
     snprintf(v_mv, sizeof(v_mv), "%d", mv);
+    /* A font path with a newline would break the ini layout. */
+    for (fi = 0; c->font[fi] && fi + 1 < (int)sizeof(v_font); fi++) {
+        char ch = c->font[fi];
 
-    keys[0] = "font_size";
-    vals[0] = v_size;
-    keys[1] = "line_height";
-    vals[1] = v_line;
-    keys[2] = "margin_h";
-    vals[2] = v_mh;
-    keys[3] = "margin_v";
-    vals[3] = v_mv;
-    keys[4] = "align";
-    vals[4] = (c->align[0] && strcmp(c->align, "left") == 0) ? "left"
+        v_font[fi] = (ch == '\n' || ch == '\r') ? ' ' : ch;
+    }
+    v_font[fi] = '\0';
+
+    keys[0] = "font";
+    vals[0] = v_font;
+    keys[1] = "font_size";
+    vals[1] = v_size;
+    keys[2] = "line_height";
+    vals[2] = v_line;
+    keys[3] = "margin_h";
+    vals[3] = v_mh;
+    keys[4] = "margin_v";
+    vals[4] = v_mv;
+    keys[5] = "align";
+    vals[5] = (c->align[0] && strcmp(c->align, "left") == 0) ? "left"
                                                              : "justify";
-    keys[5] = "theme";
-    vals[5] = lr_theme_get(c->theme)->id;
-    return save_reader_keys(path, keys, vals, 6);
+    keys[6] = "theme";
+    vals[6] = lr_theme_get(c->theme)->id;
+    return save_reader_keys(path, keys, vals, 7);
 }

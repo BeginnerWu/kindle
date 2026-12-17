@@ -1,5 +1,5 @@
-lightreader 0.7.1 - P2 complete + library/shelf/selection-bar fixes from the device (KUAL)
-===================================================================================================
+lightreader 0.8.0 - reader header progress, menu back button, redesigned typography with font selection (KUAL)
+=====================================================================================================================
 
 Target: Kindle Paperwhite 3 (KPW3, 7th gen), armel, firmware 5.16.2.1.1
 Requires: jailbreak + KUAL. Nothing here touches the system partition.
@@ -13,6 +13,33 @@ network. 0.6.1 fixed page-turn refreshes; 0.6.0 added covers, illustrations,
 the reader status bar and shelf folders; 0.5.0 added the reading menu, themes,
 typography and bookmarks; 0.4.1 fixed progress units/throttle; 0.3.0 connected
 the network path; 0.2.0 was the local text kernel.
+
+New in 0.8.0:
+- The reader header shows the chapter title on the left and the page number
+  with reading progress on the right: "page/total · 全书 N% · 本章 M%",
+  shortening automatically to "page/total · 全书 N%" and then
+  "page/total · N%" when the type is large. The footer keeps only the gesture
+  hint ("点中菜单·点左/右翻页").
+- Long press on the reading page no longer opens the TOC or navigates back
+  (long presses still close overlays), and vertical swipes no longer change
+  the font size. Typography lives only in the Typography panel now.
+- The reading menu has a back arrow button in its header that returns
+  straight to the shelf (without going through the TOC). The "目录" button
+  still opens the TOC; tapping the TOC header or long-pressing it returns to
+  the shelf.
+- Typography panel redesigned: it uses a fixed 36 px UI face independent of
+  the reading size, a top bar with back arrow + title, and a bottom "完成"
+  button. Seven rows (font, size, line height, left/right margin, top/bottom
+  margin, alignment, theme) each with "<"/">" or "-"/"+" buttons and a
+  separator. Font, alignment and theme also switch when tapping the value.
+  Back arrow, "完成" or a long press returns to the reading page.
+- Font selection: the font row cycles through every discovered face that can
+  actually rasterise Chinese (user fonts, bundled WQY Micro Hei, system fonts,
+  and the current face; up to 32). Switching reopens the reading face at the
+  same size, reflows at the same paragraph and writes the full font path to
+  the new "font" key in config.ini [reader] (seven keys now).
+- Fixed in 0.7.1 (kept): library screen idle repaint fix, two-row text
+  selection action bar, smaller two-line shelf titles.
 
 New in 0.7.0:
 - In-screen keyboard (src/ime.c + src/pinyin_data.c): a text box showing 6
@@ -103,9 +130,9 @@ New in 0.6.0:
 - Image decoding uses a vendored stb_image (JPEG/PNG/GIF/BMP only, 8bpp grey
   plus optional alpha, area-averaged downscale). Images above 16 megapixels
   are refused so one bad file cannot exhaust the 512 MB of RAM.
-- Reader footer now shows "全书 N% · 本章 M%" (whole book and chapter
-  percentages) and shortens the right-hand hint when a large font leaves no
-  room for it.
+- Reader footer showed "全书 N% · 本章 M%" (whole book and chapter
+  percentages) and shortened the right-hand hint when a large font left no
+  room for it. (0.8.0 moved the page number and percentages to the header.)
 - Shelf folders: when GET /api/books/bookshelf/folders returns data, tapping
   the shelf title cycles all -> folder 1 -> ... -> all and filters by
   bookshelf_folder_id. A server without that endpoint silently keeps "all".
@@ -162,8 +189,8 @@ Fixed in 0.4.1 (found while verifying P1.1 on the device):
   network is back (shelf footer reconnect, next online start, or opening the
   book again).
 - Tapping a book on the shelf now opens the saved chapter and percentage
-  directly instead of stopping at the table of contents first. Long press in
-  the reader opens the TOC (long press there returns to the shelf).
+  directly instead of stopping at the table of contents first. (Since 0.8.0
+  the TOC is reached from the reading menu, not by long press.)
 
 
 1. COPY TO THE KINDLE
@@ -223,21 +250,20 @@ empty, which the launcher reports as "check config.ini".
     font =
     text_file = sample.txt
 
-You do not have to edit font_size over USB: swipe up inside the reader for
-larger text, down for smaller (4 px a step, 24..72), or use the Typography
-page in the reading menu. The value is written back to config.ini, comments
-included, so it survives a restart. The same page also adjusts line height,
-left/right and top/bottom margins, alignment and theme; valid theme names are
-light, sepia and dark (old ids such as warm, e_ink, night are mapped onto the
-nearest of the three when read).
+You do not have to edit font_size over USB: use the Typography page in the
+reading menu (menu -> 排版设置). The value is written back to config.ini,
+comments included, so it survives a restart. The same page also adjusts the
+font face, line height, left/right and top/bottom margins, alignment and
+theme; valid theme names are light, sepia and dark (old ids such as warm,
+e_ink, night are mapped onto the nearest of the three when read).
 
 A stock Kindle does not reliably expose its Chinese face to a third-party app:
 the scan sees Amazon Ember, Bookerly and friends, and earlier builds gave up
 after 48 candidates. One Chinese face (WenQuanYi Micro Hei) is bundled and used
 unless you provide a better one. Search order: /mnt/us/lightreader/fonts,
 /mnt/us/fonts, assets/fonts, /usr/java/lib/fonts, /usr/share/fonts. Drop your own
-.ttf/.ttc/.otf in the first directory (or set `font =` to its full path) to read
-with a different face.
+.ttf/.ttc/.otf in the first directory (or set `font =` to its full path, or
+pick it on the Typography page's font row) to read with a different face.
 
 
 3. RUN
@@ -252,14 +278,18 @@ KUAL -> 轻阅读 -> "接口自检（显示日志）"
 
 KUAL -> 轻阅读 -> "打开书架 / 阅读器"
   Loads the shelf from the server, then tap a book -> it opens directly at the
-  saved chapter and percentage, like the App. Tap right/left or swipe
-  left/right to turn pages; chapters advance at the end. Swipe up/down to
-  change font size (4 px steps, saved to config.ini).
+  saved chapter and percentage, like the App. The header shows the chapter
+  title and "page/total · 全书 N% · 本章 M%" on the right. Tap right/left or
+  swipe left/right to turn pages; chapters advance at the end. Vertical swipes
+  and long presses on the reading page do nothing.
   Tap the middle 20% of the page to open the 2x4 reading menu: TOC, Add
-  bookmark, Bookmarks, Notes, Text select, Typography, Theme, Close. Tap
-  outside the menu or long press to close it. A long press in the reader
-  itself opens the TOC; tap a chapter to jump, long press or tap the header to
-  go back to the shelf (reader -> menu/TOC -> shelf -> exit).
+  bookmark, Bookmarks, Notes, Text select, Typography, Theme, Close. Its
+  header has a back arrow that returns straight to the shelf. Tap outside the
+  menu or long press to close it. Tap TOC, then tap a chapter to jump; long
+  press or tap the TOC header to go back to the shelf.
+  The Typography panel has a back arrow + title, seven rows (font, size, line
+  height, left/right margin, top/bottom margin, alignment, theme) and a
+  "完成" button; changes apply immediately and are saved to config.ini.
   The Bookmarks page shows the cached/fetched list; swipe left/right to
   page it, tap an entry to jump to that chapter and position, or tap
   "Manage" then "Delete" on a row to remove it. Adding or deleting needs
@@ -313,10 +343,14 @@ b) Lines are flush on the right (justified) except the last line of a
 c) Page turns are fast, the page is fully replaced (no part of the previous
    page, the home screen or the store survives), and the image does not smear;
    every 8th turn flashes the whole screen (ghosting cleanup, not a bug).
-d) Taps near the left/right edge turn pages; a long press in the reader opens
-   the TOC, and a long press there returns to the shelf.
-e) Swipe up: text grows and the line count shrinks; down: it shrinks. The
-   change is on the same paragraph and survives a restart (check config.ini).
+d) Taps near the left/right edge (or horizontal swipes) turn pages. Tap the
+   middle to open the menu; its header back arrow returns to the shelf. Tap
+   "目录" for the TOC, where a long press or a tap on the header returns to
+   the shelf.
+e) Open the menu -> 排版设置: changing the font row cycles the reading face
+   and keeps the same paragraph; size/margins/line height/alignment/theme
+   apply immediately and survive a restart (check config.ini [reader]).
+   Vertical swipes and long presses on the reading page do nothing now.
 
 If the screen shows two images at once (the book plus the home/store page),
 read logs/app.log: a working run logs "gui: stopped lab126_gui" before the

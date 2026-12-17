@@ -196,7 +196,7 @@ int main(void)
         expect(strcmp(cfg.align, "left") == 0, "left align kept");
     }
 
-    /* ---- 7. save_reader writes all six keys and keeps the rest -------- */
+    /* ---- 7. save_reader writes all seven keys and keeps the rest ------ */
     {
         const char *ini = "; top comment\n"
                           "[server]\n"
@@ -221,6 +221,7 @@ int main(void)
         cfg.margin_v = 48;
         snprintf(cfg.align, sizeof(cfg.align), "%s", "left");
         snprintf(cfg.theme, sizeof(cfg.theme), "%s", "sepia");
+        snprintf(cfg.font, sizeof(cfg.font), "%s", "/tmp/b.ttc");
         expect(lr_config_save_reader(path, &cfg) == 0, "save reader settings");
         text = lr_read_file(path, NULL);
         expect(text != NULL, "read saved reader ini");
@@ -235,13 +236,16 @@ int main(void)
             expect(strstr(text, "margin_v = 48") != NULL, "margin_v inserted");
             expect(strstr(text, "align = left") != NULL, "align replaced");
             expect(strstr(text, "theme = sepia") != NULL, "theme inserted");
+            expect(strstr(text, "font = /tmp/b.ttc") != NULL,
+                   "font face replaced");
+            expect(strstr(text, "font = /tmp/a.ttf") == NULL,
+                   "old font face gone");
+            expect(count_occurrences(text, "font = ") == 1, "one font key");
             expect(count_occurrences(text, "theme = sepia") == 1,
                    "one theme key");
             expect(strstr(text, "; top comment") != NULL, "comment kept");
             expect(strstr(text, "url = http://srv.test") != NULL,
                    "server kept");
-            expect(strstr(text, "font = /tmp/a.ttf") != NULL,
-                   "unrelated reader key kept");
             expect(strstr(text, "full_refresh_every = 8") != NULL,
                    "other reader key kept");
             expect(strstr(text, "touch_device = /dev/input/event2") != NULL,
@@ -256,6 +260,7 @@ int main(void)
         }
         expect(lr_config_load(&cfg, path) == 0, "reload saved reader ini");
         expect(cfg.font_size == 44, "reloaded font_size");
+        expect(strcmp(cfg.font, "/tmp/b.ttc") == 0, "reloaded font face");
         expect(cfg.line_height > 1.74f && cfg.line_height < 1.76f,
                "reloaded line_height");
         expect(cfg.margin_h == 60 && cfg.margin_v == 48, "reloaded margins");
