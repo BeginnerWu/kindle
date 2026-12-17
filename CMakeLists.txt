@@ -27,6 +27,8 @@ add_executable(lightreader
     src/api.c
     src/cache.c
     src/screen.c
+    src/pinyin_data.c
+    src/ime.c
     src/app.c
 )
 

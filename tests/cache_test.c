@@ -246,6 +246,86 @@ int main(void)
                "corrupt bookmark miss clears outputs");
     }
 
+    /* Notes (highlights): a missing, foreign and torn file are misses; a
+     * whole-book list with UTF-8 text round-trips and an empty list is a
+     * real hit. */
+    {
+        lr_note nt[2];
+        lr_note *ntout = NULL;
+        int ntn = -1;
+        const char *base = lr_data_path("cache");
+        char path[700];
+        FILE *f;
+
+        expect(lr_cache_notes_get(7, &ntout, &ntn) == -1, "notes miss");
+        expect(ntout == NULL && ntn == 0, "notes miss clears outputs");
+
+        memset(nt, 0, sizeof(nt));
+        nt[0].id = 901;
+        nt[0].book_id = 7;
+        nt[0].chapter_index = 1;
+        snprintf(nt[0].text_content, sizeof(nt[0].text_content), "%s",
+                 "第一段 \"引号\"");
+        snprintf(nt[0].note_content, sizeof(nt[0].note_content), "%s",
+                 "感想\n换行");
+        snprintf(nt[0].style, sizeof(nt[0].style), "%s", "underline");
+        snprintf(nt[0].color, sizeof(nt[0].color), "%s", "blue");
+        nt[0].range_start = 3;
+        nt[0].created_at = 1700000300;
+        nt[1].id = 902;
+        nt[1].book_id = 7;
+        nt[1].chapter_index = 2;
+        snprintf(nt[1].text_content, sizeof(nt[1].text_content), "%s",
+                 "plain");
+        snprintf(nt[1].style, sizeof(nt[1].style), "%s", "wavy");
+        snprintf(nt[1].color, sizeof(nt[1].color), "%s", "blue");
+        nt[1].range_start = 0;
+        expect(lr_cache_notes_put(7, nt, 2) == 0, "notes put");
+        expect(lr_cache_notes_get(7, &ntout, &ntn) == 0, "notes hit");
+        expect(ntn == 2 && ntout != NULL, "notes count");
+        if (ntn == 2 && ntout) {
+            expect(ntout[0].id == 901 && ntout[1].id == 902, "note ids");
+            expect(ntout[0].book_id == 7, "note book id");
+            expect(ntout[0].chapter_index == 1, "note chapter");
+            expect(strcmp(ntout[0].text_content, "第一段 \"引号\"") == 0,
+                   "note text quotes and utf8");
+            expect(strcmp(ntout[0].note_content, "感想\n换行") == 0,
+                   "note content newline");
+            expect(strcmp(ntout[0].style, "underline") == 0, "note style");
+            expect(strcmp(ntout[0].color, "blue") == 0, "note color");
+            expect(ntout[0].range_start == 3, "note range_start");
+            expect(ntout[0].created_at == 1700000300L, "note created_at");
+            expect(ntout[1].note_content[0] == '\0',
+                   "empty note content stays empty");
+            expect(strcmp(ntout[1].style, "wavy") == 0 &&
+                       strcmp(ntout[1].color, "blue") == 0,
+                   "second note style and color");
+        }
+        free(ntout);
+        ntout = NULL;
+        expect(lr_cache_notes_get(8, &ntout, &ntn) == -1,
+               "notes are per book");
+
+        expect(lr_cache_notes_put(7, NULL, 0) == 0, "empty notes put");
+        expect(lr_cache_notes_get(7, &ntout, &ntn) == 0 && ntout == NULL &&
+                   ntn == 0,
+               "empty notes list is a hit");
+        expect(lr_cache_notes_put(7, NULL, 1) != 0,
+               "NULL notes with count rejected");
+
+        snprintf(path, sizeof(path), "%s/books/7/notes.json", base);
+        f = fopen(path, "wb");
+        expect(f != NULL, "notes file exists to corrupt");
+        if (f) {
+            fputs("[{\"id\":901,", f);
+            fclose(f);
+        }
+        expect(lr_cache_notes_get(7, &ntout, &ntn) == -1,
+               "corrupt notes cache is a miss");
+        expect(ntout == NULL && ntn == 0,
+               "corrupt notes miss clears outputs");
+    }
+
     /* A torn or foreign file is a miss, never garbage on screen. */
     {
         const char *base = lr_data_path("cache");

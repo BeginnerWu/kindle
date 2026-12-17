@@ -227,8 +227,98 @@ static void fill_book(lr_book *b, const lr_json *v)
     b->progress_percent = lr_json_obj_number(v, "progress_percent", 0);
     b->mtime = lr_json_obj_int(v, "mtime", 0);
     b->total_lines = lr_json_obj_int(v, "total_lines", 0);
-    b->in_bookshelf = lr_json_obj_int(v, "in_bookshelf", 0);
+    b->in_bookshelf = (int)lr_json_obj_int(v, "in_bookshelf", 0);
     b->bookshelf_folder_id = (int)lr_json_obj_int(v, "bookshelf_folder_id", 0);
+    b->is_public = (int)lr_json_obj_int(v, "is_public", 0);
+}
+
+/* Fills *out and *count from a JSON array of book objects. Returns 0 on success. */
+static int fill_book_list(const lr_json *arr, lr_book **out, int *count)
+{
+    size_t total;
+    size_t i;
+    lr_book *books;
+
+    *out = NULL;
+    *count = 0;
+    if (!arr || lr_json_typeof(arr) != LR_JSON_ARRAY) {
+        return -1;
+    }
+    total = lr_json_count(arr);
+    if (total > 5000) {
+        total = 5000;
+    }
+    books = total ? lr_xmalloc(total * sizeof(*books)) : NULL;
+    for (i = 0; i < total; i++) {
+        fill_book(&books[i], lr_json_at(arr, i));
+    }
+    *out = books;
+    *count = (int)total;
+    return 0;
+}
+
+/* One request without a parsed reply: used by the folder and batch endpoints,
+ * whose replies are either empty or not needed beyond the HTTP status. */
+static int api_simple(lr_net *n, const char *method, const char *path,
+                      const char *body, const char *what, char *err, size_t cap)
+{
+    lr_http r;
+    int rc;
+
+    rc = lr_http_do(n, method, path, body, body ? "application/json" : NULL, &r,
+                    err, cap);
+    if (rc != 0) {
+        return -1;
+    }
+    if (!ok_status(r.status)) {
+        set_error(&r, what, err, cap);
+        lr_http_free(&r);
+        return -1;
+    }
+    lr_http_free(&r);
+    return 0;
+}
+
+static void body_name(lr_buf *b, const char *name)
+{
+    lr_buf_adds(b, "{\"name\":");
+    lr_json_escape(b, name ? name : "");
+    lr_buf_addc(b, '}');
+}
+
+static void body_ids(lr_buf *b, const char *key, const int *ids, int count)
+{
+    int i;
+
+    lr_buf_adds(b, "{\"");
+    lr_buf_adds(b, key);
+    lr_buf_adds(b, "\":[");
+    for (i = 0; i < count; i++) {
+        if (i) {
+            lr_buf_addc(b, ',');
+        }
+        lr_buf_addf(b, "%d", ids[i]);
+    }
+    lr_buf_addc(b, ']');
+}
+
+static void body_ids_folder(lr_buf *b, const int *ids, int count,
+                            int folder_id)
+{
+    body_ids(b, "bookIds", ids, count);
+    if (folder_id > 0) {
+        lr_buf_addf(b, ",\"folderId\":%d}", folder_id);
+    } else {
+        lr_buf_adds(b, ",\"folderId\":null}");
+    }
+}
+
+static void query_param(lr_buf *b, const char *key, const char *val)
+{
+    lr_buf_addc(b, '&');
+    lr_buf_adds(b, key);
+    lr_buf_addc(b, '=');
+    lr_url_encode(b, val ? val : "");
 }
 
 int lr_api_bookshelf(lr_net *n, lr_book **out, int *count,
@@ -861,6 +951,655 @@ int lr_api_bookmark_delete(lr_net *n, int bookmark_id, char *err, size_t cap)
     }
     lr_http_free(&r);
     return 0;
+}
+
+/* ---- library, folders, shelf management (P2) --------------------------- */
+
+static lr_public_entry *parse_public_entries(const lr_json *arr, int *count)
+{
+    size_t total;
+    size_t i;
+    lr_public_entry *es;
+
+    *count = 0;
+    if (!arr || lr_json_typeof(arr) != LR_JSON_ARRAY) {
+        return NULL;
+    }
+    total = lr_json_count(arr);
+    if (total > LR_FOLDER_MAX) {
+        total = LR_FOLDER_MAX;
+    }
+    es = total ? lr_xmalloc(total * sizeof(*es)) : NULL;
+    for (i = 0; i < total; i++) {
+        const lr_json *e = lr_json_at(arr, i);
+        const char *name = lr_json_obj_string(e, "name", "");
+        const char *path = lr_json_obj_string(e, "path", NULL);
+
+        memset(&es[i], 0, sizeof(es[i]));
+        copy_utf8(es[i].name, sizeof(es[i].name), name);
+        copy_utf8(es[i].path, sizeof(es[i].path), path ? path : name);
+        es[i].count = (int)lr_json_obj_int(e, "count", 0);
+        es[i].mount_missing = lr_json_obj_bool(e, "mount_missing", 0);
+    }
+    *count = (int)total;
+    return es;
+}
+
+int lr_api_repo_books(lr_net *n, int folder_id, const char *search,
+                      const char *sort, int limit, int offset, lr_book **out,
+                      int *count, int *total, char *err, size_t cap)
+{
+    lr_buf path;
+    lr_http r;
+    lr_json *v;
+    const lr_json *arr;
+
+    if (out) {
+        *out = NULL;
+    }
+    if (count) {
+        *count = 0;
+    }
+    if (total) {
+        *total = 0;
+    }
+    if (!out || !count) {
+        return -1;
+    }
+    lr_buf_init(&path);
+    lr_buf_addf(&path, "/api/books/personal?limit=%d&offset=%d&sort=",
+                limit > 0 ? limit : 100, offset > 0 ? offset : 0);
+    lr_url_encode(&path, sort && sort[0] ? sort : "name_asc");
+    if (search && search[0]) {
+        query_param(&path, "search", search);
+    }
+    if (folder_id > 0) {
+        lr_buf_addf(&path, "&folder_id=%d", folder_id);
+    } else {
+        lr_buf_adds(&path, "&root=1");
+    }
+
+    if (lr_http_do(n, "GET", path.p, NULL, NULL, &r, err, cap) != 0) {
+        lr_buf_free(&path);
+        return -1;
+    }
+    lr_buf_free(&path);
+    if (!ok_status(r.status)) {
+        set_error(&r, "书库读取失败", err, cap);
+        lr_http_free(&r);
+        return -1;
+    }
+    v = lr_json_parse(r.body, r.len);
+    if (!v || lr_json_typeof(v) != LR_JSON_OBJECT) {
+        if (err && cap > 0) {
+            snprintf(err, cap, "书库数据格式不对");
+        }
+        lr_json_free(v);
+        lr_http_free(&r);
+        return -1;
+    }
+    arr = lr_json_get(v, "books");
+    if (!arr || lr_json_typeof(arr) != LR_JSON_ARRAY) {
+        if (err && cap > 0) {
+            snprintf(err, cap, "书库数据不完整");
+        }
+        lr_json_free(v);
+        lr_http_free(&r);
+        return -1;
+    }
+    fill_book_list(arr, out, count);
+    if (total) {
+        long t = lr_json_obj_int(v, "total", *count);
+
+        *total = t > 0 ? (int)t : *count;
+    }
+    lr_json_free(v);
+    lr_http_free(&r);
+    return 0;
+}
+
+int lr_api_repo_folders(lr_net *n, const char *sort, lr_repo_folder **out,
+                        int *count, char *err, size_t cap)
+{
+    lr_buf path;
+    lr_http r;
+    lr_json *v;
+    size_t total;
+    size_t i;
+    lr_repo_folder *fs;
+
+    if (!out || !count) {
+        return -1;
+    }
+    *out = NULL;
+    *count = 0;
+    lr_buf_init(&path);
+    lr_buf_adds(&path, "/api/books/folders?sort=");
+    lr_url_encode(&path, sort && sort[0] ? sort : "name_asc");
+    if (lr_http_do(n, "GET", path.p, NULL, NULL, &r, err, cap) != 0) {
+        lr_buf_free(&path);
+        return -1;
+    }
+    lr_buf_free(&path);
+    if (!ok_status(r.status)) {
+        set_error(&r, "文件夹读取失败", err, cap);
+        lr_http_free(&r);
+        return -1;
+    }
+    v = lr_json_parse(r.body, r.len);
+    if (!v || lr_json_typeof(v) != LR_JSON_ARRAY) {
+        if (err && cap > 0) {
+            snprintf(err, cap, "文件夹数据格式不对");
+        }
+        lr_json_free(v);
+        lr_http_free(&r);
+        return -1;
+    }
+    total = lr_json_count(v);
+    if (total > LR_FOLDER_MAX) {
+        total = LR_FOLDER_MAX;
+    }
+    fs = total ? lr_xmalloc(total * sizeof(*fs)) : NULL;
+    for (i = 0; i < total; i++) {
+        const lr_json *e = lr_json_at(v, i);
+
+        memset(&fs[i], 0, sizeof(fs[i]));
+        fs[i].id = (int)lr_json_obj_int(e, "id", 0);
+        copy_utf8(fs[i].name, sizeof(fs[i].name),
+                  lr_json_obj_string(e, "name", ""));
+    }
+    lr_json_free(v);
+    lr_http_free(&r);
+    *out = fs;
+    *count = (int)total;
+    return 0;
+}
+
+void lr_api_repo_folders_free(lr_repo_folder *folders)
+{
+    free(folders);
+}
+
+int lr_api_repo_folder_create(lr_net *n, const char *name, char *err,
+                              size_t cap)
+{
+    lr_buf body;
+    int rc;
+
+    lr_buf_init(&body);
+    body_name(&body, name);
+    rc = api_simple(n, "POST", "/api/books/folders", body.p, "新建文件夹失败",
+                    err, cap);
+    lr_buf_free(&body);
+    return rc;
+}
+
+int lr_api_repo_folder_rename(lr_net *n, int folder_id, const char *name,
+                              char *err, size_t cap)
+{
+    char path[96];
+    lr_buf body;
+    int rc;
+
+    snprintf(path, sizeof(path), "/api/books/folders/%d/rename", folder_id);
+    lr_buf_init(&body);
+    body_name(&body, name);
+    rc = api_simple(n, "PUT", path, body.p, "重命名失败", err, cap);
+    lr_buf_free(&body);
+    return rc;
+}
+
+int lr_api_repo_folder_delete(lr_net *n, int folder_id, char *err, size_t cap)
+{
+    char path[96];
+
+    snprintf(path, sizeof(path), "/api/books/folders/%d", folder_id);
+    return api_simple(n, "DELETE", path, NULL, "删除文件夹失败", err, cap);
+}
+
+int lr_api_repo_move(lr_net *n, const int *book_ids, int count, int folder_id,
+                     char *err, size_t cap)
+{
+    lr_buf body;
+    int rc;
+
+    if (!book_ids || count <= 0) {
+        return -1;
+    }
+    lr_buf_init(&body);
+    body_ids_folder(&body, book_ids, count, folder_id);
+    rc = api_simple(n, "PUT", "/api/books/move", body.p, "移动失败", err, cap);
+    lr_buf_free(&body);
+    return rc;
+}
+
+int lr_api_repo_delete(lr_net *n, const int *book_ids, int count, char *err,
+                       size_t cap)
+{
+    lr_buf body;
+    int rc;
+
+    if (!book_ids || count <= 0) {
+        return -1;
+    }
+    lr_buf_init(&body);
+    body_ids(&body, "bookIds", book_ids, count);
+    lr_buf_addc(&body, '}');
+    rc = api_simple(n, "DELETE", "/api/books/batch", body.p, "删除失败", err,
+                    cap);
+    lr_buf_free(&body);
+    return rc;
+}
+
+int lr_api_shelf_folder_create(lr_net *n, const char *name, char *err,
+                               size_t cap)
+{
+    lr_buf body;
+    int rc;
+
+    lr_buf_init(&body);
+    body_name(&body, name);
+    rc = api_simple(n, "POST", "/api/books/bookshelf/folders", body.p,
+                    "新建文件夹失败", err, cap);
+    lr_buf_free(&body);
+    return rc;
+}
+
+int lr_api_shelf_folder_rename(lr_net *n, int folder_id, const char *name,
+                               char *err, size_t cap)
+{
+    char path[112];
+    lr_buf body;
+    int rc;
+
+    snprintf(path, sizeof(path), "/api/books/bookshelf/folders/%d/rename",
+             folder_id);
+    lr_buf_init(&body);
+    body_name(&body, name);
+    rc = api_simple(n, "PUT", path, body.p, "重命名失败", err, cap);
+    lr_buf_free(&body);
+    return rc;
+}
+
+int lr_api_shelf_folder_delete(lr_net *n, int folder_id, char *err,
+                               size_t cap)
+{
+    char path[112];
+
+    snprintf(path, sizeof(path), "/api/books/bookshelf/folders/%d", folder_id);
+    return api_simple(n, "DELETE", path, NULL, "删除文件夹失败", err, cap);
+}
+
+int lr_api_shelf_add(lr_net *n, const int *book_ids, int count, int folder_id,
+                     char *err, size_t cap)
+{
+    lr_buf body;
+    int rc;
+
+    if (!book_ids || count <= 0) {
+        return -1;
+    }
+    lr_buf_init(&body);
+    body_ids_folder(&body, book_ids, count, folder_id);
+    rc = api_simple(n, "PUT", "/api/books/bookshelf/batch", body.p,
+                    "加入书架失败", err, cap);
+    lr_buf_free(&body);
+    return rc;
+}
+
+int lr_api_shelf_move(lr_net *n, const int *book_ids, int count, int folder_id,
+                      char *err, size_t cap)
+{
+    lr_buf body;
+    int rc;
+
+    if (!book_ids || count <= 0) {
+        return -1;
+    }
+    lr_buf_init(&body);
+    body_ids_folder(&body, book_ids, count, folder_id);
+    rc = api_simple(n, "PUT", "/api/books/bookshelf/move", body.p, "移动失败",
+                    err, cap);
+    lr_buf_free(&body);
+    return rc;
+}
+
+int lr_api_shelf_remove(lr_net *n, const int *book_ids, int count, char *err,
+                        size_t cap)
+{
+    lr_buf body;
+    int rc;
+
+    if (!book_ids || count <= 0) {
+        return -1;
+    }
+    lr_buf_init(&body);
+    body_ids(&body, "bookIds", book_ids, count);
+    lr_buf_addc(&body, '}');
+    rc = api_simple(n, "DELETE", "/api/books/bookshelf/batch", body.p,
+                    "移出书架失败", err, cap);
+    lr_buf_free(&body);
+    return rc;
+}
+
+int lr_api_public_libraries(lr_net *n, const char *sort, lr_public_entry **out,
+                            int *count, char *err, size_t cap)
+{
+    lr_buf path;
+    lr_http r;
+    lr_json *v;
+
+    if (!out || !count) {
+        return -1;
+    }
+    *out = NULL;
+    *count = 0;
+    lr_buf_init(&path);
+    lr_buf_adds(&path, "/api/books/public/libraries?sort=");
+    lr_url_encode(&path, sort && sort[0] ? sort : "name_asc");
+    if (lr_http_do(n, "GET", path.p, NULL, NULL, &r, err, cap) != 0) {
+        lr_buf_free(&path);
+        return -1;
+    }
+    lr_buf_free(&path);
+    if (!ok_status(r.status)) {
+        set_error(&r, "公共书库读取失败", err, cap);
+        lr_http_free(&r);
+        return -1;
+    }
+    v = lr_json_parse(r.body, r.len);
+    if (!v || lr_json_typeof(v) != LR_JSON_OBJECT) {
+        if (err && cap > 0) {
+            snprintf(err, cap, "公共书库数据格式不对");
+        }
+        lr_json_free(v);
+        lr_http_free(&r);
+        return -1;
+    }
+    *out = parse_public_entries(lr_json_get(v, "folders"), count);
+    lr_json_free(v);
+    lr_http_free(&r);
+    return 0;
+}
+
+void lr_api_public_free(lr_public_entry *entries)
+{
+    free(entries);
+}
+
+int lr_api_public_list(lr_net *n, const char *library, const char *path,
+                       const char *search, const char *sort, int limit,
+                       int offset, lr_public_entry **folders, int *nfolders,
+                       lr_book **books, int *count, int *total, char *err,
+                       size_t cap)
+{
+    lr_buf url;
+    lr_http r;
+    lr_json *v;
+    const lr_json *arr;
+
+    if (folders) {
+        *folders = NULL;
+    }
+    if (nfolders) {
+        *nfolders = 0;
+    }
+    if (books) {
+        *books = NULL;
+    }
+    if (count) {
+        *count = 0;
+    }
+    if (total) {
+        *total = 0;
+    }
+    if (!books || !count) {
+        return -1;
+    }
+    lr_buf_init(&url);
+    lr_buf_adds(&url, "/api/books/public?library=");
+    lr_url_encode(&url, library ? library : "");
+    if (path && path[0]) {
+        query_param(&url, "path", path);
+    }
+    lr_buf_addf(&url, "&limit=%d&offset=%d&sort=", limit > 0 ? limit : 100,
+                offset > 0 ? offset : 0);
+    lr_url_encode(&url, sort && sort[0] ? sort : "name_asc");
+    if (search && search[0]) {
+        query_param(&url, "search", search);
+    }
+    if (lr_http_do(n, "GET", url.p, NULL, NULL, &r, err, cap) != 0) {
+        lr_buf_free(&url);
+        return -1;
+    }
+    lr_buf_free(&url);
+    if (!ok_status(r.status)) {
+        set_error(&r, "公共书库读取失败", err, cap);
+        lr_http_free(&r);
+        return -1;
+    }
+    v = lr_json_parse(r.body, r.len);
+    if (!v || lr_json_typeof(v) != LR_JSON_OBJECT) {
+        if (err && cap > 0) {
+            snprintf(err, cap, "公共书库数据格式不对");
+        }
+        lr_json_free(v);
+        lr_http_free(&r);
+        return -1;
+    }
+    arr = lr_json_get(v, "books");
+    if (arr && fill_book_list(arr, books, count) != 0) {
+        *books = NULL;
+        *count = 0;
+    }
+    if (folders && nfolders) {
+        *folders = parse_public_entries(lr_json_get(v, "folders"), nfolders);
+    }
+    if (total) {
+        long t = lr_json_obj_int(v, "total", *count);
+
+        *total = t > 0 ? (int)t : *count;
+    }
+    lr_json_free(v);
+    lr_http_free(&r);
+    return 0;
+}
+
+/* ---- notes ------------------------------------------------------------- */
+
+static void fill_note(lr_note *nt, const lr_json *v)
+{
+    memset(nt, 0, sizeof(*nt));
+    nt->id = (int)lr_json_obj_int(v, "id", 0);
+    nt->book_id = (int)lr_json_obj_int(v, "book_id", 0);
+    nt->chapter_index = (int)lr_json_obj_int(v, "chapter_index", 0);
+    copy_utf8(nt->text_content, sizeof(nt->text_content),
+              lr_json_obj_string(v, "text_content", ""));
+    copy_utf8(nt->note_content, sizeof(nt->note_content),
+              lr_json_obj_string(v, "note_content", ""));
+    copy_utf8(nt->style, sizeof(nt->style),
+              lr_json_obj_string(v, "style", "highlight"));
+    copy_utf8(nt->color, sizeof(nt->color),
+              lr_json_obj_string(v, "color", "yellow"));
+    nt->range_start = (int)lr_json_obj_int(v, "range_start", 0);
+    nt->created_at = lr_json_obj_int(v, "created_at", 0);
+}
+
+int lr_api_notes(lr_net *n, int book_id, lr_note **out, int *count, char *err,
+                 size_t cap)
+{
+    char path[64];
+    lr_http r;
+    lr_json *v;
+    size_t total;
+    size_t i;
+    lr_note *notes;
+
+    if (out) {
+        *out = NULL;
+    }
+    if (count) {
+        *count = 0;
+    }
+    if (!out || !count) {
+        return -1;
+    }
+    snprintf(path, sizeof(path), "/api/notes/%d", book_id);
+    if (lr_http_do(n, "GET", path, NULL, NULL, &r, err, cap) != 0) {
+        return -1;
+    }
+    if (!ok_status(r.status)) {
+        set_error(&r, "笔记读取失败", err, cap);
+        lr_http_free(&r);
+        return -1;
+    }
+    v = lr_json_parse(r.body, r.len);
+    if (!v || lr_json_typeof(v) != LR_JSON_ARRAY) {
+        if (err && cap > 0) {
+            snprintf(err, cap, "笔记数据格式不对");
+        }
+        lr_json_free(v);
+        lr_http_free(&r);
+        return -1;
+    }
+    total = lr_json_count(v);
+    if (total > LR_NOTE_MAX) {
+        total = LR_NOTE_MAX;
+    }
+    notes = total ? lr_xmalloc(total * sizeof(*notes)) : NULL;
+    for (i = 0; i < total; i++) {
+        fill_note(&notes[i], lr_json_at(v, i));
+    }
+    lr_json_free(v);
+    lr_http_free(&r);
+    *out = notes;
+    *count = (int)total;
+    return 0;
+}
+
+void lr_api_notes_free(lr_note *notes)
+{
+    free(notes);
+}
+
+int lr_api_note_add(lr_net *n, const lr_note *note, lr_note *out, char *err,
+                    size_t cap)
+{
+    lr_buf body;
+    lr_http r;
+    int rc;
+
+    if (!note) {
+        return -1;
+    }
+    if (out) {
+        *out = *note;
+    }
+    lr_buf_init(&body);
+    lr_buf_addf(&body, "{\"bookId\":%d,\"chapterIndex\":%d,\"textContent\":",
+                note->book_id, note->chapter_index);
+    lr_json_escape(&body, note->text_content);
+    lr_buf_addf(&body, ",\"rangeStart\":%d,\"noteContent\":",
+                note->range_start);
+    lr_json_escape(&body, note->note_content);
+    lr_buf_adds(&body, ",\"style\":");
+    lr_json_escape(&body, note->style[0] ? note->style : "highlight");
+    lr_buf_adds(&body, ",\"color\":");
+    lr_json_escape(&body, note->color[0] ? note->color : "yellow");
+    lr_buf_addc(&body, '}');
+
+    rc = lr_http_do(n, "POST", "/api/notes", body.p, "application/json", &r,
+                    err, cap);
+    lr_buf_free(&body);
+    if (rc != 0) {
+        return -1;
+    }
+    if (!ok_status(r.status)) {
+        set_error(&r, "笔记保存失败", err, cap);
+        lr_http_free(&r);
+        return -1;
+    }
+    if (r.body && r.len > 0) {
+        lr_json *v = lr_json_parse(r.body, r.len);
+
+        if (!v || lr_json_typeof(v) != LR_JSON_OBJECT) {
+            if (err && cap > 0) {
+                snprintf(err, cap, "笔记保存响应无法解析");
+            }
+            lr_json_free(v);
+            lr_http_free(&r);
+            return -1;
+        }
+        if (out) {
+            const char *s;
+            long id = lr_json_obj_int(v, "id", 0);
+
+            if (id > 0 && id <= 0x7FFFFFFFL) {
+                out->id = (int)id;
+            }
+            s = lr_json_obj_string(v, "style", NULL);
+            if (s) {
+                copy_utf8(out->style, sizeof(out->style), s);
+            }
+            s = lr_json_obj_string(v, "color", NULL);
+            if (s) {
+                copy_utf8(out->color, sizeof(out->color), s);
+            }
+            s = lr_json_obj_string(v, "textContent", NULL);
+            if (s) {
+                copy_utf8(out->text_content, sizeof(out->text_content), s);
+            }
+            s = lr_json_obj_string(v, "noteContent", NULL);
+            if (s) {
+                copy_utf8(out->note_content, sizeof(out->note_content), s);
+            }
+            if (lr_json_get(v, "rangeStart")) {
+                out->range_start =
+                    (int)lr_json_obj_int(v, "rangeStart", out->range_start);
+            }
+        }
+        lr_json_free(v);
+    }
+    lr_http_free(&r);
+    return 0;
+}
+
+int lr_api_note_update(lr_net *n, int note_id, const char *style,
+                       const char *note_content, char *err, size_t cap)
+{
+    char path[64];
+    lr_buf body;
+    int rc;
+
+    if (!style && !note_content) {
+        return -1;
+    }
+    snprintf(path, sizeof(path), "/api/notes/%d", note_id);
+    lr_buf_init(&body);
+    lr_buf_addc(&body, '{');
+    if (style) {
+        lr_buf_adds(&body, "\"style\":");
+        lr_json_escape(&body, style);
+        if (note_content) {
+            lr_buf_addc(&body, ',');
+        }
+    }
+    if (note_content) {
+        lr_buf_adds(&body, "\"noteContent\":");
+        lr_json_escape(&body, note_content);
+    }
+    lr_buf_addc(&body, '}');
+    rc = api_simple(n, "PUT", path, body.p, "笔记保存失败", err, cap);
+    lr_buf_free(&body);
+    return rc;
+}
+
+int lr_api_note_delete(lr_net *n, int note_id, char *err, size_t cap)
+{
+    char path[64];
+
+    snprintf(path, sizeof(path), "/api/notes/%d", note_id);
+    return api_simple(n, "DELETE", path, NULL, "笔记删除失败", err, cap);
 }
 
 /* ---- images ----------------------------------------------------------- */

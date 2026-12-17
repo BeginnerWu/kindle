@@ -25,13 +25,46 @@
 #define LR_BM_ANCHOR 160
 #define LR_BM_MAX 1000
 #define LR_FOLDER_NAME 64
-#define LR_FOLDER_MAX 64
+#define LR_FOLDER_MAX 128
+#define LR_REPO_PATH 400
+#define LR_NOTE_TEXT 1000
+#define LR_NOTE_CONTENT 1000
+#define LR_NOTE_MAX 500
 
 typedef struct {
     int id;
     char name[LR_FOLDER_NAME];
     int count; /* book_count, as reported by the server (may be 0) */
 } lr_folder;
+
+/* A personal-library folder (GET /api/books/folders). */
+typedef struct {
+    int id;
+    char name[LR_FOLDER_NAME];
+} lr_repo_folder;
+
+/* A public library or one of its sub-folders. */
+typedef struct {
+    char name[LR_FOLDER_NAME];
+    char path[LR_REPO_PATH];
+    int count;
+    int mount_missing;
+} lr_public_entry;
+
+/* A highlight / underline / wavy note on a chapter. text_content is stored
+ * with whitespace stripped, and range_start counts earlier occurrences of the
+ * same text in the chapter (the App's "occ" algorithm). */
+typedef struct {
+    int id;
+    int book_id;
+    int chapter_index;
+    char text_content[LR_NOTE_TEXT];
+    char note_content[LR_NOTE_CONTENT];
+    char style[16]; /* highlight / underline / wavy */
+    char color[16]; /* yellow / blue */
+    int range_start;
+    long created_at;
+} lr_note;
 
 typedef struct {
     int id;
@@ -45,6 +78,7 @@ typedef struct {
     long total_lines;
     int in_bookshelf;
     int bookshelf_folder_id; /* 0 / absent when the book is not in a folder */
+    int is_public;
 } lr_book;
 
 /* One row of GET /api/books/{id}/bookmarks. chapter_percent uses the App's
@@ -150,6 +184,74 @@ int lr_api_bookmark_add(lr_net *n, int book_id, const lr_bookmark *bm,
 
 /* DELETE /api/bookmarks/{bookmarkId}. */
 int lr_api_bookmark_delete(lr_net *n, int bookmark_id, char *err, size_t cap);
+
+/* ---- library, folders, shelf management (P2) --------------------------- */
+
+/* GET /api/books/personal: folder_id <= 0 lists the root (root=1), otherwise
+ * that folder. search/sort may be NULL. *total receives the server's total
+ * (which may exceed *count when limit cuts the list). */
+int lr_api_repo_books(lr_net *n, int folder_id, const char *search,
+                      const char *sort, int limit, int offset, lr_book **out,
+                      int *count, int *total, char *err, size_t cap);
+
+/* GET /api/books/folders?sort=... */
+int lr_api_repo_folders(lr_net *n, const char *sort, lr_repo_folder **out,
+                        int *count, char *err, size_t cap);
+void lr_api_repo_folders_free(lr_repo_folder *folders);
+
+int lr_api_repo_folder_create(lr_net *n, const char *name, char *err,
+                              size_t cap);
+int lr_api_repo_folder_rename(lr_net *n, int folder_id, const char *name,
+                              char *err, size_t cap);
+int lr_api_repo_folder_delete(lr_net *n, int folder_id, char *err, size_t cap);
+
+/* PUT /api/books/move; folder_id 0 (or less) moves to the root (null). */
+int lr_api_repo_move(lr_net *n, const int *book_ids, int count, int folder_id,
+                     char *err, size_t cap);
+/* DELETE /api/books/batch */
+int lr_api_repo_delete(lr_net *n, const int *book_ids, int count, char *err,
+                       size_t cap);
+
+/* Bookshelf folders and batch operations. */
+int lr_api_shelf_folder_create(lr_net *n, const char *name, char *err,
+                               size_t cap);
+int lr_api_shelf_folder_rename(lr_net *n, int folder_id, const char *name,
+                               char *err, size_t cap);
+int lr_api_shelf_folder_delete(lr_net *n, int folder_id, char *err,
+                               size_t cap);
+/* PUT /api/books/bookshelf/batch; folder_id 0 adds to the bookshelf root. */
+int lr_api_shelf_add(lr_net *n, const int *book_ids, int count, int folder_id,
+                     char *err, size_t cap);
+/* PUT /api/books/bookshelf/move; folder_id 0 moves to the root (null). */
+int lr_api_shelf_move(lr_net *n, const int *book_ids, int count, int folder_id,
+                      char *err, size_t cap);
+/* DELETE /api/books/bookshelf/batch */
+int lr_api_shelf_remove(lr_net *n, const int *book_ids, int count, char *err,
+                        size_t cap);
+
+/* GET /api/books/public/libraries?sort=... */
+int lr_api_public_libraries(lr_net *n, const char *sort, lr_public_entry **out,
+                            int *count, char *err, size_t cap);
+void lr_api_public_free(lr_public_entry *entries);
+
+/* GET /api/books/public?library=&path=&search=&sort=&limit=&offset= */
+int lr_api_public_list(lr_net *n, const char *library, const char *path,
+                       const char *search, const char *sort, int limit,
+                       int offset, lr_public_entry **folders, int *nfolders,
+                       lr_book **books, int *count, int *total, char *err,
+                       size_t cap);
+
+/* Notes: GET /api/notes/{bookId}, POST /api/notes, PUT /api/notes/{id},
+ * DELETE /api/notes/{id}. lr_api_note_add fills *out (when non-NULL) with the
+ * stored note: the reply's id and fields, falling back to the input. */
+int lr_api_notes(lr_net *n, int book_id, lr_note **out, int *count, char *err,
+                 size_t cap);
+void lr_api_notes_free(lr_note *notes);
+int lr_api_note_add(lr_net *n, const lr_note *note, lr_note *out, char *err,
+                    size_t cap);
+int lr_api_note_update(lr_net *n, int note_id, const char *style,
+                       const char *note_content, char *err, size_t cap);
+int lr_api_note_delete(lr_net *n, int note_id, char *err, size_t cap);
 
 /* GET one image (cover, illustration) and return the bytes untouched. path is
  * a server path: "/images/cover_144.jpg" for covers, "/api/books/{id}/image?

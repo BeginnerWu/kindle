@@ -9,6 +9,7 @@
 #include "cache.h"
 #include "html.h"
 #include "image.h"
+#include "ime.h"
 #include "screen.h"
 #include "text.h"
 #include "theme.h"
@@ -17,7 +18,10 @@ typedef enum {
     RM_PAGE = 0,
     RM_MENU,
     RM_SETTINGS,
-    RM_BOOKMARKS
+    RM_BOOKMARKS,
+    RM_SELECT,
+    RM_NOTES,
+    RM_NOTE_EDIT
 } rmode;
 
 typedef struct {
@@ -26,6 +30,21 @@ typedef struct {
     int w;
     int h;
 } irect;
+
+/* Decoration kinds drawn on text lines. The bits can combine when a note
+ * nests inside another one. */
+enum {
+    DECO_HL = 1,
+    DECO_UL = 2,
+    DECO_WAVY = 4,
+    DECO_SEL = 8
+};
+
+typedef struct {
+    size_t start;
+    size_t end;
+    int flags;
+} rrange;
 
 /* A decoded illustration, keyed by the byte offset of its marker in st->text:
  * offsets survive a relayout, so changing the font size never downloads or
@@ -93,6 +112,24 @@ typedef struct {
     int bm_page;
     int bm_manage;
 
+    /* P2: highlights and notes. notes is the list fetched for the whole book;
+     * ranges are its entries resolved to byte ranges of the current chapter,
+     * rebuilt whenever the chapter or the list changes. */
+    lr_note *notes;
+    int nnotes;
+    int notes_loaded;
+    int note_page;
+    int note_manage;
+    int note_idx;
+    char *flat;
+    size_t flat_len;
+    uint32_t *flat_map;
+    rrange *ranges;
+    int nranges;
+    size_t sel_anchor; /* selection boundary (byte offset in text) */
+    size_t sel_focus;
+    int sel_active;
+
     rimage *imgs;
     int nimgs;
     int img_wait; /* a page asked for a bitmap that is not loaded yet */
@@ -103,6 +140,17 @@ typedef struct {
 static void repaint_view(rstate *st, int full);
 static int change_style(rstate *st, int key, int delta);
 static int open_chapter(rstate *st, int idx, double pct);
+static void ensure_notes(rstate *st);
+static void free_flat(rstate *st);
+static void free_ranges(rstate *st);
+static void resolve_notes(rstate *st);
+static void enter_select_mode(rstate *st);
+static void open_notes_view(rstate *st);
+static void open_note_editor(rstate *st, int idx);
+static void delete_note_at(rstate *st, int idx);
+static void paint_select(rstate *st);
+static void paint_notes(rstate *st);
+static void paint_note_editor(rstate *st);
 
 static volatile sig_atomic_t g_stop;
 
@@ -529,18 +577,299 @@ static void paint_image(rstate *st, size_t start, size_t end)
     lr_canvas_set_ink(c, th->ink);
 }
 
+/* ---- notes and highlight ranges --------------------------------------- */
+
+static int reader_ws(uint32_t cp)
+{
+    return lr_is_space(cp) || cp == '\n' || cp == '\r' || cp == '\f' ||
+           cp == '\v';
+}
+
+static void free_flat(rstate *st)
+{
+    free(st->flat);
+    free(st->flat_map);
+    st->flat = NULL;
+    st->flat_map = NULL;
+    st->flat_len = 0;
+}
+
+/* Flat chapter text: every non-whitespace code point in order, with each
+ * flat byte mapped back to its byte offset in st->text. This mirrors the
+ * App's HTML side (flat = full.replace(/\s+/g, "")), the coordinate system a
+ * note's text_content and range_start are stored in. */
+static void build_flat(rstate *st)
+{
+    size_t i = 0;
+    size_t n = 0;
+
+    free_flat(st);
+    if (!st->text || st->text_len == 0) {
+        return;
+    }
+    st->flat = lr_xmalloc(st->text_len + 1);
+    st->flat_map = lr_xmalloc((st->text_len + 1) * sizeof(uint32_t));
+    while (i < st->text_len) {
+        size_t at = i;
+        uint32_t cp;
+
+        if (!lr_utf8_next(st->text, st->text_len, &i, &cp)) {
+            break;
+        }
+        if (reader_ws(cp)) {
+            continue;
+        }
+        while (at < i) {
+            st->flat[n] = st->text[at];
+            st->flat_map[n] = (uint32_t)at;
+            n++;
+            at++;
+        }
+    }
+    st->flat[n] = '\0';
+    st->flat_len = n;
+}
+
+static void free_ranges(rstate *st)
+{
+    free(st->ranges);
+    st->ranges = NULL;
+    st->nranges = 0;
+}
+
+/* Byte length of the UTF-8 sequence starting at s[at] (clamped to len). */
+static size_t utf8_len_at(const char *s, size_t len, size_t at)
+{
+    unsigned char c = (unsigned char)s[at];
+    size_t n = 1;
+
+    if ((c & 0xE0) == 0xC0) {
+        n = 2;
+    } else if ((c & 0xF0) == 0xE0) {
+        n = 3;
+    } else if ((c & 0xF8) == 0xF0) {
+        n = 4;
+    }
+    if (at + n > len) {
+        n = len - at;
+    }
+    return n ? n : 1;
+}
+
+/* Copy src[0..slen) with whitespace code points removed. */
+static size_t strip_ws_utf8(const char *src, size_t slen, char *dst,
+                            size_t cap)
+{
+    size_t i = 0;
+    size_t n = 0;
+
+    if (cap == 0) {
+        return 0;
+    }
+    while (i < slen) {
+        size_t at = i;
+        uint32_t cp;
+
+        if (!lr_utf8_next(src, slen, &i, &cp)) {
+            break;
+        }
+        if (reader_ws(cp)) {
+            continue;
+        }
+        if (n + (i - at) >= cap) {
+            break;
+        }
+        memcpy(dst + n, src + at, i - at);
+        n += i - at;
+    }
+    dst[n] = '\0';
+    return n;
+}
+
+/* Non-overlapping occurrence occ (0-based) of needle in flat, like the App's
+ * repeated flat.indexOf(txt, p0) with p0 = k + txt.length. */
+static int flat_find_occ(const char *flat, size_t flat_len,
+                         const char *needle, size_t nlen, int occ,
+                         size_t *out)
+{
+    size_t pos = 0;
+    int seen = 0;
+
+    if (nlen == 0 || occ < 0 || nlen > flat_len) {
+        return -1;
+    }
+    while (pos + nlen <= flat_len) {
+        if (memcmp(flat + pos, needle, nlen) == 0) {
+            if (seen == occ) {
+                *out = pos;
+                return 0;
+            }
+            seen++;
+            pos += nlen;
+        } else {
+            pos++;
+        }
+    }
+    return -1;
+}
+
+static void resolve_notes(rstate *st)
+{
+    int i;
+
+    free_ranges(st);
+    if (!st->flat || st->flat_len == 0 || st->nnotes <= 0) {
+        return;
+    }
+    st->ranges = lr_xmalloc((size_t)st->nnotes * sizeof(*st->ranges));
+    for (i = 0; i < st->nnotes; i++) {
+        const lr_note *nt = &st->notes[i];
+        char needle[LR_NOTE_TEXT];
+        size_t nlen;
+        size_t k;
+        size_t off;
+        size_t end;
+        int flags;
+
+        if (nt->chapter_index != st->chapter) {
+            continue;
+        }
+        if (strcmp(nt->style, "underline") == 0) {
+            flags = DECO_UL;
+        } else if (strcmp(nt->style, "wavy") == 0) {
+            flags = DECO_WAVY;
+        } else {
+            flags = DECO_HL;
+        }
+        nlen = strip_ws_utf8(nt->text_content, strlen(nt->text_content),
+                             needle, sizeof(needle));
+        if (nlen == 0) {
+            continue;
+        }
+        if (flat_find_occ(st->flat, st->flat_len, needle, nlen,
+                          nt->range_start < 0 ? 0 : nt->range_start,
+                          &k) != 0) {
+            lr_log("reader: note %d not found in chapter %d (occ %d)",
+                   nt->id, nt->chapter_index, nt->range_start);
+            continue;
+        }
+        off = st->flat_map[k];
+        end = st->flat_map[k + nlen - 1];
+        end += utf8_len_at(st->text, st->text_len, end);
+        if (off >= st->text_len || end > st->text_len || end <= off) {
+            continue;
+        }
+        st->ranges[st->nranges].start = off;
+        st->ranges[st->nranges].end = end;
+        st->ranges[st->nranges].flags = flags;
+        st->nranges++;
+    }
+}
+
 /* ---- painting ---------------------------------------------------------- */
+
+/* Slack distribution of lr_draw_run(), repeated here so decoration boxes
+ * land on the exact glyphs of a justified line. */
+static void line_slack(lr_font *f, const char *s, size_t start, size_t end,
+                       int target_w, int *extra_out, int *bonus_out,
+                       int *spaces_out, int *bonus_left_out)
+{
+    size_t i = start;
+    int n = 0;
+    int spaces = 0;
+    int natural = 0;
+    int extra = 0;
+    int bonus = 0;
+    int bonus_left = 0;
+    int cap = lr_font_px(f) / 2;
+
+    if (cap < 1) {
+        cap = 1;
+    }
+    while (i < end) {
+        uint32_t cp;
+
+        if (!lr_utf8_next(s, end, &i, &cp)) {
+            break;
+        }
+        if (cp == '\t') {
+            cp = ' ';
+        }
+        natural += lr_font_advance(f, cp);
+        if (cp == ' ') {
+            spaces++;
+        }
+        n++;
+    }
+    if (target_w > 0 && n > 1 && natural < target_w) {
+        extra = target_w - natural;
+        if (spaces > 0) {
+            bonus = extra / spaces;
+            if (bonus > cap) {
+                bonus = cap;
+            }
+        } else {
+            bonus = extra / (n - 1);
+            if (bonus > cap) {
+                bonus = cap;
+            }
+            bonus_left = extra - bonus * (n - 1);
+        }
+    }
+    *extra_out = extra;
+    *bonus_out = bonus;
+    *spaces_out = spaces;
+    *bonus_left_out = bonus_left;
+}
+
+static int deco_flags_at(const rstate *st, size_t cs, size_t ce)
+{
+    int flags = 0;
+    int i;
+
+    for (i = 0; i < st->nranges; i++) {
+        if (st->ranges[i].start < ce && st->ranges[i].end > cs) {
+            flags |= st->ranges[i].flags;
+        }
+    }
+    if (st->mode == RM_SELECT && st->sel_active) {
+        size_t lo = st->sel_anchor < st->sel_focus ? st->sel_anchor
+                                                    : st->sel_focus;
+        size_t hi = st->sel_anchor < st->sel_focus ? st->sel_focus
+                                                    : st->sel_anchor;
+
+        if (lo < ce && hi > cs) {
+            flags |= DECO_SEL;
+        }
+    }
+    return flags;
+}
 
 /* Draws the text lines [first, last) of the current page, one canvas row per
  * layout line. A marker here is a leftover from a page that holds both text
- * and an illustration; it is skipped rather than drawn as a path. */
+ * and an illustration; it is skipped rather than drawn as a path. Highlight
+ * bands are filled before the glyphs; underlines and wavy (dotted) lines are
+ * drawn after them, all from the same per-character pens as lr_draw_run. */
+typedef struct {
+    int x0;
+    int x1;
+    int flags;
+} line_cell;
+
 static void paint_text_lines(rstate *st, int first, int last, int justify)
 {
     lr_canvas *c = &st->scr->cv;
     lr_font *f = st->scr->font;
+    const lr_theme *th = lr_theme_get(st->cfg->theme);
+    unsigned char hl_v = lr_theme_shade(th, 14);
+    unsigned char sel_v = lr_theme_shade(th, 28);
     int mh = st->cfg->margin_h;
+    int ul_th = lr_font_px(f) / 24;
     int i;
 
+    if (ul_th < 2) {
+        ul_th = 2;
+    }
     for (i = first; i < last && i < st->lay.nlines; i++) {
         int idx = i - first;
         int top = st->body_top + idx * st->line_h;
@@ -552,6 +881,18 @@ static void paint_text_lines(rstate *st, int first, int last, int justify)
         int new_par;
         int indent;
         int x;
+        int target_w;
+        int extra;
+        int bonus;
+        int spaces;
+        int bonus_left;
+        int pen;
+        int draw_any = 0;
+        line_cell cells[256];
+        int ncells = 0;
+        int decorate = st->nranges > 0 ||
+                       (st->mode == RM_SELECT && st->sel_active);
+        size_t p;
 
         if (lr_line_is_image(st->text, start, end)) {
             continue;
@@ -569,9 +910,128 @@ static void paint_text_lines(rstate *st, int first, int last, int justify)
         }
         indent = new_par ? st->indent : 0;
         x = mh + indent;
+        target_w = (justify && !last_of_par) ? st->width - indent : 0;
 
-        lr_draw_run(c, f, x, baseline, st->text, start, end,
-                    (justify && !last_of_par) ? st->width - indent : 0);
+        if (decorate) {
+            line_slack(f, st->text, start, end, target_w, &extra, &bonus,
+                       &spaces, &bonus_left);
+            pen = x;
+            p = start;
+            while (p < end && ncells < 256) {
+                size_t next = p;
+                uint32_t cp;
+                int adv;
+                int flags;
+
+                if (!lr_utf8_next(st->text, end, &next, &cp)) {
+                    break;
+                }
+                if (cp == '\t') {
+                    cp = ' ';
+                }
+                adv = lr_font_advance(f, cp);
+                if (extra > 0) {
+                    if (spaces > 0) {
+                        if (cp == ' ') {
+                            adv += bonus;
+                        }
+                    } else {
+                        adv += bonus;
+                        if (bonus_left > 0) {
+                            adv += 1;
+                            bonus_left--;
+                        }
+                    }
+                }
+                flags = deco_flags_at(st, p, next);
+                cells[ncells].x0 = pen;
+                cells[ncells].x1 = pen + adv;
+                cells[ncells].flags = flags;
+                ncells++;
+                if (flags) {
+                    draw_any = 1;
+                }
+                pen += adv;
+                p = next;
+            }
+            if (draw_any) {
+                int cy = baseline - st->ascent - 2;
+                int ch = st->ascent + st->descent + 4;
+                int k = 0;
+
+                if (cy < top) {
+                    cy = top;
+                }
+                if (cy + ch > top + st->line_h) {
+                    ch = top + st->line_h - cy;
+                }
+                while (k < ncells) {
+                    int fl = cells[k].flags;
+                    int kind = (fl & DECO_SEL) ? 2
+                                               : ((fl & DECO_HL) ? 1 : 0);
+                    int k2 = k + 1;
+
+                    if (kind != 0) {
+                        while (k2 < ncells) {
+                            int f2 = cells[k2].flags;
+                            int kd = (f2 & DECO_SEL)
+                                         ? 2
+                                         : ((f2 & DECO_HL) ? 1 : 0);
+
+                            if (kd != kind) {
+                                break;
+                            }
+                            k2++;
+                        }
+                        lr_canvas_fill_rect(c, cells[k].x0, cy,
+                                            cells[k2 - 1].x1 - cells[k].x0,
+                                            ch, kind == 2 ? sel_v : hl_v);
+                    }
+                    k = k2;
+                }
+            }
+        }
+
+        lr_draw_run(c, f, x, baseline, st->text, start, end, target_w);
+
+        if (draw_any) {
+            int uy = baseline + st->descent / 2 + 2;
+            int k = 0;
+
+            while (k < ncells) {
+                int fl = cells[k].flags & (DECO_UL | DECO_WAVY);
+                int k2 = k + 1;
+
+                if (fl) {
+                    while (k2 < ncells &&
+                           (cells[k2].flags & (DECO_UL | DECO_WAVY)) == fl) {
+                        k2++;
+                    }
+                    if (fl & DECO_UL) {
+                        lr_canvas_fill_rect(c, cells[k].x0, uy,
+                                            cells[k2 - 1].x1 - cells[k].x0,
+                                            ul_th, th->ink);
+                    } else {
+                        int dash = lr_font_px(f) / 8;
+                        int xx;
+
+                        if (dash < 4) {
+                            dash = 4;
+                        }
+                        for (xx = cells[k].x0; xx < cells[k2 - 1].x1;
+                             xx += dash * 2) {
+                            int w = dash;
+
+                            if (xx + w > cells[k2 - 1].x1) {
+                                w = cells[k2 - 1].x1 - xx;
+                            }
+                            lr_canvas_fill_rect(c, xx, uy, w, ul_th, th->ink);
+                        }
+                    }
+                }
+                k = k2;
+            }
+        }
     }
 }
 
@@ -709,8 +1169,9 @@ static void draw_box_button(rstate *st, const irect *r, const char *label,
                        r->w - 16, label);
 }
 
-/* The menu has six large buttons: a 2x3 grid in the middle of the page. */
-enum { MENU_COUNT = 6, SETTINGS_ROWS = 6 };
+/* The menu has eight large buttons: a 2x4 grid in the middle of the page.
+ * The button height shrinks on very large type so the panel always fits. */
+enum { MENU_COUNT = 8, SETTINGS_ROWS = 6 };
 
 static void menu_layout(rstate *st, irect *panel, irect items[MENU_COUNT])
 {
@@ -721,7 +1182,7 @@ static void menu_layout(rstate *st, irect *panel, irect items[MENU_COUNT])
     int gap = 20;
     int btn_h = st->line_h * 2;
     int cols = 2;
-    int rows = 3;
+    int rows = 4;
     int panel_w;
     int item_w;
     int panel_h;
@@ -735,8 +1196,21 @@ static void menu_layout(rstate *st, irect *panel, irect items[MENU_COUNT])
     panel_w = w - 2 * mx;
     item_w = (panel_w - 2 * pad - gap) / cols;
     panel_h = pad + st->line_h + gap + rows * btn_h + (rows - 1) * gap + pad;
+    if (panel_h > h - 80) {
+        int avail = h - 80 - 2 * pad - st->line_h - gap - (rows - 1) * gap;
+
+        btn_h = avail / rows;
+        if (btn_h < 40) {
+            btn_h = 40;
+        }
+        panel_h = pad + st->line_h + gap + rows * btn_h + (rows - 1) * gap +
+                  pad;
+    }
     px = (w - panel_w) / 2;
     py = (h - panel_h) / 2;
+    if (py < 20) {
+        py = 20;
+    }
     panel->x = px;
     panel->y = py;
     panel->w = panel_w;
@@ -760,7 +1234,8 @@ static void paint_menu(rstate *st)
     irect panel;
     irect items[MENU_COUNT];
     static const char *const labels[MENU_COUNT] = {
-        "目录", "添加书签", "书签列表", "排版设置", "主题", "关闭"
+        "目录", "添加书签", "书签列表", "笔记列表",
+        "文本选择", "排版设置", "主题", "关闭"
     };
     char theme_label[64];
     int i;
@@ -777,7 +1252,7 @@ static void paint_menu(rstate *st)
     for (i = 0; i < MENU_COUNT; i++) {
         const char *label = labels[i];
 
-        if (i == 4) {
+        if (i == 6) {
             snprintf(theme_label, sizeof(theme_label), "主题：%s",
                      lr_theme_get(st->cfg->theme)->label);
             label = theme_label;
@@ -1206,6 +1681,15 @@ static void repaint_view(rstate *st, int full)
     case RM_BOOKMARKS:
         paint_bookmarks(st);
         break;
+    case RM_SELECT:
+        paint_select(st);
+        break;
+    case RM_NOTES:
+        paint_notes(st);
+        break;
+    case RM_NOTE_EDIT:
+        paint_note_editor(st);
+        break;
     default:
         paint_page(st);
         break;
@@ -1545,6 +2029,13 @@ static int open_chapter(rstate *st, int idx, double pct)
     st->page = page_for_percent(lay.npages, pct);
     snprintf(st->title, sizeof(st->title), "%s",
              item->title[0] ? item->title : st->book->title);
+    st->sel_active = 0;
+    st->sel_anchor = 0;
+    st->sel_focus = 0;
+    free_ranges(st);
+    build_flat(st);
+    ensure_notes(st);
+    resolve_notes(st);
 
     lr_log("reader: chapter %d \"%s\" %lu bytes, %d lines, %d pages", idx,
            st->title, (unsigned long)tlen, lay.nlines, lay.npages);
@@ -1936,6 +2427,1207 @@ static void jump_to_bookmark(rstate *st, int idx)
     repaint_view(st, 1);
 }
 
+/* ---- notes / highlights (P2) ------------------------------------------ */
+
+static const char *note_style_label(const char *style)
+{
+    if (strcmp(style, "underline") == 0) {
+        return "下划线";
+    }
+    if (strcmp(style, "wavy") == 0) {
+        return "波浪线";
+    }
+    return "高亮";
+}
+
+static int reader_stopped(void)
+{
+    return g_stop != 0;
+}
+
+static void replace_notes(rstate *st, lr_note *notes, int count)
+{
+    lr_api_notes_free(st->notes);
+    st->notes = notes;
+    st->nnotes = count;
+    if (st->note_idx >= st->nnotes) {
+        st->note_idx = -1;
+    }
+    resolve_notes(st);
+}
+
+static int load_cached_notes(rstate *st)
+{
+    lr_note *notes = NULL;
+    int count = 0;
+
+    if (!st->book) {
+        return -1;
+    }
+    if (lr_cache_notes_get(st->book->id, &notes, &count) != 0) {
+        return -1;
+    }
+    replace_notes(st, notes, count);
+    return 0;
+}
+
+static void cache_notes(rstate *st)
+{
+    if (!st->book) {
+        return;
+    }
+    if (lr_cache_notes_put(st->book->id, st->notes, st->nnotes) != 0) {
+        lr_log("reader: could not cache notes for %d", st->book->id);
+    }
+}
+
+/* GET /api/notes/{bookId} with the usual one-shot re-login on 401. */
+static int notes_api_fetch(rstate *st, lr_note **out, int *count, char *err,
+                           size_t cap)
+{
+    char lerr[200];
+    int rc;
+
+    rc = lr_api_notes(st->book->net, st->book->id, out, count, err, cap);
+    if (rc != 0 && err && strstr(err, "过期")) {
+        lerr[0] = '\0';
+        if (relogin(st, lerr, sizeof(lerr)) == 0) {
+            if (err && cap > 0) {
+                err[0] = '\0';
+            }
+            rc = lr_api_notes(st->book->net, st->book->id, out, count, err,
+                              cap);
+        } else if (err && cap > 0) {
+            snprintf(err, cap, "重新登录失败：%s", lerr);
+        }
+    }
+    return rc;
+}
+
+static int refresh_notes(rstate *st, char *err, size_t cap)
+{
+    lr_note *notes = NULL;
+    int count = 0;
+
+    if (!st->book) {
+        if (err && cap > 0) {
+            snprintf(err, cap, "本地文件没有笔记");
+        }
+        return -1;
+    }
+    if (st->book->offline) {
+        if (load_cached_notes(st) == 0) {
+            return 0;
+        }
+        if (err && cap > 0) {
+            snprintf(err, cap, "离线，笔记尚未缓存");
+        }
+        return -1;
+    }
+    if (notes_api_fetch(st, &notes, &count, err, cap) != 0) {
+        lr_api_notes_free(notes);
+        return -1;
+    }
+    replace_notes(st, notes, count);
+    cache_notes(st);
+    return 0;
+}
+
+/* Load the book's notes once when the first chapter opens so highlights are
+ * already drawn. A failure falls back to the cached list (or to no list) and
+ * never interrupts reading. */
+static void ensure_notes(rstate *st)
+{
+    lr_note *notes = NULL;
+    int count = 0;
+    char err[200];
+
+    if (st->notes_loaded || !st->book) {
+        return;
+    }
+    st->notes_loaded = 1;
+    if (st->book->offline) {
+        if (load_cached_notes(st) == 0) {
+            lr_log("reader: notes for %d from cache (%d)", st->book->id,
+                   st->nnotes);
+        }
+        return;
+    }
+    err[0] = '\0';
+    if (notes_api_fetch(st, &notes, &count, err, sizeof(err)) == 0) {
+        replace_notes(st, notes, count);
+        cache_notes(st);
+        lr_log("reader: notes loaded (%d)", st->nnotes);
+    } else {
+        lr_log("reader: notes load failed: %s", err);
+        if (load_cached_notes(st) == 0) {
+            lr_log("reader: notes for %d from cache (%d)", st->book->id,
+                   st->nnotes);
+        }
+    }
+}
+
+/* ---- text selection ---------------------------------------------------- */
+
+/* Collect the selection [lo, hi) with whitespace removed, capped to cap-1
+ * bytes without splitting a UTF-8 sequence. */
+static size_t selection_text(const rstate *st, size_t lo, size_t hi, char *out,
+                             size_t cap)
+{
+    size_t i;
+    size_t n = 0;
+    size_t limit = hi < st->text_len ? hi : st->text_len;
+
+    if (cap == 0) {
+        return 0;
+    }
+    out[0] = '\0';
+    i = lo < limit ? lo : limit;
+    while (i < limit) {
+        size_t at = i;
+        uint32_t cp;
+
+        if (!lr_utf8_next(st->text, limit, &i, &cp)) {
+            break;
+        }
+        if (reader_ws(cp)) {
+            continue;
+        }
+        if (n + (i - at) >= cap) {
+            break;
+        }
+        memcpy(out + n, st->text + at, i - at);
+        n += i - at;
+    }
+    out[n] = '\0';
+    return n;
+}
+
+static void selection_bounds(const rstate *st, size_t *lo, size_t *hi)
+{
+    if (st->sel_anchor <= st->sel_focus) {
+        *lo = st->sel_anchor;
+        *hi = st->sel_focus;
+    } else {
+        *lo = st->sel_focus;
+        *hi = st->sel_anchor;
+    }
+}
+
+/* range_start of a selection: how many times the same whitespace-free text
+ * already occurs in the whitespace-free chapter text before the selection.
+ * Same non-overlapping count as the App's repeated indexOf in selOcc. */
+static int selection_occ(const rstate *st, size_t lo, const char *txt)
+{
+    size_t nlen = strlen(txt);
+    size_t flat_lo = 0;
+    size_t pos = 0;
+    int occ = 0;
+
+    if (nlen == 0 || !st->flat) {
+        return 0;
+    }
+    while (flat_lo < st->flat_len && st->flat_map[flat_lo] < lo) {
+        flat_lo++;
+    }
+    while (pos + nlen <= flat_lo) {
+        if (memcmp(st->flat + pos, txt, nlen) == 0) {
+            occ++;
+            pos += nlen;
+        } else {
+            pos++;
+        }
+    }
+    return occ;
+}
+
+/* Character under (x, y) on the current page: its byte range [cs, ce) in
+ * st->text. Returns -1 when the point is not over a text line. */
+static int page_char_at(rstate *st, int x, int y, size_t *cs, size_t *ce)
+{
+    lr_font *f = st->scr->font;
+    int justify = strcmp(st->cfg->align, "left") != 0;
+    int first;
+    int last;
+    int li;
+    int line_i;
+    size_t start;
+    size_t end;
+    int last_of_par;
+    int new_par;
+    int indent;
+    int x0;
+    int target_w;
+    int extra;
+    int bonus;
+    int spaces;
+    int bonus_left;
+    int pen;
+    size_t p;
+    size_t best_s = 0;
+    size_t best_e = 0;
+    int best_d = 0;
+    int have = 0;
+
+    if (!st->lay.pages || st->page < 0 || st->page >= st->lay.npages) {
+        return -1;
+    }
+    if (y < st->body_top) {
+        return -1;
+    }
+    first = st->lay.pages[st->page];
+    last = (st->page + 1 < st->lay.npages) ? st->lay.pages[st->page + 1]
+                                            : st->lay.nlines;
+    li = (y - st->body_top) / st->line_h;
+    line_i = first + li;
+    if (line_i < first || line_i >= last || line_i >= st->lay.nlines) {
+        return -1;
+    }
+    start = st->lay.lines[line_i].start;
+    end = st->lay.lines[line_i].end;
+    if (end <= start ||
+        lr_line_is_image(st->text, start, end)) {
+        return -1;
+    }
+    if (line_i == 0) {
+        new_par = 1;
+    } else {
+        size_t prev_end = st->lay.lines[line_i - 1].end;
+
+        new_par = prev_end < st->text_len && st->text[prev_end] == '\n';
+    }
+    indent = new_par ? st->indent : 0;
+    x0 = st->cfg->margin_h + indent;
+    last_of_par = (end >= st->text_len) || (st->text[end] == '\n');
+    target_w = (justify && !last_of_par) ? st->width - indent : 0;
+    line_slack(f, st->text, start, end, target_w, &extra, &bonus, &spaces,
+               &bonus_left);
+    pen = x0;
+    p = start;
+    while (p < end) {
+        size_t next = p;
+        uint32_t cp;
+        int adv;
+        int center;
+        int d;
+
+        if (!lr_utf8_next(st->text, end, &next, &cp)) {
+            break;
+        }
+        if (cp == '\t') {
+            cp = ' ';
+        }
+        adv = lr_font_advance(f, cp);
+        if (extra > 0) {
+            if (spaces > 0) {
+                if (cp == ' ') {
+                    adv += bonus;
+                }
+            } else {
+                adv += bonus;
+                if (bonus_left > 0) {
+                    adv += 1;
+                    bonus_left--;
+                }
+            }
+        }
+        center = pen + adv / 2;
+        d = x > center ? x - center : center - x;
+        if (!have || d < best_d) {
+            have = 1;
+            best_d = d;
+            best_s = p;
+            best_e = next;
+        }
+        pen += adv;
+        p = next;
+    }
+    if (!have) {
+        return -1;
+    }
+    *cs = best_s;
+    *ce = best_e;
+    return 0;
+}
+
+/* ---- note create / delete / update ------------------------------------- */
+
+static void create_note_from_selection(rstate *st, const char *style)
+{
+    char txt[LR_NOTE_TEXT];
+    char note_content[LR_NOTE_CONTENT];
+    char err[256];
+    char lerr[200];
+    char msg[384];
+    size_t lo;
+    size_t hi;
+    size_t nlen;
+    lr_note nt;
+    lr_note saved;
+    int rc;
+
+    if (!st->book) {
+        set_notice(st, "本地文件不支持笔记", 4000);
+        repaint_view(st, 1);
+        return;
+    }
+    if (!st->sel_active) {
+        set_notice(st, "请先点选文字", 3000);
+        repaint_view(st, 1);
+        return;
+    }
+    selection_bounds(st, &lo, &hi);
+    nlen = selection_text(st, lo, hi, txt, sizeof(txt));
+    if (nlen == 0) {
+        set_notice(st, "请先点选文字", 3000);
+        repaint_view(st, 1);
+        return;
+    }
+    if (st->book->offline) {
+        set_notice(st, "离线，无法保存笔记", 4000);
+        repaint_view(st, 1);
+        return;
+    }
+
+    note_content[0] = '\0';
+    if (!style) {
+        int r = lr_ime_edit(st->scr, lr_theme_get(st->cfg->theme), "写笔记",
+                            "", note_content, sizeof(note_content),
+                            reader_stopped);
+
+        if (r != 1) {
+            if (r == -1 && g_stop) {
+                return;
+            }
+            repaint_view(st, 1);
+            return;
+        }
+        style = "highlight";
+    }
+
+    memset(&nt, 0, sizeof(nt));
+    nt.book_id = st->book->id;
+    nt.chapter_index = st->chapter;
+    snprintf(nt.text_content, sizeof(nt.text_content), "%s", txt);
+    nt.range_start = selection_occ(st, lo, txt);
+    snprintf(nt.note_content, sizeof(nt.note_content), "%s", note_content);
+    snprintf(nt.style, sizeof(nt.style), "%s", style);
+    snprintf(nt.color, sizeof(nt.color), "%s",
+             strcmp(style, "highlight") == 0 ? "yellow" : "blue");
+
+    err[0] = '\0';
+    lerr[0] = '\0';
+    rc = lr_api_note_add(st->book->net, &nt, &saved, err, sizeof(err));
+    if (rc != 0 && strstr(err, "过期")) {
+        if (relogin(st, lerr, sizeof(lerr)) == 0) {
+            err[0] = '\0';
+            rc = lr_api_note_add(st->book->net, &nt, &saved, err,
+                                 sizeof(err));
+        } else {
+            snprintf(err, sizeof(err), "重新登录失败：%s", lerr);
+        }
+    }
+    if (rc != 0) {
+        lr_log("reader: note add failed: %s", err);
+        snprintf(msg, sizeof(msg), "笔记保存失败：%s", err);
+        set_notice(st, msg, 6000);
+        repaint_view(st, 1);
+        return;
+    }
+
+    if (saved.id > 0 && st->nnotes < LR_NOTE_MAX) {
+        lr_note *grown = lr_xrealloc(
+            st->notes, (size_t)(st->nnotes + 1) * sizeof(*grown));
+
+        st->notes = grown;
+        st->notes[st->nnotes] = saved;
+        st->nnotes++;
+        cache_notes(st);
+        lr_log("reader: note %d added ch=%d occ=%d style=%s (%lu bytes)",
+               saved.id, nt.chapter_index, nt.range_start, nt.style,
+               (unsigned long)nlen);
+    } else {
+        char rerr[160];
+
+        rerr[0] = '\0';
+        if (refresh_notes(st, rerr, sizeof(rerr)) == 0) {
+            lr_log("reader: note added; list refreshed (%d)", st->nnotes);
+        } else {
+            lr_log("reader: note added but list refresh failed: %s", rerr);
+        }
+    }
+    resolve_notes(st);
+    st->sel_active = 0;
+    st->mode = RM_PAGE;
+    set_notice(st, note_content[0] ? "笔记已保存" : "已添加划线", 3000);
+    repaint_view(st, 1);
+}
+
+static void delete_note_at(rstate *st, int idx)
+{
+    char err[256];
+    char lerr[200];
+    char msg[384];
+    int id;
+    int rc;
+
+    if (!st->book || idx < 0 || idx >= st->nnotes) {
+        return;
+    }
+    if (st->book->offline) {
+        set_notice(st, "离线，无法删除笔记", 4000);
+        repaint_view(st, 1);
+        return;
+    }
+    id = st->notes[idx].id;
+    if (id <= 0) {
+        set_notice(st, "笔记缺少编号，请刷新列表", 4000);
+        repaint_view(st, 1);
+        return;
+    }
+    err[0] = '\0';
+    lerr[0] = '\0';
+    rc = lr_api_note_delete(st->book->net, id, err, sizeof(err));
+    if (rc != 0 && strstr(err, "过期")) {
+        if (relogin(st, lerr, sizeof(lerr)) == 0) {
+            err[0] = '\0';
+            rc = lr_api_note_delete(st->book->net, id, err, sizeof(err));
+        } else {
+            snprintf(err, sizeof(err), "重新登录失败：%s", lerr);
+        }
+    }
+    if (rc != 0) {
+        lr_log("reader: note %d delete failed: %s", id, err);
+        snprintf(msg, sizeof(msg), "删除笔记失败：%s", err);
+        set_notice(st, msg, 6000);
+        repaint_view(st, 1);
+        return;
+    }
+    if (idx + 1 < st->nnotes) {
+        memmove(&st->notes[idx], &st->notes[idx + 1],
+                (size_t)(st->nnotes - idx - 1) * sizeof(*st->notes));
+    }
+    st->nnotes--;
+    if (st->nnotes == 0) {
+        free(st->notes);
+        st->notes = NULL;
+    }
+    cache_notes(st);
+    resolve_notes(st);
+    lr_log("reader: note %d deleted", id);
+    set_notice(st, "笔记已删除", 3000);
+    if (st->mode == RM_NOTE_EDIT) {
+        st->note_idx = -1;
+        st->note_manage = 0;
+        st->mode = RM_NOTES;
+    }
+    repaint_view(st, 1);
+}
+
+/* PUT /api/notes/{id} with one re-login retry. */
+static int note_update_call(rstate *st, int id, const char *style,
+                            const char *content, char *err, size_t cap)
+{
+    char lerr[200];
+    int rc;
+
+    rc = lr_api_note_update(st->book->net, id, style, content, err, cap);
+    if (rc != 0 && err && strstr(err, "过期")) {
+        lerr[0] = '\0';
+        if (relogin(st, lerr, sizeof(lerr)) == 0) {
+            if (err && cap > 0) {
+                err[0] = '\0';
+            }
+            rc = lr_api_note_update(st->book->net, id, style, content, err,
+                                    cap);
+        } else if (err && cap > 0) {
+            snprintf(err, cap, "重新登录失败：%s", lerr);
+        }
+    }
+    return rc;
+}
+
+/* ---- text selection mode ----------------------------------------------- */
+
+#define SEL_BTN_COUNT 5
+
+static void select_bar_rects(rstate *st, irect *bar, irect *hint,
+                             irect btns[SEL_BTN_COUNT])
+{
+    int mh = st->cfg->margin_h;
+    int width = st->scr->fb.w - 2 * mh;
+    int lh = st->line_h;
+    int gap = 8;
+    int bw;
+    int i;
+
+    bar->x = mh;
+    bar->w = width;
+    bar->h = 2 * lh + 24 + 16;
+    bar->y = st->scr->fb.h - st->cfg->margin_v - bar->h;
+    if (bar->y < st->body_top + lh) {
+        bar->y = st->body_top + lh;
+    }
+    hint->x = bar->x + 12;
+    hint->y = bar->y + 10;
+    hint->w = bar->w - 24;
+    hint->h = lh;
+    bw = (bar->w - 24 - gap * (SEL_BTN_COUNT - 1)) / SEL_BTN_COUNT;
+    for (i = 0; i < SEL_BTN_COUNT; i++) {
+        btns[i].x = bar->x + 12 + i * (bw + gap);
+        btns[i].y = bar->y + 10 + lh + 8;
+        btns[i].w = bw;
+        btns[i].h = lh;
+    }
+}
+
+static void paint_select(rstate *st)
+{
+    const lr_theme *th = lr_theme_get(st->cfg->theme);
+    lr_canvas *c = &st->scr->cv;
+    lr_font *f = st->scr->font;
+    irect bar;
+    irect hint;
+    irect btns[SEL_BTN_COUNT];
+    static const char *const labels[SEL_BTN_COUNT] = {
+        "高亮", "下划线", "波浪线", "写笔记", "取消"
+    };
+    char text[160];
+    size_t lo;
+    size_t hi;
+    int i;
+
+    paint_page(st);
+    lr_canvas_set_ink(c, th->ink);
+    select_bar_rects(st, &bar, &hint, btns);
+    lr_canvas_fill_rect(c, bar.x - 3, bar.y - 3, bar.w + 6, bar.h + 6,
+                        th->muted);
+    lr_canvas_fill_rect(c, bar.x, bar.y, bar.w, bar.h, th->panel);
+    selection_bounds(st, &lo, &hi);
+    if (st->sel_active && hi > lo && st->text) {
+        char txt[80];
+
+        selection_text(st, lo, hi, txt, sizeof(txt));
+        snprintf(text, sizeof(text), "已选：%s", txt);
+    } else {
+        snprintf(text, sizeof(text), "%s", "点选文字：先点起点，再点终点");
+    }
+    lr_draw_fit(c, f, hint.x, box_baseline(f, &hint), hint.w, text);
+    for (i = 0; i < SEL_BTN_COUNT; i++) {
+        draw_box_button(st, &btns[i], labels[i], th->paper, th->muted);
+    }
+}
+
+static void enter_select_mode(rstate *st)
+{
+    rmode back = st->mode == RM_NOTES ? RM_NOTES : RM_MENU;
+
+    if (!st->book) {
+        set_notice(st, "本地文件不支持笔记", 4000);
+        st->mode = back;
+        repaint_view(st, 1);
+        return;
+    }
+    if (st->book->offline) {
+        set_notice(st, "离线，无法添加笔记", 4000);
+        st->mode = back;
+        repaint_view(st, 1);
+        return;
+    }
+    st->sel_anchor = 0;
+    st->sel_focus = 0;
+    st->sel_active = 0;
+    st->mode = RM_SELECT;
+    clear_notice(st);
+    lr_log("reader: select mode ch=%d page=%d", st->chapter, st->page);
+    repaint_view(st, 1);
+}
+
+static void select_tap(rstate *st, const lr_touch_ev *ev)
+{
+    irect bar;
+    irect hint;
+    irect btns[SEL_BTN_COUNT];
+    size_t cs = 0;
+    size_t ce = 0;
+    int i;
+
+    select_bar_rects(st, &bar, &hint, btns);
+    for (i = 0; i < SEL_BTN_COUNT; i++) {
+        if (rect_has(&btns[i], ev->x, ev->y)) {
+            switch (i) {
+            case 0:
+                create_note_from_selection(st, "highlight");
+                return;
+            case 1:
+                create_note_from_selection(st, "underline");
+                return;
+            case 2:
+                create_note_from_selection(st, "wavy");
+                return;
+            case 3:
+                create_note_from_selection(st, NULL);
+                return;
+            default:
+                st->sel_active = 0;
+                st->mode = RM_PAGE;
+                clear_notice(st);
+                repaint_view(st, 1);
+                return;
+            }
+        }
+    }
+    if (rect_has(&bar, ev->x, ev->y)) {
+        return;
+    }
+    if (page_char_at(st, ev->x, ev->y, &cs, &ce) != 0) {
+        return;
+    }
+    if (!st->sel_active) {
+        /* Anchor is the right edge of the first char, focus the left edge,
+         * so extending left or right always keeps the first char. */
+        st->sel_anchor = ce;
+        st->sel_focus = cs;
+        st->sel_active = 1;
+    } else {
+        size_t lo;
+        size_t hi;
+
+        selection_bounds(st, &lo, &hi);
+        if (cs >= hi) {
+            st->sel_anchor = ce;
+        } else if (ce <= lo) {
+            st->sel_focus = cs;
+        } else {
+            /* Tapped inside the selection: start over on that character. */
+            st->sel_anchor = ce;
+            st->sel_focus = cs;
+        }
+    }
+    repaint_view(st, 0);
+}
+
+/* ---- notes list and editor --------------------------------------------- */
+
+static void notes_header_rects(rstate *st, irect *pick, irect *manage)
+{
+    lr_font *f = st->scr->font;
+    int mh = st->cfg->margin_h;
+    int right = st->scr->fb.w - mh;
+    int w_pick = button_width(f, "选文字");
+    int w_manage = button_width(f, st->note_manage ? "完成" : "管理");
+    int y = st->cfg->margin_v;
+    int h = st->line_h;
+
+    manage->x = right - w_manage;
+    manage->y = y;
+    manage->w = w_manage;
+    manage->h = h;
+    pick->x = manage->x - 16 - w_pick;
+    pick->y = y;
+    pick->w = w_pick;
+    pick->h = h;
+}
+
+static void paint_notes(rstate *st)
+{
+    const lr_theme *th = lr_theme_get(st->cfg->theme);
+    lr_canvas *c = &st->scr->cv;
+    lr_font *f = st->scr->font;
+    int mh = st->cfg->margin_h;
+    int width = st->scr->fb.w - 2 * mh;
+    int right = st->scr->fb.w - mh;
+    int top = bm_top(st);
+    int row_h = bm_row_h(st);
+    int rows = bm_rows(st);
+    int pages = (st->nnotes + rows - 1) / rows;
+    int page = st->note_page;
+    int asc = st->ascent;
+    int desc = st->descent;
+    unsigned char soft = lr_theme_shade(th, 25);
+    unsigned char shade_ink = lr_theme_shade(th, 68);
+    irect pick;
+    irect manage;
+    irect hdr;
+    char tbuf[96];
+    char fbuf[32];
+    int i;
+
+    if (pages < 1) {
+        pages = 1;
+    }
+    if (page >= pages) {
+        page = pages - 1;
+    }
+    if (page < 0) {
+        page = 0;
+    }
+    st->note_page = page;
+
+    lr_canvas_set_ink(c, th->ink);
+    lr_canvas_clear(c, th->paper);
+
+    if (st->book && st->book->offline) {
+        snprintf(tbuf, sizeof(tbuf), "笔记 %d 条（离线）", st->nnotes);
+    } else if (st->nnotes > 0) {
+        snprintf(tbuf, sizeof(tbuf), "笔记 %d 条", st->nnotes);
+    } else {
+        snprintf(tbuf, sizeof(tbuf), "%s", "笔记");
+    }
+    notes_header_rects(st, &pick, &manage);
+    hdr.x = mh;
+    hdr.y = st->cfg->margin_v;
+    hdr.w = pick.x - 16 - mh;
+    hdr.h = st->line_h;
+    if (hdr.w < 40) {
+        hdr.w = 40;
+    }
+    lr_draw_fit(c, f, mh, box_baseline(f, &hdr), hdr.w, tbuf);
+    draw_box_button(st, &pick, "选文字", th->panel, th->muted);
+    draw_box_button(st, &manage, st->note_manage ? "完成" : "管理", th->panel,
+                    th->muted);
+    lr_canvas_hline(c, mh, st->sep_top, width, 1, th->muted);
+
+    if (st->nnotes <= 0) {
+        int cy = (top + st->footer_base - asc - 6) / 2;
+        int cy2 = cy + st->line_h + st->line_h / 4;
+
+        lr_draw_fit_center(c, f, st->scr->fb.w / 2, cy, width,
+                           "还没有笔记或划线");
+        lr_canvas_set_ink(c, shade_ink);
+        lr_draw_fit_center(c, f, st->scr->fb.w / 2, cy2, width,
+                           "阅读时点中间 → 文本选择");
+        lr_canvas_set_ink(c, th->ink);
+    }
+
+    for (i = 0; i < rows; i++) {
+        int idx = page * rows + i;
+        const lr_note *nt;
+        int rtop;
+        int base1;
+        int base2;
+        int reserve = 0;
+        char label[LR_NOTE_CONTENT + 32];
+        irect del;
+
+        if (idx >= st->nnotes) {
+            break;
+        }
+        nt = &st->notes[idx];
+        rtop = top + i * row_h;
+        base1 = rtop + (st->line_h - asc - desc) / 2 + asc;
+        base2 = base1 + st->line_h;
+
+        if (st->note_manage) {
+            int dw = button_width(f, "删除");
+
+            del.x = right - dw;
+            del.y = rtop + (row_h - st->line_h) / 2;
+            del.w = dw;
+            del.h = st->line_h;
+            reserve = dw + 16;
+        }
+        lr_draw_fit(c, f, mh, base1, width - reserve, nt->text_content);
+        if (nt->note_content[0]) {
+            snprintf(label, sizeof(label), "%s", nt->note_content);
+        } else {
+            snprintf(label, sizeof(label), "（%s）",
+                     note_style_label(nt->style));
+        }
+        lr_canvas_set_ink(c, shade_ink);
+        lr_draw_fit(c, f, mh, base2, width - reserve, label);
+        lr_canvas_set_ink(c, th->ink);
+        if (st->note_manage) {
+            draw_box_button(st, &del, "删除", th->panel, th->muted);
+        }
+        if (idx + 1 < st->nnotes && i + 1 < rows) {
+            lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, soft);
+        }
+    }
+
+    lr_canvas_hline(c, mh, st->footer_base - asc - 6, width, 1, th->muted);
+    snprintf(fbuf, sizeof(fbuf), "%d / %d", page + 1, pages);
+    lr_draw_text(c, f, mh, st->footer_base, fbuf);
+    lr_canvas_set_ink(c, shade_ink);
+    lr_draw_fit_right(c, f, right, st->footer_base,
+                      width - lr_measure(f, fbuf, 0, strlen(fbuf)) - 24,
+                      st->note_manage ? "点行删除·左右翻页·长按返回"
+                                      : "点笔记编辑·左右翻页·长按返回");
+    lr_canvas_set_ink(c, th->ink);
+}
+
+static void open_note_editor(rstate *st, int idx)
+{
+    if (idx < 0 || idx >= st->nnotes) {
+        return;
+    }
+    st->note_idx = idx;
+    st->mode = RM_NOTE_EDIT;
+    clear_notice(st);
+    lr_log("reader: note edit open %d (id %d)", idx, st->notes[idx].id);
+    repaint_view(st, 1);
+}
+
+static void notes_tap(rstate *st, const lr_touch_ev *ev)
+{
+    irect pick;
+    irect manage;
+    int top = bm_top(st);
+    int row_h = bm_row_h(st);
+    int rows = bm_rows(st);
+    int row;
+
+    notes_header_rects(st, &pick, &manage);
+    if (rect_has(&pick, ev->x, ev->y)) {
+        enter_select_mode(st);
+        return;
+    }
+    if (rect_has(&manage, ev->x, ev->y)) {
+        st->note_manage = !st->note_manage;
+        clear_notice(st);
+        repaint_view(st, 1);
+        return;
+    }
+    if (ev->y < top) {
+        return;
+    }
+    row = (ev->y - top) / row_h;
+    if (row < 0 || row >= rows) {
+        return;
+    }
+    {
+        int idx = st->note_page * rows + row;
+
+        if (idx < 0 || idx >= st->nnotes) {
+            return;
+        }
+        if (st->note_manage) {
+            delete_note_at(st, idx);
+        } else {
+            open_note_editor(st, idx);
+        }
+    }
+}
+
+static void open_notes_view(rstate *st)
+{
+    char err[256];
+    char msg[384];
+
+    if (!st->book) {
+        set_notice(st, "本地文件没有笔记", 4000);
+        st->mode = RM_MENU;
+        repaint_view(st, 1);
+        return;
+    }
+    err[0] = '\0';
+    set_notice(st, "正在加载笔记…", 15000);
+    repaint_view(st, 1);
+    if (refresh_notes(st, err, sizeof(err)) != 0) {
+        lr_log("reader: notes load failed: %s", err);
+        if (load_cached_notes(st) != 0) {
+            snprintf(msg, sizeof(msg), "笔记读取失败：%s", err);
+            set_notice(st, msg, 6000);
+            st->mode = RM_MENU;
+            repaint_view(st, 1);
+            return;
+        }
+        st->mode = RM_NOTES;
+        st->note_page = 0;
+        st->note_manage = 0;
+        set_notice(st, "网络失败，显示缓存笔记", 4000);
+        lr_log("reader: notes for %d from cache (%d), server failed: %s",
+               st->book->id, st->nnotes, err);
+        repaint_view(st, 1);
+        return;
+    }
+    st->mode = RM_NOTES;
+    st->note_page = 0;
+    st->note_manage = 0;
+    if (st->book->offline) {
+        set_notice(st, "离线模式：笔记只读", 4000);
+        lr_log("reader: notes for %d from cache (%d)", st->book->id,
+               st->nnotes);
+    } else {
+        clear_notice(st);
+        lr_log("reader: notes loaded (%d)", st->nnotes);
+    }
+    repaint_view(st, 1);
+}
+
+#define NOTE_EDIT_BTNS 4
+
+static void note_edit_btn_rects(rstate *st, irect btns[NOTE_EDIT_BTNS])
+{
+    int mh = st->cfg->margin_h;
+    int width = st->scr->fb.w - 2 * mh;
+    int gap = 10;
+    int bw = (width - gap * (NOTE_EDIT_BTNS - 1)) / NOTE_EDIT_BTNS;
+    int y = st->scr->fb.h - st->cfg->margin_v - st->line_h;
+    int i;
+
+    for (i = 0; i < NOTE_EDIT_BTNS; i++) {
+        btns[i].x = mh + i * (bw + gap);
+        btns[i].y = y;
+        btns[i].w = bw;
+        btns[i].h = st->line_h;
+    }
+}
+
+/* Draw up to max_lines wrapped UTF-8 lines with the top line's baseline at
+ * y_base. Returns how many lines were used (0 when text is empty). */
+static int draw_wrapped(lr_canvas *c, lr_font *f, int x, int y_base, int maxw,
+                        int line_h, const char *text, int max_lines,
+                        unsigned char ink)
+{
+    size_t len = text ? strlen(text) : 0;
+    size_t i = 0;
+    int line = 0;
+    int pen = x;
+    int line_has = 0;
+    int any = 0;
+    int cut = 0;
+
+    if (max_lines < 1) {
+        return 0;
+    }
+    lr_canvas_set_ink(c, ink);
+    while (i < len && line < max_lines) {
+        uint32_t cp;
+        int w;
+
+        if (!lr_utf8_next(text, len, &i, &cp)) {
+            break;
+        }
+        if (cp == '\r') {
+            continue;
+        }
+        if (cp == '\t') {
+            cp = ' ';
+        }
+        if (cp == '\n') {
+            if (line + 1 >= max_lines) {
+                size_t q = i;
+
+                while (q < len && (text[q] == ' ' || text[q] == '\n' ||
+                                   text[q] == '\r' || text[q] == '\t')) {
+                    q++;
+                }
+                if (q < len) {
+                    cut = 1;
+                }
+                break;
+            }
+            line++;
+            pen = x;
+            line_has = 0;
+            y_base += line_h;
+            continue;
+        }
+        w = lr_font_advance(f, cp);
+        if (line_has && pen + w > x + maxw) {
+            if (line + 1 >= max_lines) {
+                cut = 1;
+                break;
+            }
+            line++;
+            pen = x;
+            line_has = 0;
+            y_base += line_h;
+        }
+        lr_draw_glyph(c, f, pen, y_base, cp);
+        pen += w;
+        line_has = 1;
+        any = 1;
+    }
+    if (cut) {
+        lr_draw_glyph(c, f, pen, y_base, 0x2026);
+        any = 1;
+    }
+    return any ? line + 1 : 0;
+}
+
+static void paint_note_editor(rstate *st)
+{
+    const lr_theme *th = lr_theme_get(st->cfg->theme);
+    lr_canvas *c = &st->scr->cv;
+    lr_font *f = st->scr->font;
+    int mh = st->cfg->margin_h;
+    int width = st->scr->fb.w - 2 * mh;
+    int right = st->scr->fb.w - mh;
+    int asc = st->ascent;
+    int desc = st->descent;
+    int lh = st->line_h;
+    unsigned char soft_ink = lr_theme_shade(th, 60);
+    irect btns[NOTE_EDIT_BTNS];
+    const lr_note *nt = NULL;
+    char stylebuf[64];
+    int base;
+    int used;
+    int max_lines;
+    int btntop;
+
+    lr_canvas_set_ink(c, th->ink);
+    lr_canvas_clear(c, th->paper);
+    if (st->note_idx >= 0 && st->note_idx < st->nnotes) {
+        nt = &st->notes[st->note_idx];
+    }
+
+    base = st->cfg->margin_v + asc;
+    lr_draw_text(c, f, mh, base, "笔记");
+    if (nt) {
+        snprintf(stylebuf, sizeof(stylebuf), "样式：%s",
+                 note_style_label(nt->style));
+        lr_draw_text_right(c, f, right, base, stylebuf);
+    }
+    lr_canvas_hline(c, mh, st->sep_top, width, 1, th->muted);
+
+    note_edit_btn_rects(st, btns);
+    btntop = btns[0].y;
+
+    base += lh;
+    lr_canvas_set_ink(c, soft_ink);
+    lr_draw_text(c, f, mh, base, "原文");
+    lr_canvas_set_ink(c, th->ink);
+    base += lh;
+    used = 0;
+    if (nt) {
+        used = draw_wrapped(c, f, mh, base, width, lh, nt->text_content, 4,
+                            th->ink);
+    }
+    if (used < 1) {
+        used = 1;
+    }
+    base += used * lh;
+    lr_canvas_set_ink(c, soft_ink);
+    lr_draw_text(c, f, mh, base, "笔记");
+    lr_canvas_set_ink(c, th->ink);
+    base += lh;
+    if (nt && nt->note_content[0]) {
+        max_lines = (btntop - 14 - desc - base) / lh + 1;
+        if (max_lines < 1) {
+            max_lines = 1;
+        }
+        if (max_lines > 6) {
+            max_lines = 6;
+        }
+        draw_wrapped(c, f, mh, base, width, lh, nt->note_content, max_lines,
+                     th->ink);
+    } else {
+        lr_canvas_set_ink(c, soft_ink);
+        lr_draw_fit(c, f, mh, base, width, "（无笔记内容）");
+        lr_canvas_set_ink(c, th->ink);
+    }
+
+    lr_canvas_hline(c, mh, btntop - 10, width, 1, th->muted);
+    draw_box_button(st, &btns[0], "改样式", th->panel, th->muted);
+    draw_box_button(st, &btns[1], "编辑笔记", th->panel, th->muted);
+    draw_box_button(st, &btns[2], "删除", th->panel, th->muted);
+    draw_box_button(st, &btns[3], "返回", th->panel, th->muted);
+}
+
+static const char *next_note_style(const char *style)
+{
+    if (strcmp(style, "highlight") == 0) {
+        return "underline";
+    }
+    if (strcmp(style, "underline") == 0) {
+        return "wavy";
+    }
+    return "highlight";
+}
+
+static void note_editor_tap(rstate *st, const lr_touch_ev *ev)
+{
+    irect btns[NOTE_EDIT_BTNS];
+    char err[256];
+    char msg[384];
+    int i;
+
+    note_edit_btn_rects(st, btns);
+    for (i = 0; i < NOTE_EDIT_BTNS; i++) {
+        if (rect_has(&btns[i], ev->x, ev->y)) {
+            break;
+        }
+    }
+    if (i == NOTE_EDIT_BTNS) {
+        return;
+    }
+    if (st->note_idx < 0 || st->note_idx >= st->nnotes) {
+        st->mode = RM_NOTES;
+        repaint_view(st, 1);
+        return;
+    }
+    if (i == 3) { /* 返回 */
+        st->mode = RM_NOTES;
+        st->note_idx = -1;
+        clear_notice(st);
+        repaint_view(st, 1);
+        return;
+    }
+    if (st->book && st->book->offline) {
+        set_notice(st, "离线，笔记只读", 4000);
+        repaint_view(st, 1);
+        return;
+    }
+    if (!st->book) {
+        return;
+    }
+    if (i == 0) { /* 改样式 */
+        lr_note *nt = &st->notes[st->note_idx];
+        const char *ns = next_note_style(nt->style);
+
+        err[0] = '\0';
+        if (note_update_call(st, nt->id, ns, NULL, err, sizeof(err)) != 0) {
+            lr_log("reader: note %d style failed: %s", nt->id, err);
+            snprintf(msg, sizeof(msg), "修改样式失败：%s", err);
+            set_notice(st, msg, 6000);
+            repaint_view(st, 1);
+            return;
+        }
+        snprintf(nt->style, sizeof(nt->style), "%s", ns);
+        cache_notes(st);
+        resolve_notes(st);
+        lr_log("reader: note %d style=%s", nt->id, nt->style);
+        snprintf(msg, sizeof(msg), "样式已改为：%s", note_style_label(ns));
+        set_notice(st, msg, 3000);
+        repaint_view(st, 1);
+        return;
+    }
+    if (i == 1) { /* 编辑笔记 */
+        lr_note *nt = &st->notes[st->note_idx];
+        char buf[LR_NOTE_CONTENT];
+        int r;
+
+        buf[0] = '\0';
+        r = lr_ime_edit(st->scr, lr_theme_get(st->cfg->theme), "笔记",
+                        nt->note_content, buf, sizeof(buf), reader_stopped);
+        if (r != 1) {
+            if (r == -1 && g_stop) {
+                return;
+            }
+            repaint_view(st, 1);
+            return;
+        }
+        err[0] = '\0';
+        if (note_update_call(st, nt->id, NULL, buf, err, sizeof(err)) != 0) {
+            lr_log("reader: note %d update failed: %s", nt->id, err);
+            snprintf(msg, sizeof(msg), "笔记保存失败：%s", err);
+            set_notice(st, msg, 6000);
+            repaint_view(st, 1);
+            return;
+        }
+        snprintf(nt->note_content, sizeof(nt->note_content), "%s", buf);
+        cache_notes(st);
+        lr_log("reader: note %d content updated", nt->id);
+        set_notice(st, "笔记已保存", 3000);
+        repaint_view(st, 1);
+        return;
+    }
+    /* 删除 */
+    delete_note_at(st, st->note_idx);
+}
+
 /* ---- overlay input ----------------------------------------------------- */
 
 static void menu_tap(rstate *st, const lr_touch_ev *ev)
@@ -1975,15 +3667,22 @@ static void menu_tap(rstate *st, const lr_touch_ev *ev)
     case 2: /* 书签列表 */
         open_bookmarks_view(st);
         break;
-    case 3: /* 排版设置 */
+    case 3: /* 笔记列表 */
+        st->note_idx = -1;
+        open_notes_view(st);
+        break;
+    case 4: /* 文本选择 */
+        enter_select_mode(st);
+        break;
+    case 5: /* 排版设置 */
         st->mode = RM_SETTINGS;
         st->bm_manage = 0;
         repaint_view(st, 1);
         break;
-    case 4: /* 主题：tap cycles to the next palette */
+    case 6: /* 主题：tap cycles to the next palette */
         change_style(st, STYLE_THEME_NEXT, 0);
         break;
-    case 5: /* 关闭 */
+    case 7: /* 关闭 */
     default:
         st->mode = RM_PAGE;
         repaint_view(st, 1);
@@ -2261,8 +3960,19 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
                        book ? "toc" : "exit");
                 goto out;
             }
+            if (st.mode == RM_NOTE_EDIT) {
+                st.mode = RM_NOTES;
+                st.note_idx = -1;
+                clear_notice(&st);
+                repaint_view(&st, 1);
+                continue;
+            }
+            if (st.mode == RM_SELECT) {
+                st.sel_active = 0;
+            }
             st.mode = RM_PAGE;
             st.bm_manage = 0;
+            st.note_manage = 0;
             clear_notice(&st);
             repaint_view(&st, 1);
             continue;
@@ -2308,6 +4018,45 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
                     clear_notice(&st);
                     repaint_view(&st, 1);
                 }
+            }
+            continue;
+        }
+        if (st.mode == RM_SELECT) {
+            if (ev.kind == LR_GESTURE_TAP) {
+                select_tap(&st, &ev);
+            }
+            continue;
+        }
+        if (st.mode == RM_NOTES) {
+            if (ev.kind == LR_GESTURE_TAP) {
+                notes_tap(&st, &ev);
+            } else if (ev.kind == LR_GESTURE_SWIPE_LEFT ||
+                       ev.kind == LR_GESTURE_SWIPE_RIGHT) {
+                int rows = bm_rows(&st);
+                int pages = (st.nnotes + rows - 1) / rows;
+                int want = st.note_page;
+
+                if (pages < 1) {
+                    pages = 1;
+                }
+                if (ev.kind == LR_GESTURE_SWIPE_LEFT) {
+                    if (want + 1 < pages) {
+                        want++;
+                    }
+                } else if (want > 0) {
+                    want--;
+                }
+                if (want != st.note_page) {
+                    st.note_page = want;
+                    clear_notice(&st);
+                    repaint_view(&st, 1);
+                }
+            }
+            continue;
+        }
+        if (st.mode == RM_NOTE_EDIT) {
+            if (ev.kind == LR_GESTURE_TAP) {
+                note_editor_tap(&st, &ev);
             }
             continue;
         }
@@ -2392,6 +4141,10 @@ out:
 
     lr_api_bookmarks_free(st.bms);
     st.bms = NULL;
+    lr_api_notes_free(st.notes);
+    st.notes = NULL;
+    free_ranges(&st);
+    free_flat(&st);
     free_images(&st);
     lr_layout_free(&st.lay);
     free(st.text);

@@ -17,12 +17,33 @@
 #include "api.h"
 #include "cache.h"
 #include "image.h"
+#include "ime.h"
 #include "reader.h"
 #include "screen.h"
 #include "theme.h"
 #include "touch.h"
 
 #define APP_COVERS 16
+
+typedef struct {
+    int x;
+    int y;
+    int w;
+    int h;
+} app_rect;
+
+typedef struct {
+    int top;
+    int ftop;
+    int rows;
+    int cols;
+    int row_h;
+    int cw;
+    int ch;
+    int cell_w;
+    int cell_h;
+    int gap;
+} shelf_geom;
 
 /* One decoded cover thumbnail. Slots are recycled round-robin; a book whose
  * cover failed keeps loaded = -1 so the shelf does not ask again on every
@@ -47,7 +68,39 @@ typedef struct {
     cover_slot covers[APP_COVERS];
     int cover_next;
     char err[320];
+
+    /* P2: shelf management and cover-wall layout. */
+    int cover_wall;
+    int manage_page;
+    unsigned char *shelf_sel; /* one flag per shelf book while managing */
+    int shelf_sel_cap;
+    int shelf_dirty;          /* shelf membership / folders changed elsewhere */
+
+    /* P2: library (personal and public) screen state. */
+    int lib_mode; /* 0 = personal, 1 = public */
+    lr_repo_folder *repo_folders;
+    int nrepo_folders;
+    int repo_folder; /* 0 = root */
+    lr_public_entry *pub_libs;
+    int npub_libs;
+    char pub_lib[LR_FOLDER_NAME]; /* "" = public library list */
+    char pub_path[LR_REPO_PATH];
+    lr_book *lib_books;
+    int nlib_books;
+    int lib_total;
+    lr_public_entry *lib_folders;
+    int nlib_folders;
+    char lib_search[160];
+    int lib_sort; /* index into sort_modes[] */
+    int lib_page;
 } app;
+
+static int open_book_screen(app *a, lr_book *book);
+static int library_screen(app *a);
+static int manage_screen(app *a);
+static int shelf_folders_screen(app *a);
+static int reload_shelf_quiet(app *a);
+static int connect_server(app *a, int attempts);
 
 static volatile sig_atomic_t g_quit;
 
@@ -212,6 +265,259 @@ static int wait_retry(app *a, int seconds)
     return ev.kind == LR_GESTURE_LONG ? 0 : 1;
 }
 
+/* ---- shared widgets (P2) ---------------------------------------------- */
+
+static int app_stopped(void)
+{
+    return g_quit != 0;
+}
+
+static int app_button_w(lr_font *f, const char *label)
+{
+    return lr_measure(f, label, 0, strlen(label)) + 28;
+}
+
+static void app_draw_button(app *a, const app_rect *r, const char *label,
+                            int primary)
+{
+    const lr_theme *th = lr_theme_get(a->cfg->theme);
+    lr_canvas *c = &a->scr.cv;
+    lr_font *f = a->scr.font;
+    int asc = lr_font_ascent(f);
+    int desc = lr_font_descent(f);
+    int base = r->y + (r->h - asc - desc) / 2 + asc;
+
+    lr_canvas_fill_rect(c, r->x, r->y, r->w, r->h, th->panel);
+    lr_canvas_hline(c, r->x, r->y, r->w, primary ? 3 : 2, th->muted);
+    lr_canvas_hline(c, r->x, r->y + r->h - (primary ? 3 : 2), r->w,
+                    primary ? 3 : 2, th->muted);
+    lr_canvas_fill_rect(c, r->x, r->y, primary ? 3 : 2, r->h, th->muted);
+    lr_canvas_fill_rect(c, r->x + r->w - (primary ? 3 : 2), r->y,
+                        primary ? 3 : 2, r->h, th->muted);
+    lr_canvas_set_ink(c, th->ink);
+    lr_draw_fit_center(c, f, r->x + r->w / 2, base, r->w - 12, label);
+}
+
+static int app_rect_has(const app_rect *r, int x, int y)
+{
+    return x >= r->x && y >= r->y && x < r->x + r->w && y < r->y + r->h;
+}
+
+/* Places labels[0] leftmost .. labels[n-1] rightmost, right-aligned. */
+static void app_buttons_right(lr_font *f, int right, int y, int h,
+                              const char *const *labels, int n,
+                              app_rect *out)
+{
+    int gap = 12;
+    int total = 0;
+    int i;
+    int x;
+
+    for (i = 0; i < n; i++) {
+        total += app_button_w(f, labels[i]);
+    }
+    total += gap * (n - 1 > 0 ? n - 1 : 0);
+    x = right - total;
+    for (i = 0; i < n; i++) {
+        int w = app_button_w(f, labels[i]);
+
+        out[i].x = x;
+        out[i].y = y;
+        out[i].w = w;
+        out[i].h = h;
+        x += w + gap;
+    }
+}
+
+/* Places labels[0..n-1] from left with natural widths. */
+static void app_buttons_left(lr_font *f, int left, int y, int h,
+                             const char *const *labels, int n,
+                             app_rect *out)
+{
+    int gap = 12;
+    int i;
+    int x = left;
+
+    for (i = 0; i < n; i++) {
+        int w = app_button_w(f, labels[i]);
+
+        out[i].x = x;
+        out[i].y = y;
+        out[i].w = w;
+        out[i].h = h;
+        x += w + gap;
+    }
+}
+
+/* Splits [left, right] into n equal buttons. */
+static void app_buttons_row(int left, int right, int y, int h, int n,
+                            app_rect *out)
+{
+    int gap = 12;
+    int i;
+    int w = (right - left - gap * (n - 1)) / n;
+
+    for (i = 0; i < n; i++) {
+        out[i].x = left + i * (w + gap);
+        out[i].y = y;
+        out[i].w = w;
+        out[i].h = h;
+    }
+}
+
+/* A short full-screen message that goes away on a tap or after a moment. */
+static void app_flash(app *a, const char *l1, const char *l2)
+{
+    lr_screen_message(&a->scr, l1, l2);
+    lr_screen_wait_touch(&a->scr, 1800);
+}
+
+static int prompt_text(app *a, const char *title, const char *initial,
+                       char *out, size_t cap)
+{
+    return lr_ime_edit(&a->scr, lr_theme_get(a->cfg->theme), title, initial,
+                       out, cap, app_stopped);
+}
+
+static void trim_copy(char *dst, size_t cap, const char *src)
+{
+    const char *s = src ? src : "";
+    const char *e;
+    size_t n;
+
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') {
+        s++;
+    }
+    e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\n' ||
+                     e[-1] == '\r')) {
+        e--;
+    }
+    n = (size_t)(e - s);
+    if (n >= cap) {
+        n = cap ? cap - 1 : 0;
+        while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80) {
+            n--;
+        }
+    }
+    if (cap) {
+        memcpy(dst, s, n);
+        dst[n] = '\0';
+    }
+}
+
+/* A full-screen list of big choices. Tapping one returns its index; a long
+ * press returns -1. Swipes up/down page long lists (more folder names than
+ * fit on the screen). */
+static int choice_menu(app *a, const char *title,
+                       const char *const *labels, int n)
+{
+    const lr_theme *th = lr_theme_get(a->cfg->theme);
+    lr_font *f = a->scr.font;
+    int mh = a->cfg->margin_h;
+    int width = a->scr.fb.w - 2 * mh;
+    int asc = lr_font_ascent(f);
+    int desc = lr_font_descent(f);
+    int btn_h = a->scr.line_h + a->scr.line_h / 4;
+    int gap = a->scr.line_h / 6;
+    int top = a->cfg->margin_v + a->scr.line_h + a->scr.line_h / 3;
+    int ftop = a->scr.fb.h - a->cfg->margin_v - a->scr.line_h;
+    int per;
+    int pages;
+    int page = 0;
+
+    if (n <= 0) {
+        return -1;
+    }
+    per = (ftop - top) / (btn_h + gap);
+    if (per < 1) {
+        per = 1;
+    }
+    pages = (n + per - 1) / per;
+    for (;;) {
+        lr_canvas *c = &a->scr.cv;
+        char pbuf[48];
+        int i;
+
+        lr_canvas_set_ink(c, th->ink);
+        lr_canvas_clear(c, th->paper);
+        lr_draw_fit(c, f, mh, a->cfg->margin_v + asc, width, title);
+        lr_canvas_hline(c, mh, top - gap - 4, width, 1, th->muted);
+        snprintf(pbuf, sizeof(pbuf), "%d / %d", page + 1, pages);
+        for (i = 0; i < per; i++) {
+            int idx = page * per + i;
+            app_rect r;
+            char num[160];
+
+            if (idx >= n) {
+                break;
+            }
+            r.x = mh;
+            r.y = top + i * (btn_h + gap);
+            r.w = width;
+            r.h = btn_h;
+            snprintf(num, sizeof(num), "%d. ", idx + 1);
+            {
+                char label[256];
+
+                snprintf(label, sizeof(label), "%s%s", num, labels[idx]);
+                app_draw_button(a, &r, label, 0);
+            }
+        }
+        lr_canvas_set_ink(c, th->ink);
+        {
+            int fbase = a->scr.fb.h - a->cfg->margin_v - desc;
+
+            lr_canvas_hline(c, mh, fbase - asc - 6, width, 1, th->muted);
+            lr_draw_text(c, f, mh, fbase, pbuf);
+            lr_canvas_set_ink(c, th->muted);
+            lr_draw_fit_right(c, f, a->scr.fb.w - mh, fbase,
+                              width - lr_measure(f, pbuf, 0, strlen(pbuf)) -
+                                  24,
+                              pages > 1 ? "点选项·上下滑动翻页·长按取消"
+                                        : "点选项·长按取消");
+            lr_canvas_set_ink(c, th->ink);
+        }
+        lr_screen_present(&a->scr, 1);
+
+        for (;;) {
+            lr_touch_ev ev;
+            int got;
+
+            if (g_quit) {
+                return -1;
+            }
+            got = lr_touch_wait(&a->scr.touch, 500, &ev);
+            if (got < 0) {
+                return -1;
+            }
+            if (!got) {
+                continue;
+            }
+            if (ev.kind == LR_GESTURE_LONG) {
+                return -1;
+            }
+            if (ev.kind == LR_GESTURE_SWIPE_UP && page + 1 < pages) {
+                page++;
+                break;
+            }
+            if (ev.kind == LR_GESTURE_SWIPE_DOWN && page > 0) {
+                page--;
+                break;
+            }
+            if (ev.kind == LR_GESTURE_TAP) {
+                int row = (ev.y - top) / (btn_h + gap);
+                int idx = page * per + row;
+
+                if (ev.y >= top && row >= 0 && row < per && idx >= 0 &&
+                    idx < n) {
+                    return idx;
+                }
+            }
+        }
+    }
+}
+
 /* ---- shelf ------------------------------------------------------------ */
 
 /* Recycles every slot: called after a successful shelf load, so covers that
@@ -344,6 +650,218 @@ static int warm_shelf_covers(app *a, int page, int rows)
     return added;
 }
 
+static void shelf_buttons(app *a, app_rect btns[2], app_rect *hdr)
+{
+    lr_font *f = a->scr.font;
+    int mh = a->cfg->margin_h;
+    int right = a->scr.fb.w - mh;
+    static const char *const labels[2] = {"书库", "管理"};
+
+    app_buttons_right(f, right, a->cfg->margin_v, a->scr.line_h, labels, 2,
+                      btns);
+    hdr->x = mh;
+    hdr->y = a->cfg->margin_v;
+    hdr->h = a->scr.line_h;
+    hdr->w = btns[0].x - 16 - mh;
+    if (hdr->w < 40) {
+        hdr->w = 40;
+    }
+}
+
+static void grid_geometry(app *a, int *top, int *ftop, int *rows, int *cw,
+                          int *ch, int *cell_w, int *cell_h)
+{
+    int dummy;
+    int gap;
+    int cols = 3;
+    int width = a->scr.fb.w - 2 * a->cfg->margin_h;
+
+    list_geometry(a, 1, top, &dummy, ftop);
+    shelf_cover_size(a, cw, ch);
+    gap = a->scr.line_h / 2;
+    if (gap < 8) {
+        gap = 8;
+    }
+    *cell_w = (width - (cols - 1) * gap) / cols;
+    *cell_h = *ch + a->scr.line_h / 3 + a->scr.line_h +
+              a->scr.line_h * 3 / 4 + a->scr.line_h / 3;
+    *rows = (*ftop - *top) / *cell_h;
+    if (*rows < 1) {
+        *rows = 1;
+    }
+}
+
+static int warm_shelf_covers(app *a, int page, int rows);
+
+static void shelf_measure(app *a, shelf_geom *g)
+{
+    memset(g, 0, sizeof(*g));
+    if (a->cover_wall) {
+        grid_geometry(a, &g->top, &g->ftop, &g->rows, &g->cw, &g->ch,
+                      &g->cell_w, &g->cell_h);
+        g->cols = 3;
+        g->gap = a->scr.line_h / 2;
+        if (g->gap < 8) {
+            g->gap = 8;
+        }
+    } else {
+        g->row_h = shelf_row_h(a);
+        list_geometry(a, g->row_h, &g->top, &g->rows, &g->ftop);
+        g->cols = 1;
+        shelf_cover_size(a, &g->cw, &g->ch);
+    }
+    if (g->rows < 1) {
+        g->rows = 1;
+    }
+}
+
+static int warm_grid_covers(app *a, int page, int rows)
+{
+    int cols = 3;
+    int added = 0;
+    int i;
+
+    for (i = 0; i < rows * cols; i++) {
+        int idx = shelf_index_at(a, page * rows * cols + i);
+        int j;
+        int known = 0;
+
+        if (idx < 0) {
+            break;
+        }
+        for (j = 0; j < APP_COVERS; j++) {
+            if (a->covers[j].loaded != 0 &&
+                a->covers[j].book_id == a->books[idx].id) {
+                known = 1;
+            }
+        }
+        if (known) {
+            continue;
+        }
+        if (cover_for(a, &a->books[idx], 1)) {
+            added++;
+        }
+    }
+    return added;
+}
+
+static void paint_shelf_grid(app *a, int page)
+{
+    const lr_theme *th = lr_theme_get(a->cfg->theme);
+    lr_canvas *c = &a->scr.cv;
+    lr_font *f = a->scr.font;
+    int mh = a->cfg->margin_h;
+    int right = a->scr.fb.w - mh;
+    int width = a->scr.fb.w - 2 * mh;
+    int ascent = lr_font_ascent(f);
+    int descent = lr_font_descent(f);
+    int top;
+    int ftop;
+    int rows;
+    int cw;
+    int ch;
+    int cell_w;
+    int cell_h;
+    int cols = 3;
+    int gap;
+    int total = shelf_count(a);
+    int pages;
+    int footer_base = a->scr.fb.h - a->cfg->margin_v - descent;
+    app_rect btns[2];
+    app_rect hdr;
+    char buf[96];
+    char title[96];
+    int i;
+
+    grid_geometry(a, &top, &ftop, &rows, &cw, &ch, &cell_w, &cell_h);
+    gap = a->scr.line_h / 2;
+    if (gap < 8) {
+        gap = 8;
+    }
+    pages = (total + rows * cols - 1) / (rows * cols);
+    if (pages < 1) {
+        pages = 1;
+    }
+
+    lr_canvas_set_ink(c, th->ink);
+    lr_canvas_clear(c, th->paper);
+    shelf_buttons(a, btns, &hdr);
+    lr_draw_fit(c, f, hdr.x, a->cfg->margin_v + ascent, hdr.w,
+                shelf_title(a, title, sizeof(title)));
+    app_draw_button(a, &btns[0], "书库", 0);
+    app_draw_button(a, &btns[1], "管理", 0);
+    lr_canvas_hline(c, mh, top - (a->scr.line_h / 6) - 1, width, 1, th->muted);
+
+    for (i = 0; i < rows * cols; i++) {
+        int idx = shelf_index_at(a, page * rows * cols + i);
+        lr_book *b;
+        lr_image *img;
+        int col = i % cols;
+        int row = i / cols;
+        int cx = mh + col * (cell_w + gap);
+        int cy = top + row * cell_h;
+        int ix = cx + (cell_w - cw) / 2;
+        int base;
+        size_t fit;
+        int cut;
+        int tw;
+
+        if (idx < 0) {
+            break;
+        }
+        b = &a->books[idx];
+        lr_canvas_fill_rect(c, ix, cy, cw, ch, th->panel);
+        img = cover_for(a, b, 0);
+        if (img) {
+            lr_image_draw_fit(c, img, ix, cy, cw, ch);
+        }
+        lr_canvas_hline(c, ix, cy, cw, 1, th->muted);
+        lr_canvas_hline(c, ix, cy + ch - 1, cw, 1, th->muted);
+        lr_canvas_fill_rect(c, ix, cy, 1, ch, th->muted);
+        lr_canvas_fill_rect(c, ix + cw - 1, cy, 1, ch, th->muted);
+
+        base = cy + ch + a->scr.line_h / 3 + ascent;
+        lr_canvas_set_ink(c, th->ink);
+        {
+            const char *t = b->title[0] ? b->title : "(no title)";
+
+            tw = lr_fit_prefix(f, cell_w, t, &fit, &cut);
+            lr_draw_run(c, f, cx + (cell_w - (tw + (cut ? lr_font_advance(f, 0x2026) : 0))) / 2,
+                        base, t, 0, fit, 0);
+            if (cut) {
+                lr_draw_glyph(c, f, cx + (cell_w - (tw + lr_font_advance(f, 0x2026))) / 2 + tw,
+                              base, 0x2026);
+            }
+        }
+        base += a->scr.line_h * 3 / 4;
+        lr_canvas_set_ink(c, th->muted);
+        if (b->author[0]) {
+            snprintf(buf, sizeof(buf), "%.0f%% · %s", b->progress_percent,
+                     b->author);
+        } else {
+            snprintf(buf, sizeof(buf), "%.0f%%", b->progress_percent);
+        }
+        lr_draw_fit_center(c, f, cx + cell_w / 2, base, cell_w - 8, buf);
+        lr_canvas_set_ink(c, th->ink);
+    }
+
+    snprintf(buf, sizeof(buf), "共 %d 本 · %d / %d", total, page + 1, pages);
+    lr_draw_text(c, f, mh, footer_base, buf);
+    lr_canvas_hline(c, mh, footer_base - ascent - 6, width, 1, th->muted);
+    lr_canvas_set_ink(c, th->muted);
+    {
+        int lw = lr_measure(f, buf, 0, strlen(buf));
+
+        lr_draw_fit_right(c, f, right, footer_base, width - lw - 24,
+                          a->offline
+                              ? "点书打开·点此重新联网"
+                              : (a->nfolders > 0
+                                     ? "点书打开·点标题分类·点此刷新"
+                                     : "点书打开·左右翻页·点此刷新"));
+    }
+    lr_canvas_set_ink(c, th->ink);
+}
+
 static void paint_shelf(app *a, int page, int rows)
 {
     const lr_theme *th = lr_theme_get(a->cfg->theme);
@@ -361,10 +879,16 @@ static void paint_shelf(app *a, int page, int rows)
     int total = shelf_count(a);
     int pages;
     int footer_base = a->scr.fb.h - a->cfg->margin_v - descent;
+    app_rect btns[2];
+    app_rect hdr;
     char buf[96];
     char title[96];
     int i;
 
+    if (a->cover_wall) {
+        paint_shelf_grid(a, page);
+        return;
+    }
     shelf_cover_size(a, &cw, &ch);
     list_geometry(a, row_h, &top, &rows, NULL);
     pages = (total + rows - 1) / rows;
@@ -374,10 +898,11 @@ static void paint_shelf(app *a, int page, int rows)
 
     lr_canvas_set_ink(c, th->ink);
     lr_canvas_clear(c, th->paper);
-    lr_draw_fit(c, f, mh, a->cfg->margin_v + ascent, width - 140,
+    shelf_buttons(a, btns, &hdr);
+    lr_draw_fit(c, f, hdr.x, a->cfg->margin_v + ascent, hdr.w,
                 shelf_title(a, title, sizeof(title)));
-    snprintf(buf, sizeof(buf), "%d / %d", page + 1, pages);
-    lr_draw_text_right(c, f, right, a->cfg->margin_v + ascent, buf);
+    app_draw_button(a, &btns[0], "书库", 0);
+    app_draw_button(a, &btns[1], "管理", 0);
     lr_canvas_hline(c, mh, top - (a->scr.line_h / 6) - 1, width, 1, th->muted);
 
     for (i = 0; i < rows; i++) {
@@ -439,16 +964,20 @@ static void paint_shelf(app *a, int page, int rows)
         }
     }
 
-    snprintf(buf, sizeof(buf), "共 %d 本", total);
+    snprintf(buf, sizeof(buf), "共 %d 本 · %d / %d", total, page + 1, pages);
     lr_draw_text(c, f, mh, footer_base, buf);
     lr_canvas_hline(c, mh, footer_base - ascent - 6, width, 1, th->muted);
     lr_canvas_set_ink(c, th->muted);
-    lr_draw_fit_right(c, f, right, footer_base, width / 2 + 120,
-                      a->offline
-                          ? "点书打开·点此重新联网"
-                          : (a->nfolders > 0
-                                 ? "点书打开·点标题分类·点此刷新"
-                                 : "点书打开·左右翻页·点此刷新"));
+    {
+        int lw = lr_measure(f, buf, 0, strlen(buf));
+
+        lr_draw_fit_right(c, f, right, footer_base, width - lw - 24,
+                          a->offline
+                              ? "点书打开·点此重新联网"
+                              : (a->nfolders > 0
+                                     ? "点书打开·点标题分类·点此刷新"
+                                     : "点书打开·左右翻页·点此刷新"));
+    }
     lr_canvas_set_ink(c, th->ink);
 }
 
@@ -457,7 +986,12 @@ static void shelf_show(app *a, int page, int rows, int full)
 {
     paint_shelf(a, page, rows);
     lr_screen_present(&a->scr, full);
-    if (warm_shelf_covers(a, page, rows) > 0) {
+    if (a->cover_wall) {
+        if (warm_grid_covers(a, page, rows) > 0) {
+            paint_shelf(a, page, rows);
+            lr_screen_present(&a->scr, 0);
+        }
+    } else if (warm_shelf_covers(a, page, rows) > 0) {
         paint_shelf(a, page, rows);
         lr_screen_present(&a->scr, 0);
     }
@@ -465,18 +999,17 @@ static void shelf_show(app *a, int page, int rows, int full)
 
 static int shelf_screen(app *a)
 {
-    int row_h = shelf_row_h(a);
-    int top;
-    int rows;
-    int ftop;
+    shelf_geom g;
     int pages;
     int page = a->shelf_page;
     int turns = 0;
     int total;
+    int per;
 
-    list_geometry(a, row_h, &top, &rows, &ftop);
+    shelf_measure(a, &g);
+    per = g.rows * g.cols;
     total = shelf_count(a);
-    pages = (total + rows - 1) / rows;
+    pages = (total + per - 1) / per;
     if (pages < 1) {
         pages = 1;
     }
@@ -488,7 +1021,7 @@ static int shelf_screen(app *a)
     }
 
     if (a->nbooks == 0) {
-        lr_screen_message(&a->scr, "书架是空的", "点屏幕刷新·长按退出");
+        lr_screen_message(&a->scr, "书架是空的", "点屏幕进入书库·长按退出");
         for (;;) {
             lr_touch_ev ev;
             int got;
@@ -507,12 +1040,17 @@ static int shelf_screen(app *a)
                 return -1;
             }
             if (ev.kind == LR_GESTURE_TAP) {
+                library_screen(a);
+                if (g_quit) {
+                    return -1;
+                }
+                a->shelf_dirty = 0;
                 return -2;
             }
         }
     }
 
-    shelf_show(a, page, rows, 1);
+    shelf_show(a, page, g.rows, 1);
 
     for (;;) {
         lr_touch_ev ev;
@@ -532,31 +1070,73 @@ static int shelf_screen(app *a)
 
         switch (ev.kind) {
         case LR_GESTURE_TAP:
-            if (ev.y >= ftop) {
+            if (ev.y >= g.ftop) {
                 a->shelf_page = page;
                 return -2;
             }
-            if (ev.y < top) {
-                /* Header: cycle all → folder 1 → folder 2 → all. On a server
-                 * without shelf folders this quietly does nothing. */
-                if (a->nfolders > 0) {
+            if (ev.y < g.top) {
+                app_rect btns[2];
+                app_rect hdr;
+                int act = 0;
+
+                shelf_buttons(a, btns, &hdr);
+                if (app_rect_has(&btns[0], ev.x, ev.y)) {
+                    act = 1;
+                } else if (app_rect_has(&btns[1], ev.x, ev.y)) {
+                    act = 2;
+                }
+                if (act == 1) {
+                    library_screen(a);
+                } else if (act == 2) {
+                    manage_screen(a);
+                } else if (a->nfolders > 0) {
+                    /* Header: cycle all → folder 1 → folder 2 → all. On a
+                     * server without shelf folders this quietly does nothing. */
                     a->folder_sel = next_folder(a, a->folder_sel);
                     page = 0;
-                    total = shelf_count(a);
-                    pages = (total + rows - 1) / rows;
-                    if (pages < 1) {
-                        pages = 1;
-                    }
-                    shelf_show(a, page, rows, 1);
+                } else {
+                    break;
                 }
+                if (g_quit) {
+                    a->shelf_page = page;
+                    return -1;
+                }
+                if (a->shelf_dirty) {
+                    a->shelf_dirty = 0;
+                    if (reload_shelf_quiet(a) == 0) {
+                        page = 0;
+                    }
+                }
+                shelf_measure(a, &g);
+                per = g.rows * g.cols;
+                total = shelf_count(a);
+                pages = (total + per - 1) / per;
+                if (pages < 1) {
+                    pages = 1;
+                }
+                if (page >= pages) {
+                    page = pages - 1;
+                }
+                shelf_show(a, page, g.rows, 1);
                 break;
             }
             {
-                int row = (ev.y - top) / row_h;
+                int row = (ev.y - g.top) / (a->cover_wall ? g.cell_h
+                                                          : g.row_h);
                 int idx = -1;
 
-                if (row >= 0 && row < rows) {
-                    idx = shelf_index_at(a, page * rows + row);
+                if (row >= 0 && row < g.rows) {
+                    if (a->cover_wall) {
+                        int col = (ev.x - a->cfg->margin_h) / (g.cell_w + g.gap);
+
+                        if (col < 0 || col >= g.cols) {
+                            break;
+                        }
+                        idx = shelf_index_at(a,
+                                             page * per + row * g.cols + col);
+                    } else {
+                        idx = shelf_index_at(a, page * per + row);
+                    }
                 }
                 if (idx >= 0) {
                     a->shelf_page = page;
@@ -567,13 +1147,13 @@ static int shelf_screen(app *a)
         case LR_GESTURE_SWIPE_LEFT:
             if (page + 1 < pages) {
                 page++;
-                shelf_show(a, page, rows, (++turns % 8) == 0);
+                shelf_show(a, page, g.rows, (++turns % 8) == 0);
             }
             break;
         case LR_GESTURE_SWIPE_RIGHT:
             if (page > 0) {
                 page--;
-                shelf_show(a, page, rows, (++turns % 8) == 0);
+                shelf_show(a, page, g.rows, (++turns % 8) == 0);
             }
             break;
         case LR_GESTURE_LONG:
@@ -583,6 +1163,1857 @@ static int shelf_screen(app *a)
             break;
         }
     }
+}
+
+/* ---- shelf management (P2) -------------------------------------------- */
+
+static int shelf_sel_count(const app *a)
+{
+    int i;
+    int n = 0;
+
+    for (i = 0; i < a->nbooks && i < a->shelf_sel_cap; i++) {
+        if (a->shelf_sel && a->shelf_sel[i]) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static int shelf_collect_selected(const app *a, int *ids, int max)
+{
+    int i;
+    int n = 0;
+
+    for (i = 0; i < a->nbooks && i < a->shelf_sel_cap && n < max; i++) {
+        if (a->shelf_sel && a->shelf_sel[i]) {
+            ids[n++] = a->books[i].id;
+        }
+    }
+    return n;
+}
+
+static const char *shelf_folder_name(const app *a, int folder_id, char *buf,
+                                     size_t cap)
+{
+    int i;
+
+    if (folder_id > 0) {
+        for (i = 0; i < a->nfolders; i++) {
+            if (a->folders[i].id == folder_id) {
+                return a->folders[i].name;
+            }
+        }
+    }
+    snprintf(buf, cap, "%s", "未分类");
+    return buf;
+}
+
+static void manage_geometry(app *a, int *top, int *rows, int *ftop)
+{
+    int gap = a->scr.line_h / 3;
+    int row_h = a->scr.line_h * 2 + a->scr.line_h / 4;
+
+    *top = a->cfg->margin_v + 2 * a->scr.line_h + gap * 2;
+    *ftop = a->scr.fb.h - a->cfg->margin_v - a->scr.line_h;
+    *rows = (*ftop - *top) / row_h;
+    if (*rows < 1) {
+        *rows = 1;
+    }
+}
+
+static void manage_toolbar_rects(app *a, const char *const *labels,
+                                 app_rect *out)
+{
+    int mh = a->cfg->margin_h;
+    int right = a->scr.fb.w - mh;
+    int y = a->cfg->margin_v + a->scr.line_h + a->scr.line_h / 6;
+
+    app_buttons_row(mh, right, y, a->scr.line_h, 4, out);
+    (void)labels;
+}
+
+static void paint_manage(app *a, int page, int rows, int ftop)
+{
+    const lr_theme *th = lr_theme_get(a->cfg->theme);
+    lr_canvas *c = &a->scr.cv;
+    lr_font *f = a->scr.font;
+    int mh = a->cfg->margin_h;
+    int right = a->scr.fb.w - mh;
+    int width = a->scr.fb.w - 2 * mh;
+    int ascent = lr_font_ascent(f);
+    int descent = lr_font_descent(f);
+    int row_h = a->scr.line_h * 2 + a->scr.line_h / 4;
+    int top;
+    int dummy;
+    int pages = (a->nbooks + rows - 1) / rows;
+    int footer_base = a->scr.fb.h - a->cfg->margin_v - descent;
+    const char *all_label = shelf_sel_count(a) == a->nbooks && a->nbooks > 0
+                                ? "全不选"
+                                : "全选";
+    const char *hlabels[2];
+    app_rect hbtns[2];
+    app_rect hdr;
+    app_rect tb[4];
+    const char *tlabels[4] = {"移动", "移出", "文件夹", NULL};
+    char buf[96];
+    int i;
+
+    manage_geometry(a, &top, &dummy, &ftop);
+    if (pages < 1) {
+        pages = 1;
+    }
+    lr_canvas_set_ink(c, th->ink);
+    lr_canvas_clear(c, th->paper);
+
+    hlabels[0] = all_label;
+    hlabels[1] = "完成";
+    app_buttons_right(f, right, a->cfg->margin_v, a->scr.line_h, hlabels, 2,
+                      hbtns);
+    hdr.x = mh;
+    hdr.y = a->cfg->margin_v;
+    hdr.h = a->scr.line_h;
+    hdr.w = hbtns[0].x - 16 - mh;
+    if (hdr.w < 40) {
+        hdr.w = 40;
+    }
+    snprintf(buf, sizeof(buf), "书架管理（已选 %d）", shelf_sel_count(a));
+    lr_draw_fit(c, f, mh, a->cfg->margin_v + ascent, hdr.w, buf);
+    app_draw_button(a, &hbtns[0], all_label, 0);
+    app_draw_button(a, &hbtns[1], "完成", 0);
+
+    tlabels[3] = a->cover_wall ? "列表显示" : "封面墙";
+    manage_toolbar_rects(a, tlabels, tb);
+    for (i = 0; i < 4; i++) {
+        app_draw_button(a, &tb[i], tlabels[i], i == 3 && a->cover_wall);
+    }
+    lr_canvas_hline(c, mh, top - (a->scr.line_h / 6) - 1, width, 1, th->muted);
+
+    for (i = 0; i < rows; i++) {
+        int idx = page * rows + i;
+        lr_book *b;
+        int rtop;
+        int box;
+        int base1;
+        int base2;
+        int tx;
+        char fname[LR_FOLDER_NAME + 8];
+
+        if (idx >= a->nbooks) {
+            break;
+        }
+        b = &a->books[idx];
+        rtop = top + i * row_h;
+        box = a->scr.line_h * 2 / 3;
+        lr_canvas_fill_rect(c, mh, rtop + (row_h - box) / 2, box, box,
+                            th->panel);
+        lr_canvas_hline(c, mh, rtop + (row_h - box) / 2, box, 2, th->muted);
+        lr_canvas_hline(c, mh, rtop + (row_h - box) / 2 + box - 2, box, 2,
+                        th->muted);
+        lr_canvas_fill_rect(c, mh, rtop + (row_h - box) / 2, 2, box, th->muted);
+        lr_canvas_fill_rect(c, mh + box - 2, rtop + (row_h - box) / 2, 2, box,
+                            th->muted);
+        if (a->shelf_sel && idx < a->shelf_sel_cap && a->shelf_sel[idx]) {
+            int q = box * 3 / 4;
+
+            lr_canvas_fill_rect(c, mh + (box - q) / 2,
+                                rtop + (row_h - q) / 2, q, q, th->ink);
+        }
+        tx = mh + box + 16;
+        base1 = rtop + (a->scr.line_h - ascent - descent) / 2 + ascent;
+        base2 = base1 + a->scr.line_h;
+        lr_canvas_set_ink(c, th->ink);
+        lr_draw_fit(c, f, tx, base1, right - tx,
+                    b->title[0] ? b->title : "(no title)");
+        snprintf(fname, sizeof(fname), "%s · %.0f%%",
+                 shelf_folder_name(a, b->bookshelf_folder_id, fname,
+                                   sizeof(fname)),
+                 b->progress_percent);
+        lr_canvas_set_ink(c, th->muted);
+        lr_draw_fit(c, f, tx, base2, right - tx, fname);
+        lr_canvas_set_ink(c, th->ink);
+        if (idx + 1 < a->nbooks && i + 1 < rows) {
+            lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, th->muted);
+        }
+    }
+
+    snprintf(buf, sizeof(buf), "%d / %d", page + 1, pages);
+    lr_draw_text(c, f, mh, footer_base, buf);
+    lr_canvas_hline(c, mh, footer_base - ascent - 6, width, 1, th->muted);
+    lr_canvas_set_ink(c, th->muted);
+    lr_draw_fit_right(c, f, right, footer_base,
+                      width - lr_measure(f, buf, 0, strlen(buf)) - 24,
+                      "点书勾选·左右翻页·长按返回");
+    lr_canvas_set_ink(c, th->ink);
+}
+
+static int api_msg_shelf_move(app *a, const int *ids, int n, int folder_id)
+{
+    int rc;
+
+    a->err[0] = '\0';
+    rc = lr_api_shelf_move(&a->net, ids, n, folder_id, a->err, sizeof(a->err));
+    if (rc != 0 && strstr(a->err, "过期") && connect_server(a, 3) == 0) {
+        a->err[0] = '\0';
+        rc = lr_api_shelf_move(&a->net, ids, n, folder_id, a->err,
+                               sizeof(a->err));
+    }
+    return rc;
+}
+
+static int api_msg_shelf_remove(app *a, const int *ids, int n)
+{
+    int rc;
+
+    a->err[0] = '\0';
+    rc = lr_api_shelf_remove(&a->net, ids, n, a->err, sizeof(a->err));
+    if (rc != 0 && strstr(a->err, "过期") && connect_server(a, 3) == 0) {
+        a->err[0] = '\0';
+        rc = lr_api_shelf_remove(&a->net, ids, n, a->err, sizeof(a->err));
+    }
+    return rc;
+}
+
+static int api_msg_shelf_add(app *a, const int *ids, int n, int folder_id)
+{
+    int rc;
+
+    a->err[0] = '\0';
+    rc = lr_api_shelf_add(&a->net, ids, n, folder_id, a->err, sizeof(a->err));
+    if (rc != 0 && strstr(a->err, "过期") && connect_server(a, 3) == 0) {
+        a->err[0] = '\0';
+        rc = lr_api_shelf_add(&a->net, ids, n, folder_id, a->err,
+                              sizeof(a->err));
+    }
+    return rc;
+}
+
+static int api_msg_choose_shelf_folder(app *a, const char *first_label)
+{
+    const char *labels[LR_FOLDER_MAX + 2];
+    int n = 0;
+    int i;
+    int pick;
+
+    labels[n++] = first_label;
+    for (i = 0; i < a->nfolders && n < LR_FOLDER_MAX + 1; i++) {
+        labels[n++] = a->folders[i].name;
+    }
+    labels[n++] = "取消";
+    pick = choice_menu(a, "选择书架文件夹", labels, n);
+    if (pick < 0 || pick >= n - 1) {
+        return -2;
+    }
+    return pick == 0 ? 0 : a->folders[pick - 1].id;
+}
+
+static int api_msg_choose_repo_folder(app *a)
+{
+    const char *labels[LR_FOLDER_MAX + 2];
+    int n = 0;
+    int i;
+    int pick;
+
+    labels[n++] = "根目录（不分类）";
+    for (i = 0; i < a->nrepo_folders && n < LR_FOLDER_MAX + 1; i++) {
+        labels[n++] = a->repo_folders[i].name;
+    }
+    labels[n++] = "取消";
+    pick = choice_menu(a, "移动到文件夹", labels, n);
+    if (pick < 0 || pick >= n - 1) {
+        return -2;
+    }
+    return pick == 0 ? 0 : a->repo_folders[pick - 1].id;
+}
+
+static int shelf_folders_refresh(app *a)
+{
+    lr_folder *folders = NULL;
+    int count = 0;
+    int rc;
+    int i;
+    int found = 0;
+
+    a->err[0] = '\0';
+    rc = lr_api_shelf_folders(&a->net, &folders, &count, a->err,
+                              sizeof(a->err));
+    if (rc != 0 && strstr(a->err, "过期") && connect_server(a, 3) == 0) {
+        a->err[0] = '\0';
+        rc = lr_api_shelf_folders(&a->net, &folders, &count, a->err,
+                                  sizeof(a->err));
+    }
+    if (rc != 0) {
+        lr_api_folders_free(folders);
+        return -1;
+    }
+    lr_api_folders_free(a->folders);
+    a->folders = folders;
+    a->nfolders = count;
+    if (a->folder_sel >= 0) {
+        for (i = 0; i < count; i++) {
+            if (folders[i].id == a->folder_sel) {
+                found = 1;
+            }
+        }
+        if (!found) {
+            a->folder_sel = -1;
+        }
+    }
+    return 0;
+}
+
+static void shelf_sel_resize(app *a);
+
+static void manage_tap(app *a, const lr_touch_ev *ev, int page, int rows,
+                       int top, int ftop, int *out_page)
+{
+    int right = a->scr.fb.w - a->cfg->margin_h;
+    int row_h = a->scr.line_h * 2 + a->scr.line_h / 4;
+    const char *all_label = shelf_sel_count(a) == a->nbooks && a->nbooks > 0
+                                ? "全不选"
+                                : "全选";
+    const char *hlabels[2];
+    app_rect hbtns[2];
+    app_rect tb[4];
+    const char *tlabels[4];
+    int i;
+
+    hlabels[0] = all_label;
+    hlabels[1] = "完成";
+    app_buttons_right(a->scr.font, right, a->cfg->margin_v, a->scr.line_h,
+                      hlabels, 2, hbtns);
+    tlabels[0] = "移动";
+    tlabels[1] = "移出";
+    tlabels[2] = "文件夹";
+    tlabels[3] = a->cover_wall ? "列表显示" : "封面墙";
+    manage_toolbar_rects(a, tlabels, tb);
+
+    if (app_rect_has(&hbtns[0], ev->x, ev->y)) {
+        int all = shelf_sel_count(a) == a->nbooks;
+        unsigned char v = all ? 0 : 1;
+
+        for (i = 0; i < a->nbooks; i++) {
+            if (i < a->shelf_sel_cap) {
+                a->shelf_sel[i] = v;
+            }
+        }
+        return;
+    }
+    if (app_rect_has(&hbtns[1], ev->x, ev->y)) {
+        *out_page = -1;
+        return;
+    }
+    if (ev->y < top) {
+        int act = -1;
+
+        for (i = 0; i < 4; i++) {
+            if (app_rect_has(&tb[i], ev->x, ev->y)) {
+                act = i;
+            }
+        }
+        if (act == 0 || act == 1) {
+            int ids[LR_FOLDER_MAX * 8];
+            int n = shelf_collect_selected(a, ids, (int)(sizeof(ids) /
+                                                         sizeof(ids[0])));
+
+            if (n == 0) {
+                app_flash(a, "请先选择书籍", "点书勾选");
+                return;
+            }
+            if (act == 0) {
+                int fid = api_msg_choose_shelf_folder(a, "根目录（不分类）");
+
+                if (fid == -2 || g_quit) {
+                    return;
+                }
+                if (api_msg_shelf_move(a, ids, n, fid) != 0) {
+                    lr_log("app: shelf move failed: %s", a->err);
+                    app_flash(a, "移动失败", a->err);
+                    return;
+                }
+                lr_log("app: moved %d book(s) to folder %d", n, fid);
+                for (i = 0; i < a->nbooks && i < a->shelf_sel_cap; i++) {
+                    if (a->shelf_sel[i]) {
+                        a->books[i].bookshelf_folder_id = fid;
+                    }
+                }
+                if (reload_shelf_quiet(a) != 0) {
+                    lr_log("app: shelf refresh after move failed: %s", a->err);
+                }
+                shelf_sel_resize(a);
+                if (a->shelf_sel && a->shelf_sel_cap > 0) {
+                    memset(a->shelf_sel, 0, (size_t)a->shelf_sel_cap);
+                }
+                app_flash(a, "已移动", NULL);
+            } else {
+                const char *opts[2] = {"确认移出书架", "取消"};
+
+                if (choice_menu(a, "移出书架", opts, 2) != 0 || g_quit) {
+                    return;
+                }
+                if (api_msg_shelf_remove(a, ids, n) != 0) {
+                    lr_log("app: shelf remove failed: %s", a->err);
+                    app_flash(a, "移出失败", a->err);
+                    return;
+                }
+                lr_log("app: removed %d book(s) from shelf", n);
+                if (reload_shelf_quiet(a) != 0) {
+                    lr_log("app: shelf refresh after remove failed: %s",
+                           a->err);
+                }
+                shelf_sel_resize(a);
+                if (a->shelf_sel && a->shelf_sel_cap > 0) {
+                    memset(a->shelf_sel, 0, (size_t)a->shelf_sel_cap);
+                }
+                app_flash(a, "已移出书架", NULL);
+            }
+            return;
+        }
+        if (act == 2) {
+            shelf_folders_screen(a);
+            if (!g_quit) {
+                a->shelf_dirty = 1;
+            }
+            return;
+        }
+        if (act == 3) {
+            a->cover_wall = !a->cover_wall;
+            return;
+        }
+    }
+    if (ev->y >= top && ev->y < ftop) {
+        int row = (ev->y - top) / row_h;
+        int idx = page * rows + row;
+
+        if (row >= 0 && row < rows && idx >= 0 && idx < a->nbooks &&
+            idx < a->shelf_sel_cap) {
+            a->shelf_sel[idx] = a->shelf_sel[idx] ? 0 : 1;
+        }
+    }
+}
+
+/* Keeps the selection flags in step with the shelf after the list changes
+ * under the management screen (a move or a removal reloads it). */
+static void shelf_sel_resize(app *a)
+{
+    int n = a->nbooks;
+    unsigned char *buf;
+    int keep;
+
+    if (n < 0) {
+        n = 0;
+    }
+    if (n == a->shelf_sel_cap && a->shelf_sel) {
+        return;
+    }
+    buf = n > 0 ? lr_xmalloc((size_t)n) : NULL;
+    if (buf) {
+        memset(buf, 0, (size_t)n);
+    }
+    keep = a->shelf_sel_cap < n ? a->shelf_sel_cap : n;
+    if (buf && a->shelf_sel && keep > 0) {
+        memcpy(buf, a->shelf_sel, (size_t)keep);
+    }
+    free(a->shelf_sel);
+    a->shelf_sel = buf;
+    a->shelf_sel_cap = n;
+}
+
+static int manage_screen(app *a)
+{
+    int page = a->manage_page;
+    int turns = 0;
+
+    if (a->offline) {
+        app_flash(a, "离线，无法管理书架", "联网后再试");
+        return 0;
+    }
+    if (a->nbooks <= 0) {
+        app_flash(a, "书架是空的", NULL);
+        return 0;
+    }
+    free(a->shelf_sel);
+    a->shelf_sel = NULL;
+    a->shelf_sel_cap = 0;
+    shelf_sel_resize(a);
+    if (a->shelf_sel && a->shelf_sel_cap > 0) {
+        memset(a->shelf_sel, 0, (size_t)a->shelf_sel_cap);
+    }
+    page = 0;
+
+    for (;;) {
+        int top;
+        int rows;
+        int ftop;
+        int pages;
+        lr_touch_ev ev;
+        int got;
+
+        if (g_quit) {
+            break;
+        }
+        if (a->nbooks <= 0) {
+            break;
+        }
+        manage_geometry(a, &top, &rows, &ftop);
+        pages = (a->nbooks + rows - 1) / rows;
+        if (pages < 1) {
+            pages = 1;
+        }
+        if (page >= pages) {
+            page = pages - 1;
+        }
+        if (page < 0) {
+            page = 0;
+        }
+        paint_manage(a, page, rows, ftop);
+        lr_screen_present(&a->scr, 1);
+
+        for (;;) {
+            if (g_quit) {
+                break;
+            }
+            got = lr_touch_wait(&a->scr.touch, 500, &ev);
+            if (got < 0) {
+                g_quit = 1;
+                break;
+            }
+            if (!got) {
+                continue;
+            }
+            if (ev.kind == LR_GESTURE_LONG) {
+                goto done;
+            }
+            if (ev.kind == LR_GESTURE_TAP) {
+                int want = page;
+
+                manage_tap(a, &ev, page, rows, top, ftop, &want);
+                if (want < 0) {
+                    goto done;
+                }
+                break;
+            }
+            if (ev.kind == LR_GESTURE_SWIPE_LEFT && page + 1 < pages) {
+                page++;
+                turns++;
+                break;
+            }
+            if (ev.kind == LR_GESTURE_SWIPE_RIGHT && page > 0) {
+                page--;
+                turns++;
+                break;
+            }
+        }
+    }
+done:
+    a->manage_page = 0;
+    (void)turns;
+    return 0;
+}
+
+/* ---- bookshelf folder manager (P2) ------------------------------------ */
+
+static int shelf_folders_screen(app *a)
+{
+    int row_h;
+    int page = 0;
+    int top;
+    int rows;
+    int ftop;
+    int changed = 0;
+
+    if (a->offline) {
+        app_flash(a, "离线，无法管理文件夹", NULL);
+        return 0;
+    }
+    row_h = a->scr.line_h * 2 + a->scr.line_h / 4;
+    top = a->cfg->margin_v + a->scr.line_h + a->scr.line_h / 3;
+    ftop = a->scr.fb.h - a->cfg->margin_v - a->scr.line_h;
+    rows = (ftop - top) / row_h;
+    if (rows < 1) {
+        rows = 1;
+    }
+
+    for (;;) {
+        const lr_theme *th = lr_theme_get(a->cfg->theme);
+        lr_canvas *c = &a->scr.cv;
+        lr_font *f = a->scr.font;
+        int mh = a->cfg->margin_h;
+        int right = a->scr.fb.w - mh;
+        int width = a->scr.fb.w - 2 * mh;
+        int ascent = lr_font_ascent(f);
+        int descent = lr_font_descent(f);
+        int footer_base = a->scr.fb.h - a->cfg->margin_v - descent;
+        int pages = (a->nfolders + rows - 1) / rows;
+        const char *hlabels[2] = {"新建", "返回"};
+        app_rect hbtns[2];
+        app_rect hdr;
+        char buf[96];
+        int i;
+        lr_touch_ev ev;
+        int got;
+
+        if (g_quit) {
+            break;
+        }
+        if (pages < 1) {
+            pages = 1;
+        }
+        if (page >= pages) {
+            page = pages - 1;
+        }
+        if (page < 0) {
+            page = 0;
+        }
+        lr_canvas_set_ink(c, th->ink);
+        lr_canvas_clear(c, th->paper);
+        app_buttons_right(f, right, a->cfg->margin_v, a->scr.line_h, hlabels,
+                          2, hbtns);
+        hdr.x = mh;
+        hdr.y = a->cfg->margin_v;
+        hdr.h = a->scr.line_h;
+        hdr.w = hbtns[0].x - 16 - mh;
+        if (hdr.w < 40) {
+            hdr.w = 40;
+        }
+        lr_draw_fit(c, f, mh, a->cfg->margin_v + ascent, hdr.w,
+                    "书架文件夹");
+        app_draw_button(a, &hbtns[0], "新建", 0);
+        app_draw_button(a, &hbtns[1], "返回", 0);
+        lr_canvas_hline(c, mh, top - (a->scr.line_h / 6) - 1, width, 1,
+                        th->muted);
+        for (i = 0; i < rows; i++) {
+            int idx = page * rows + i;
+            int rtop;
+            int base1;
+            int base2;
+            app_rect opt;
+
+            if (idx >= a->nfolders) {
+                break;
+            }
+            rtop = top + i * row_h;
+            base1 = rtop + (a->scr.line_h - ascent - descent) / 2 + ascent;
+            base2 = base1 + a->scr.line_h;
+            opt.x = right - app_button_w(f, "选项");
+            opt.y = rtop + (row_h - a->scr.line_h) / 2;
+            opt.w = app_button_w(f, "选项");
+            opt.h = a->scr.line_h;
+            lr_canvas_set_ink(c, th->ink);
+            lr_draw_fit(c, f, mh, base1, opt.x - 16 - mh,
+                        a->folders[idx].name[0] ? a->folders[idx].name
+                                                : "(未命名)");
+            lr_canvas_set_ink(c, th->muted);
+            if (a->folders[idx].count > 0) {
+                snprintf(buf, sizeof(buf), "文件夹 · %d 本",
+                         a->folders[idx].count);
+            } else {
+                snprintf(buf, sizeof(buf), "%s", "文件夹");
+            }
+            lr_draw_fit(c, f, mh, base2, opt.x - 16 - mh, buf);
+            lr_canvas_set_ink(c, th->ink);
+            app_draw_button(a, &opt, "选项", 0);
+            if (i + 1 < rows && idx + 1 < a->nfolders) {
+                lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, th->muted);
+            }
+        }
+        snprintf(buf, sizeof(buf), "%d / %d", page + 1, pages);
+        lr_draw_text(c, f, mh, footer_base, buf);
+        lr_canvas_hline(c, mh, footer_base - ascent - 6, width, 1, th->muted);
+        lr_canvas_set_ink(c, th->muted);
+        lr_draw_fit_right(c, f, right, footer_base,
+                          width - lr_measure(f, buf, 0, strlen(buf)) - 24,
+                          "点文件夹操作·左右翻页·长按返回");
+        lr_canvas_set_ink(c, th->ink);
+        lr_screen_present(&a->scr, 1);
+
+        got = lr_touch_wait(&a->scr.touch, 500, &ev);
+        if (got < 0) {
+            g_quit = 1;
+            break;
+        }
+        if (!got) {
+            continue;
+        }
+        if (ev.kind == LR_GESTURE_LONG) {
+            break;
+        }
+        if (ev.kind == LR_GESTURE_SWIPE_LEFT) {
+            if (page + 1 < pages) {
+                page++;
+            }
+            continue;
+        }
+        if (ev.kind == LR_GESTURE_SWIPE_RIGHT) {
+            if (page > 0) {
+                page--;
+            }
+            continue;
+        }
+        if (ev.kind != LR_GESTURE_TAP) {
+            continue;
+        }
+        if (ev.y < top) {
+            if (app_rect_has(&hbtns[1], ev.x, ev.y)) {
+                break;
+            }
+            if (app_rect_has(&hbtns[0], ev.x, ev.y)) {
+                char name[LR_FOLDER_NAME];
+                int r;
+
+                if (prompt_text(a, "新建书架文件夹", "", name, sizeof(name)) !=
+                        1 ||
+                    g_quit) {
+                    if (g_quit) {
+                        break;
+                    }
+                    continue;
+                }
+                trim_copy(name, sizeof(name), name);
+                if (!name[0]) {
+                    app_flash(a, "名称不能为空", NULL);
+                    continue;
+                }
+                a->err[0] = '\0';
+                r = lr_api_shelf_folder_create(&a->net, name, a->err,
+                                               sizeof(a->err));
+                if (r != 0 && strstr(a->err, "过期") &&
+                    connect_server(a, 3) == 0) {
+                    a->err[0] = '\0';
+                    r = lr_api_shelf_folder_create(&a->net, name, a->err,
+                                                   sizeof(a->err));
+                }
+                if (r != 0) {
+                    lr_log("app: shelf folder create failed: %s", a->err);
+                    app_flash(a, "新建失败", a->err);
+                    continue;
+                }
+                changed = 1;
+                if (shelf_folders_refresh(a) != 0) {
+                    lr_log("app: shelf folders refresh failed: %s", a->err);
+                    app_flash(a, "文件夹刷新失败", a->err);
+                } else {
+                    app_flash(a, "已新建文件夹", NULL);
+                }
+            }
+            continue;
+        }
+        if (ev.y >= ftop) {
+            continue;
+        }
+        {
+            int row = (ev.y - top) / row_h;
+            int idx = page * rows + row;
+
+            if (row < 0 || row >= rows || idx < 0 || idx >= a->nfolders) {
+                continue;
+            }
+            {
+                const char *opts[3] = {"重命名", "删除", "取消"};
+                int pick = choice_menu(a, a->folders[idx].name, opts, 3);
+                int fid = a->folders[idx].id;
+                char oldname[LR_FOLDER_NAME];
+
+                snprintf(oldname, sizeof(oldname), "%s",
+                         a->folders[idx].name);
+                if (pick < 0 || g_quit) {
+                    if (g_quit) {
+                        break;
+                    }
+                    continue;
+                }
+                if (pick == 0) {
+                    char name[LR_FOLDER_NAME];
+                    int r;
+
+                    if (prompt_text(a, "重命名文件夹", oldname, name,
+                                    sizeof(name)) != 1 ||
+                        g_quit) {
+                        if (g_quit) {
+                            break;
+                        }
+                        continue;
+                    }
+                    trim_copy(name, sizeof(name), name);
+                    if (!name[0]) {
+                        app_flash(a, "名称不能为空", NULL);
+                        continue;
+                    }
+                    a->err[0] = '\0';
+                    r = lr_api_shelf_folder_rename(&a->net, fid, name, a->err,
+                                                   sizeof(a->err));
+                    if (r != 0 && strstr(a->err, "过期") &&
+                        connect_server(a, 3) == 0) {
+                        a->err[0] = '\0';
+                        r = lr_api_shelf_folder_rename(&a->net, fid, name,
+                                                       a->err,
+                                                       sizeof(a->err));
+                    }
+                    if (r != 0) {
+                        app_flash(a, "重命名失败", a->err);
+                        continue;
+                    }
+                    changed = 1;
+                    if (shelf_folders_refresh(a) != 0) {
+                        app_flash(a, "文件夹刷新失败", a->err);
+                    }
+                } else if (pick == 1) {
+                    const char *cf[2] = {"确认删除文件夹", "取消"};
+                    int r;
+
+                    if (choice_menu(a, oldname, cf, 2) != 0 || g_quit) {
+                        if (g_quit) {
+                            break;
+                        }
+                        continue;
+                    }
+                    a->err[0] = '\0';
+                    r = lr_api_shelf_folder_delete(&a->net, fid, a->err,
+                                                   sizeof(a->err));
+                    if (r != 0 && strstr(a->err, "过期") &&
+                        connect_server(a, 3) == 0) {
+                        a->err[0] = '\0';
+                        r = lr_api_shelf_folder_delete(&a->net, fid, a->err,
+                                                       sizeof(a->err));
+                    }
+                    if (r != 0) {
+                        app_flash(a, "删除失败", a->err);
+                        continue;
+                    }
+                    changed = 1;
+                    if (shelf_folders_refresh(a) != 0) {
+                        app_flash(a, "文件夹刷新失败", a->err);
+                    }
+                }
+            }
+        }
+    }
+    return changed;
+}
+
+/* ---- library: personal + public (P2) ----------------------------------- */
+
+static const char *const lib_sort_modes[5] = {
+    "read_desc", "name_asc", "name_desc", "time_desc", "time_asc"
+};
+static const char *const lib_sort_labels[5] = {
+    "按最近阅读", "按名称升序", "按名称降序", "按时间从新到旧", "按时间从旧到新"
+};
+
+static int lib_ensure_online(app *a)
+{
+    if (!a->offline) {
+        return 0;
+    }
+    if (connect_server(a, 1) == 0) {
+        a->offline = 0;
+        lr_log("app: back online");
+        return 0;
+    }
+    return -1;
+}
+
+static void lib_clear_books(app *a)
+{
+    lr_api_books_free(a->lib_books);
+    a->lib_books = NULL;
+    a->nlib_books = 0;
+    a->lib_total = 0;
+}
+
+static void lib_clear_folders(app *a)
+{
+    lr_api_public_free(a->lib_folders);
+    a->lib_folders = NULL;
+    a->nlib_folders = 0;
+}
+
+static int repo_load_folders(app *a)
+{
+    lr_repo_folder *fs = NULL;
+    int n = 0;
+    int rc;
+    int attempt;
+
+    for (attempt = 0; attempt < 2; attempt++) {
+        a->err[0] = '\0';
+        rc = lr_api_repo_folders(&a->net, lib_sort_modes[a->lib_sort], &fs,
+                                 &n, a->err, sizeof(a->err));
+        if (rc != 0 && strstr(a->err, "过期") && connect_server(a, 3) == 0) {
+            continue;
+        }
+        break;
+    }
+    if (rc != 0) {
+        lr_api_repo_folders_free(fs);
+        return -1;
+    }
+    lr_api_repo_folders_free(a->repo_folders);
+    a->repo_folders = fs;
+    a->nrepo_folders = n;
+    return 0;
+}
+
+static int repo_load(app *a, int reset)
+{
+    lr_book *books = NULL;
+    int count = 0;
+    int total = 0;
+    int rc = -1;
+    int attempt;
+    int offset = reset ? 0 : a->nlib_books;
+
+    for (attempt = 0; attempt < 2; attempt++) {
+        a->err[0] = '\0';
+        rc = lr_api_repo_books(&a->net, a->repo_folder,
+                               a->lib_search[0] ? a->lib_search : NULL,
+                               lib_sort_modes[a->lib_sort], 100, offset,
+                               &books, &count, &total, a->err,
+                               sizeof(a->err));
+        if (rc != 0 && strstr(a->err, "过期") && connect_server(a, 3) == 0) {
+            continue;
+        }
+        break;
+    }
+    if (rc != 0) {
+        lr_api_books_free(books);
+        return -1;
+    }
+    if (reset) {
+        lr_api_books_free(a->lib_books);
+        a->lib_books = books;
+        a->nlib_books = count;
+    } else {
+        if (count > 0) {
+            a->lib_books = lr_xrealloc(
+                a->lib_books,
+                (size_t)(a->nlib_books + count) * sizeof(*a->lib_books));
+            memcpy(a->lib_books + a->nlib_books, books,
+                   (size_t)count * sizeof(*books));
+            a->nlib_books += count;
+        }
+        free(books);
+    }
+    a->lib_total = total > a->nlib_books ? total : a->nlib_books;
+    return 0;
+}
+
+static int pub_load_libs(app *a)
+{
+    lr_public_entry *es = NULL;
+    int n = 0;
+    int rc = -1;
+    int attempt;
+
+    for (attempt = 0; attempt < 2; attempt++) {
+        a->err[0] = '\0';
+        rc = lr_api_public_libraries(&a->net, lib_sort_modes[a->lib_sort],
+                                     &es, &n, a->err, sizeof(a->err));
+        if (rc != 0 && strstr(a->err, "过期") && connect_server(a, 3) == 0) {
+            continue;
+        }
+        break;
+    }
+    if (rc != 0) {
+        lr_api_public_free(es);
+        return -1;
+    }
+    lr_api_public_free(a->pub_libs);
+    a->pub_libs = es;
+    a->npub_libs = n;
+    return 0;
+}
+
+static int pub_load(app *a, int reset)
+{
+    lr_public_entry *folders = NULL;
+    int nf = 0;
+    lr_book *books = NULL;
+    int count = 0;
+    int total = 0;
+    int rc = -1;
+    int attempt;
+    int offset = reset ? 0 : a->nlib_books;
+
+    for (attempt = 0; attempt < 2; attempt++) {
+        a->err[0] = '\0';
+        rc = lr_api_public_list(
+            &a->net, a->pub_lib, a->pub_path,
+            a->lib_search[0] ? a->lib_search : NULL,
+            lib_sort_modes[a->lib_sort], 100, offset,
+            reset ? &folders : NULL, reset ? &nf : NULL, &books, &count,
+            &total, a->err, sizeof(a->err));
+        if (rc != 0 && strstr(a->err, "过期") && connect_server(a, 3) == 0) {
+            continue;
+        }
+        break;
+    }
+    if (rc != 0) {
+        lr_api_books_free(books);
+        lr_api_public_free(folders);
+        return -1;
+    }
+    if (reset) {
+        lr_api_books_free(a->lib_books);
+        a->lib_books = books;
+        a->nlib_books = count;
+        lr_api_public_free(a->lib_folders);
+        a->lib_folders = folders;
+        a->nlib_folders = nf;
+    } else {
+        if (count > 0) {
+            a->lib_books = lr_xrealloc(
+                a->lib_books,
+                (size_t)(a->nlib_books + count) * sizeof(*a->lib_books));
+            memcpy(a->lib_books + a->nlib_books, books,
+                   (size_t)count * sizeof(*books));
+            a->nlib_books += count;
+        }
+        free(books);
+        lr_api_public_free(folders);
+    }
+    a->lib_total = total > a->nlib_books ? total : a->nlib_books;
+    return 0;
+}
+
+/* Reloads whatever the library is currently showing. reset=1 replaces the
+ * listing (first page / folder switch / sort / search), reset=0 appends the
+ * next page of books. */
+static int lib_load(app *a, int reset)
+{
+    if (a->lib_mode == 0) {
+        if (repo_load(a, reset) != 0) {
+            return -1;
+        }
+        if (reset && a->repo_folder == 0 && !a->lib_search[0]) {
+            if (repo_load_folders(a) != 0) {
+                return -1;
+            }
+        }
+        return 0;
+    }
+    if (!a->pub_lib[0]) {
+        lib_clear_books(a);
+        lib_clear_folders(a);
+        return reset ? pub_load_libs(a) : 0;
+    }
+    return pub_load(a, reset);
+}
+
+static int lib_folder_count(const app *a)
+{
+    if (a->lib_mode == 0) {
+        return (a->repo_folder == 0 && !a->lib_search[0]) ? a->nrepo_folders
+                                                          : 0;
+    }
+    if (!a->pub_lib[0]) {
+        return a->npub_libs;
+    }
+    return a->nlib_folders;
+}
+
+static void lib_folder_info(const app *a, int k, const char **name,
+                            const char **second)
+{
+    static char sbuf[128];
+
+    if (a->lib_mode == 0) {
+        const lr_repo_folder *rf = &a->repo_folders[k];
+
+        *name = rf->name;
+        *second = "文件夹";
+        return;
+    }
+    if (!a->pub_lib[0]) {
+        const lr_public_entry *e = &a->pub_libs[k];
+
+        *name = e->name;
+        snprintf(sbuf, sizeof(sbuf), "书库 · %d 本", e->count);
+        *second = sbuf;
+        return;
+    }
+    {
+        const lr_public_entry *e = &a->lib_folders[k];
+
+        *name = e->name;
+        if (e->mount_missing) {
+            snprintf(sbuf, sizeof(sbuf), "文件夹 · 挂载缺失");
+        } else {
+            snprintf(sbuf, sizeof(sbuf), "文件夹 · %d 本", e->count);
+        }
+        *second = sbuf;
+    }
+}
+
+static void lib_geometry(app *a, int *top, int *rows, int *ftop, int *row_h,
+                         int *tb_y)
+{
+    int gap = a->scr.line_h / 3;
+
+    if (tb_y) {
+        *tb_y = a->cfg->margin_v + a->scr.line_h + gap / 2;
+    }
+    *top = a->cfg->margin_v + 2 * a->scr.line_h + gap + gap / 2;
+    *ftop = a->scr.fb.h - a->cfg->margin_v - a->scr.line_h;
+    *row_h = a->scr.line_h * 2 + a->scr.line_h / 4;
+    *rows = (*ftop - *top) / (*row_h);
+    if (*rows < 1) {
+        *rows = 1;
+    }
+}
+
+static const char *lib_title(const app *a, char *buf, size_t cap)
+{
+    if (a->lib_mode == 0) {
+        if (a->repo_folder > 0) {
+            int i;
+            const char *name = NULL;
+
+            for (i = 0; i < a->nrepo_folders; i++) {
+                if (a->repo_folders[i].id == a->repo_folder) {
+                    name = a->repo_folders[i].name;
+                    break;
+                }
+            }
+            snprintf(buf, cap, "个人书库 · %s", name ? name : "文件夹");
+        } else {
+            snprintf(buf, cap, "%s", "个人书库");
+        }
+        return buf;
+    }
+    if (!a->pub_lib[0]) {
+        snprintf(buf, cap, "%s", "公共书库");
+    } else if (a->pub_path[0]) {
+        snprintf(buf, cap, "公共书库 · %s/%s", a->pub_lib, a->pub_path);
+    } else {
+        snprintf(buf, cap, "公共书库 · %s", a->pub_lib);
+    }
+    return buf;
+}
+
+static int lib_toolbar(app *a, app_rect *btns, int *acts)
+{
+    const char *labels[4];
+    lr_font *f = a->scr.font;
+    int mh = a->cfg->margin_h;
+    int y;
+    int n = 0;
+    int rows;
+    int ftop;
+    int row_h;
+    int top;
+
+    lib_geometry(a, &top, &rows, &ftop, &row_h, &y);
+    if (a->lib_mode == 0) {
+        labels[n] = "搜索";
+        acts[n++] = 1;
+        labels[n] = "新建";
+        acts[n++] = 2;
+        if (a->repo_folder > 0) {
+            labels[n] = "上级";
+            acts[n++] = 3;
+        }
+        labels[n] = "刷新";
+        acts[n++] = 4;
+    } else {
+        if (a->pub_lib[0]) {
+            labels[n] = "搜索";
+            acts[n++] = 1;
+            labels[n] = "上级";
+            acts[n++] = 3;
+        }
+        labels[n] = "刷新";
+        acts[n++] = 4;
+    }
+    app_buttons_left(f, mh, y, a->scr.line_h, labels, n, btns);
+    return n;
+}
+
+static app_rect lib_opt_rect(app *a, int rtop, int row_h)
+{
+    lr_font *f = a->scr.font;
+    int right = a->scr.fb.w - a->cfg->margin_h;
+    int w = app_button_w(f, "选项");
+    int h = a->scr.line_h;
+    app_rect r;
+
+    r.x = right - w;
+    r.y = rtop + (row_h - h) / 2;
+    r.w = w;
+    r.h = h;
+    return r;
+}
+
+static void paint_library(app *a, int page, int rows, int top, int ftop,
+                          int row_h)
+{
+    const lr_theme *th = lr_theme_get(a->cfg->theme);
+    lr_canvas *c = &a->scr.cv;
+    lr_font *f = a->scr.font;
+    int mh = a->cfg->margin_h;
+    int right = a->scr.fb.w - mh;
+    int width = a->scr.fb.w - 2 * mh;
+    int ascent = lr_font_ascent(f);
+    int descent = lr_font_descent(f);
+    int footer_base = a->scr.fb.h - a->cfg->margin_v - descent;
+    int nf = lib_folder_count(a);
+    int nentries = nf + a->nlib_books;
+    int pages = (nentries + rows - 1) / rows;
+    int tb_y;
+    int dummy1;
+    int dummy2;
+    int dummy3;
+    const char *hlabels[3] = {"个人", "公共", "返回"};
+    app_rect hbtns[3];
+    app_rect hdr;
+    app_rect tbtns[4];
+    int acts[4];
+    int nt = lib_toolbar(a, tbtns, acts);
+    char title[320];
+    char buf[256];
+    int i;
+
+    lib_geometry(a, &dummy1, &dummy2, &dummy3, &dummy3, &tb_y);
+    if (pages < 1) {
+        pages = 1;
+    }
+    lr_canvas_set_ink(c, th->ink);
+    lr_canvas_clear(c, th->paper);
+
+    app_buttons_right(f, right, a->cfg->margin_v, a->scr.line_h, hlabels, 3,
+                      hbtns);
+    hdr.x = mh;
+    hdr.y = a->cfg->margin_v;
+    hdr.h = a->scr.line_h;
+    hdr.w = hbtns[0].x - 16 - mh;
+    if (hdr.w < 40) {
+        hdr.w = 40;
+    }
+    lr_draw_fit(c, f, mh, a->cfg->margin_v + ascent, hdr.w,
+                lib_title(a, title, sizeof(title)));
+    app_draw_button(a, &hbtns[0], "个人", a->lib_mode == 0);
+    app_draw_button(a, &hbtns[1], "公共", a->lib_mode == 1);
+    app_draw_button(a, &hbtns[2], "返回", 0);
+    for (i = 0; i < nt; i++) {
+        app_draw_button(a, &tbtns[i], acts[i] == 1 ? "搜索"
+                                        : acts[i] == 2 ? "新建"
+                                        : acts[i] == 3 ? "上级"
+                                                       : "刷新",
+                        0);
+    }
+    lr_canvas_hline(c, mh, top - (a->scr.line_h / 6) - 1, width, 1, th->muted);
+
+    for (i = 0; i < rows; i++) {
+        int k = page * rows + i;
+        int rtop;
+        int base1;
+        int base2;
+        app_rect opt;
+        char meta[LR_BOOK_CTITLE + 64];
+
+        if (k >= nentries) {
+            break;
+        }
+        rtop = top + i * row_h;
+        base1 = rtop + (a->scr.line_h - ascent - descent) / 2 + ascent;
+        base2 = base1 + a->scr.line_h;
+        opt = lib_opt_rect(a, rtop, row_h);
+        lr_canvas_set_ink(c, th->ink);
+        if (k < nf) {
+            const char *name = "";
+            const char *second = "";
+
+            lib_folder_info(a, k, &name, &second);
+            lr_draw_fit(c, f, mh, base1, opt.x - 16 - mh,
+                        name[0] ? name : "(未命名)");
+            lr_canvas_set_ink(c, th->muted);
+            lr_draw_fit(c, f, mh, base2, opt.x - 16 - mh, second);
+        } else {
+            lr_book *b = &a->lib_books[k - nf];
+
+            lr_draw_fit(c, f, mh, base1, opt.x - 16 - mh,
+                        b->title[0] ? b->title : "(no title)");
+            lr_canvas_set_ink(c, th->muted);
+            if (b->chapter_title[0]) {
+                snprintf(meta, sizeof(meta), "%.0f%% · %s",
+                         b->progress_percent, b->chapter_title);
+            } else if (b->author[0]) {
+                snprintf(meta, sizeof(meta), "%.0f%% · %s",
+                         b->progress_percent, b->author);
+            } else {
+                snprintf(meta, sizeof(meta), "%.0f%%", b->progress_percent);
+            }
+            lr_draw_fit(c, f, mh, base2, opt.x - 16 - mh, meta);
+        }
+        lr_canvas_set_ink(c, th->ink);
+        app_draw_button(a, &opt, "选项", 0);
+        if (i + 1 < rows && k + 1 < nentries) {
+            lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, th->muted);
+        }
+    }
+
+    if (a->lib_search[0]) {
+        snprintf(buf, sizeof(buf), "搜索：%s · %d / %d", a->lib_search,
+                 page + 1, pages);
+    } else {
+        snprintf(buf, sizeof(buf), "共 %d 项 · %d / %d", nf + a->lib_total,
+                 page + 1, pages);
+    }
+    lr_draw_text(c, f, mh, footer_base, buf);
+    lr_canvas_hline(c, mh, footer_base - ascent - 6, width, 1, th->muted);
+    lr_canvas_set_ink(c, th->muted);
+    {
+        char sbuf2[96];
+        int lw = lr_measure(f, buf, 0, strlen(buf));
+
+        snprintf(sbuf2, sizeof(sbuf2), "排序：%s（点此切换）",
+                 lib_sort_labels[a->lib_sort]);
+        lr_draw_fit_right(c, f, right, footer_base, width - lw - 24, sbuf2);
+    }
+    lr_canvas_set_ink(c, th->ink);
+}
+
+static int lib_open_book(app *a, lr_book *b)
+{
+    if (open_book_screen(a, b) != 0) {
+        g_quit = 1;
+        return -1;
+    }
+    a->shelf_dirty = 1;
+    return 0;
+}
+
+static void lib_enter_folder(app *a, int k, int *page)
+{
+    if (a->lib_mode == 0) {
+        if (k >= 0 && k < a->nrepo_folders) {
+            a->repo_folder = a->repo_folders[k].id;
+        }
+    } else if (!a->pub_lib[0]) {
+        if (k >= 0 && k < a->npub_libs) {
+            snprintf(a->pub_lib, sizeof(a->pub_lib), "%s",
+                     a->pub_libs[k].name);
+            a->pub_path[0] = '\0';
+        }
+    } else if (k >= 0 && k < a->nlib_folders) {
+        snprintf(a->pub_path, sizeof(a->pub_path), "%s",
+                 a->lib_folders[k].path);
+    }
+    a->lib_search[0] = '\0';
+    *page = 0;
+    lib_clear_books(a);
+    lib_clear_folders(a);
+    if (lib_load(a, 1) != 0) {
+        lr_log("app: library load failed: %s", a->err);
+        app_flash(a, "书库读取失败", a->err);
+    }
+}
+
+static void lib_up(app *a, int *page)
+{
+    if (a->lib_mode == 0) {
+        if (a->repo_folder == 0) {
+            return;
+        }
+        a->repo_folder = 0;
+        a->lib_search[0] = '\0';
+    } else {
+        if (!a->pub_lib[0]) {
+            return;
+        }
+        if (a->pub_path[0]) {
+            char *slash = strrchr(a->pub_path, '/');
+
+            if (slash) {
+                *slash = '\0';
+            } else {
+                a->pub_path[0] = '\0';
+            }
+        } else {
+            a->pub_lib[0] = '\0';
+        }
+        a->lib_search[0] = '\0';
+    }
+    *page = 0;
+    lib_clear_books(a);
+    lib_clear_folders(a);
+    if (lib_load(a, 1) != 0) {
+        lr_log("app: library load failed: %s", a->err);
+        app_flash(a, "书库读取失败", a->err);
+    }
+}
+
+static void lib_row_folder_actions(app *a, int k, int *page)
+{
+    int personal = a->lib_mode == 0;
+    const char *labels[4];
+    const char *name = "";
+    const char *second = "";
+    int n = 0;
+    int pick;
+    int fid = 0;
+
+    lib_folder_info(a, k, &name, &second);
+    if (personal) {
+        fid = a->repo_folders[k].id;
+        labels[n++] = "进入";
+        labels[n++] = "重命名";
+        labels[n++] = "删除";
+        labels[n++] = "取消";
+    } else {
+        labels[n++] = "进入";
+        labels[n++] = "取消";
+    }
+    pick = choice_menu(a, name, labels, n);
+    if (pick < 0 || g_quit) {
+        return;
+    }
+    if (pick == 0) {
+        lib_enter_folder(a, k, page);
+        return;
+    }
+    if (!personal) {
+        return;
+    }
+    if (pick == 1) {
+        char old[LR_FOLDER_NAME];
+        char buf[LR_FOLDER_NAME];
+        int r;
+
+        snprintf(old, sizeof(old), "%s", name);
+        if (prompt_text(a, "重命名文件夹", old, buf, sizeof(buf)) != 1 ||
+            g_quit) {
+            return;
+        }
+        trim_copy(buf, sizeof(buf), buf);
+        if (!buf[0]) {
+            app_flash(a, "名称不能为空", NULL);
+            return;
+        }
+        a->err[0] = '\0';
+        r = lr_api_repo_folder_rename(&a->net, fid, buf, a->err,
+                                      sizeof(a->err));
+        if (r != 0 && strstr(a->err, "过期") && connect_server(a, 3) == 0) {
+            a->err[0] = '\0';
+            r = lr_api_repo_folder_rename(&a->net, fid, buf, a->err,
+                                          sizeof(a->err));
+        }
+        if (r != 0) {
+            app_flash(a, "重命名失败", a->err);
+            return;
+        }
+        if (repo_load_folders(a) != 0) {
+            app_flash(a, "文件夹刷新失败", a->err);
+        }
+        return;
+    }
+    if (pick == 2) {
+        const char *opts[2] = {"确认删除文件夹", "取消"};
+        int r;
+
+        if (choice_menu(a, name, opts, 2) != 0 || g_quit) {
+            return;
+        }
+        a->err[0] = '\0';
+        r = lr_api_repo_folder_delete(&a->net, fid, a->err, sizeof(a->err));
+        if (r != 0 && strstr(a->err, "过期") && connect_server(a, 3) == 0) {
+            a->err[0] = '\0';
+            r = lr_api_repo_folder_delete(&a->net, fid, a->err,
+                                          sizeof(a->err));
+        }
+        if (r != 0) {
+            app_flash(a, "删除失败", a->err);
+            return;
+        }
+        if (repo_load_folders(a) != 0) {
+            app_flash(a, "文件夹刷新失败", a->err);
+            return;
+        }
+        app_flash(a, "已删除文件夹", NULL);
+        return;
+    }
+}
+
+static void lib_row_book_actions(app *a, int idx, int *page)
+{
+    lr_book *b;
+    const char *labels[8];
+    int acts[8];
+    int n = 0;
+    int pick;
+    int code;
+
+    if (idx < 0 || idx >= a->nlib_books) {
+        return;
+    }
+    b = &a->lib_books[idx];
+    labels[n] = "阅读";
+    acts[n++] = 1;
+    if (a->lib_mode == 0) {
+        labels[n] = "移动";
+        acts[n++] = 2;
+    }
+    labels[n] = b->in_bookshelf ? "移出书架" : "加入书架";
+    acts[n++] = b->in_bookshelf ? 4 : 3;
+    if (a->lib_mode == 0) {
+        labels[n] = "删除";
+        acts[n++] = 5;
+    }
+    labels[n] = "取消";
+    acts[n++] = 0;
+    pick = choice_menu(a, b->title[0] ? b->title : "书籍", labels, n);
+    if (pick < 0 || g_quit) {
+        return;
+    }
+    code = acts[pick];
+    if (code == 0) {
+        return;
+    }
+    if (code == 1) {
+        lr_log("app: library open book %d \"%s\"", b->id, b->title);
+        if (lib_open_book(a, b) != 0) {
+            g_quit = 1;
+        }
+        return;
+    }
+    if (code == 2) {
+        int fid = api_msg_choose_repo_folder(a);
+        int id = b->id;
+        int r;
+
+        if (fid == -2 || g_quit) {
+            return;
+        }
+        a->err[0] = '\0';
+        r = lr_api_repo_move(&a->net, &id, 1, fid, a->err, sizeof(a->err));
+        if (r != 0 && strstr(a->err, "过期") && connect_server(a, 3) == 0) {
+            a->err[0] = '\0';
+            r = lr_api_repo_move(&a->net, &id, 1, fid, a->err,
+                                 sizeof(a->err));
+        }
+        if (r != 0) {
+            app_flash(a, "移动失败", a->err);
+            return;
+        }
+        *page = 0;
+        if (lib_load(a, 1) != 0) {
+            app_flash(a, "书库刷新失败", a->err);
+            return;
+        }
+        app_flash(a, "已移动", NULL);
+        return;
+    }
+    if (code == 3 || code == 4) {
+        int id = b->id;
+
+        if (code == 4) {
+            const char *opts[2] = {"确认移出书架", "取消"};
+
+            if (choice_menu(a, "移出书架", opts, 2) != 0 || g_quit) {
+                return;
+            }
+            if (api_msg_shelf_remove(a, &id, 1) != 0) {
+                app_flash(a, "移出失败", a->err);
+                return;
+            }
+            b->in_bookshelf = 0;
+            b->bookshelf_folder_id = 0;
+            a->shelf_dirty = 1;
+            app_flash(a, "已移出书架", NULL);
+            return;
+        } else {
+            int fid = api_msg_choose_shelf_folder(a, "书架根目录");
+
+            if (fid == -2 || g_quit) {
+                return;
+            }
+            if (api_msg_shelf_add(a, &id, 1, fid) != 0) {
+                app_flash(a, "加入书架失败", a->err);
+                return;
+            }
+            b->in_bookshelf = 1;
+            b->bookshelf_folder_id = fid;
+            a->shelf_dirty = 1;
+            app_flash(a, "已加入书架", NULL);
+            return;
+        }
+    }
+    if (code == 5) {
+        const char *opts[2] = {"确认删除书籍", "取消"};
+        int id = b->id;
+        int r;
+
+        if (choice_menu(a, b->title, opts, 2) != 0 || g_quit) {
+            return;
+        }
+        a->err[0] = '\0';
+        r = lr_api_repo_delete(&a->net, &id, 1, a->err, sizeof(a->err));
+        if (r != 0 && strstr(a->err, "过期") && connect_server(a, 3) == 0) {
+            a->err[0] = '\0';
+            r = lr_api_repo_delete(&a->net, &id, 1, a->err,
+                                   sizeof(a->err));
+        }
+        if (r != 0) {
+            app_flash(a, "删除失败", a->err);
+            return;
+        }
+        a->shelf_dirty = 1;
+        *page = 0;
+        if (lib_load(a, 1) != 0) {
+            app_flash(a, "书库刷新失败", a->err);
+            return;
+        }
+        app_flash(a, "已删除", NULL);
+    }
+}
+
+static int library_screen(app *a)
+{
+    int page;
+    int turns = 0;
+
+    if (lib_ensure_online(a) != 0) {
+        app_flash(a, "离线，书库不可用", "点书架底部重新联网");
+        return 0;
+    }
+    lr_screen_message(&a->scr, "正在加载书库",
+                      a->lib_mode == 0 ? "个人书库" : "公共书库");
+    lib_clear_books(a);
+    lib_clear_folders(a);
+    if (lib_load(a, 1) != 0) {
+        lr_log("app: library load failed: %s", a->err);
+        lr_screen_message(&a->scr, "书库读取失败", a->err);
+        lr_screen_wait_touch(&a->scr, 5000);
+        return 0;
+    }
+    page = 0;
+    a->lib_page = 0;
+
+    for (;;) {
+        int top;
+        int rows;
+        int ftop;
+        int row_h;
+        int nf;
+        int nentries;
+        int pages;
+        lr_touch_ev ev;
+        int got;
+
+        if (g_quit) {
+            return -1;
+        }
+        lib_geometry(a, &top, &rows, &ftop, &row_h, NULL);
+        nf = lib_folder_count(a);
+        nentries = nf + a->nlib_books;
+        pages = (nentries + rows - 1) / rows;
+        if (pages < 1) {
+            pages = 1;
+        }
+        if (page >= pages) {
+            page = pages - 1;
+        }
+        if (page < 0) {
+            page = 0;
+        }
+        paint_library(a, page, rows, top, ftop, row_h);
+        lr_screen_present(&a->scr, 1);
+
+        got = lr_touch_wait(&a->scr.touch, 500, &ev);
+        if (got < 0) {
+            g_quit = 1;
+            return -1;
+        }
+        if (!got) {
+            continue;
+        }
+        if (ev.kind == LR_GESTURE_LONG) {
+            a->lib_page = page;
+            return 0;
+        }
+        if (ev.kind == LR_GESTURE_SWIPE_LEFT) {
+            if (page + 1 < pages) {
+                page++;
+                turns++;
+            } else if (a->lib_mode == 1 && a->pub_lib[0] &&
+                       a->nlib_books < a->lib_total) {
+                if (lib_load(a, 0) != 0) {
+                    app_flash(a, "加载更多失败", a->err);
+                }
+            }
+            continue;
+        }
+        if (ev.kind == LR_GESTURE_SWIPE_RIGHT) {
+            if (page > 0) {
+                page--;
+                turns++;
+            }
+            continue;
+        }
+        if (ev.kind != LR_GESTURE_TAP) {
+            continue;
+        }
+
+        if (ev.y >= ftop) {
+            a->lib_sort = (a->lib_sort + 1) % 5;
+            page = 0;
+            if (lib_load(a, 1) != 0) {
+                app_flash(a, "书库读取失败", a->err);
+            }
+            continue;
+        }
+        if (ev.y < ftop) {
+            int mh = a->cfg->margin_h;
+            int right = a->scr.fb.w - mh;
+            int tb_y;
+            lr_font *f = a->scr.font;
+            const char *hlabels[3] = {"个人", "公共", "返回"};
+            app_rect hbtns[3];
+            app_rect tbtns[4];
+            int acts[4];
+            int nt;
+            int i;
+            int hit = -1;
+
+            lib_geometry(a, &top, &rows, &ftop, &row_h, &tb_y);
+            app_buttons_right(f, right, a->cfg->margin_v, a->scr.line_h,
+                              hlabels, 3, hbtns);
+            nt = lib_toolbar(a, tbtns, acts);
+            if (ev.y < a->cfg->margin_v + a->scr.line_h) {
+                if (app_rect_has(&hbtns[0], ev.x, ev.y)) {
+                    hit = 100;
+                } else if (app_rect_has(&hbtns[1], ev.x, ev.y)) {
+                    hit = 101;
+                } else if (app_rect_has(&hbtns[2], ev.x, ev.y)) {
+                    a->lib_page = page;
+                    return 0;
+                }
+                if (hit == 100 && a->lib_mode != 0) {
+                    a->lib_mode = 0;
+                    page = 0;
+                    lib_clear_books(a);
+                    lib_clear_folders(a);
+                    if (lib_load(a, 1) != 0) {
+                        app_flash(a, "书库读取失败", a->err);
+                    }
+                } else if (hit == 101) {
+                    a->lib_mode = 1;
+                    a->pub_lib[0] = '\0';
+                    a->pub_path[0] = '\0';
+                    a->lib_search[0] = '\0';
+                    page = 0;
+                    lib_clear_books(a);
+                    lib_clear_folders(a);
+                    if (lib_load(a, 1) != 0) {
+                        app_flash(a, "书库读取失败", a->err);
+                    }
+                }
+                continue;
+            }
+            if (ev.y < top) {
+                int act = 0;
+
+                for (i = 0; i < nt; i++) {
+                    if (app_rect_has(&tbtns[i], ev.x, ev.y)) {
+                        act = acts[i];
+                    }
+                }
+                if (act == 1) {
+                    char buf[160];
+
+                    if (prompt_text(a, "搜索书库", a->lib_search, buf,
+                                    sizeof(buf)) != 1 ||
+                        g_quit) {
+                        if (g_quit) {
+                            return -1;
+                        }
+                        continue;
+                    }
+                    trim_copy(a->lib_search, sizeof(a->lib_search), buf);
+                    page = 0;
+                    lib_clear_books(a);
+                    lib_clear_folders(a);
+                    if (lib_load(a, 1) != 0) {
+                        app_flash(a, "搜索失败", a->err);
+                    }
+                } else if (act == 2) {
+                    char name[LR_FOLDER_NAME];
+                    int r;
+
+                    if (prompt_text(a, "新建文件夹", "", name,
+                                    sizeof(name)) != 1 ||
+                        g_quit) {
+                        if (g_quit) {
+                            return -1;
+                        }
+                        continue;
+                    }
+                    trim_copy(name, sizeof(name), name);
+                    if (!name[0]) {
+                        app_flash(a, "名称不能为空", NULL);
+                        continue;
+                    }
+                    a->err[0] = '\0';
+                    r = lr_api_repo_folder_create(&a->net, name, a->err,
+                                                  sizeof(a->err));
+                    if (r != 0 && strstr(a->err, "过期") &&
+                        connect_server(a, 3) == 0) {
+                        a->err[0] = '\0';
+                        r = lr_api_repo_folder_create(&a->net, name, a->err,
+                                                      sizeof(a->err));
+                    }
+                    if (r != 0) {
+                        app_flash(a, "新建失败", a->err);
+                        continue;
+                    }
+                    if (repo_load_folders(a) != 0) {
+                        app_flash(a, "文件夹刷新失败", a->err);
+                    } else {
+                        app_flash(a, "已新建文件夹", NULL);
+                    }
+                } else if (act == 3) {
+                    lib_up(a, &page);
+                } else if (act == 4) {
+                    if (lib_load(a, 1) != 0) {
+                        app_flash(a, "书库读取失败", a->err);
+                    }
+                }
+                continue;
+            }
+        }
+        {
+            int row = (ev.y - top) / row_h;
+            int k = page * rows + row;
+
+            if (row < 0 || row >= rows || k < 0 || k >= nentries) {
+                continue;
+            }
+            {
+                int rtop = top + row * row_h;
+                app_rect opt = lib_opt_rect(a, rtop, row_h);
+
+                if (app_rect_has(&opt, ev.x, ev.y)) {
+                    if (k < nf) {
+                        lib_row_folder_actions(a, k, &page);
+                    } else {
+                        lib_row_book_actions(a, k - nf, &page);
+                    }
+                } else if (k < nf) {
+                    lib_enter_folder(a, k, &page);
+                } else {
+                    lr_book *b = &a->lib_books[k - nf];
+
+                    lr_log("app: library open book %d \"%s\"", b->id,
+                           b->title);
+                    if (lib_open_book(a, b) != 0) {
+                        return -1;
+                    }
+                }
+            }
+        }
+    }
+    (void)turns;
+    return 0;
 }
 
 /* ---- table of contents ------------------------------------------------ */
@@ -724,6 +3155,155 @@ static int toc_screen(app *a, lr_book_session *bs, int current)
     }
 }
 
+/* ---- reading one book ------------------------------------------------- */
+
+/* Shared by the shelf and the library screens: fetch progress and the table
+ * of contents (falling back to the cache, or to the cache when offline), then
+ * alternate the reader and the table of contents until the user backs out.
+ * Returns 0 when the caller should show its list again, -1 when the process
+ * is quitting. */
+static int open_book_screen(app *a, lr_book *book)
+{
+    lr_progress prog;
+    lr_toc toc;
+    lr_book_session session;
+    int chapter;
+
+    memset(&prog, 0, sizeof(prog));
+    {
+        lr_progress local;
+        int have_local = lr_cache_progress_get(book->id, &local) == 0;
+
+        if (a->offline) {
+            if (have_local) {
+                prog = local;
+                lr_log("app: progress for %d from cache (ch %d)", book->id,
+                       prog.chapter_index);
+            }
+        } else if (have_local && local.pending) {
+            /* Offline work wins over an older server row; try once more to
+             * push it before reading. */
+            a->err[0] = '\0';
+            if (lr_api_progress_put(&a->net, book->id, &local, 1, NULL,
+                                    a->err, sizeof(a->err)) == 0) {
+                local.pending = 0;
+                lr_cache_progress_put(book->id, &local);
+                lr_log("app: pending progress for %d pushed (ch %d)",
+                       book->id, local.chapter_index);
+            } else {
+                lr_log("app: progress for %d stays local: %s", book->id,
+                       a->err);
+            }
+            prog = local;
+        } else if (lr_api_progress_get(&a->net, book->id, &prog, a->err,
+                                       sizeof(a->err)) == 0) {
+            lr_cache_progress_put(book->id, &prog);
+        } else {
+            lr_log("app: progress for %d: %s", book->id, a->err);
+            /* A 401 here has one fix: log in again, ask once more. */
+            if (strstr(a->err, "过期") && connect_server(a, 3) == 0 &&
+                lr_api_progress_get(&a->net, book->id, &prog, a->err,
+                                    sizeof(a->err)) == 0) {
+                lr_cache_progress_put(book->id, &prog);
+            } else if (have_local) {
+                prog = local;
+            } else {
+                memset(&prog, 0, sizeof(prog));
+            }
+        }
+    }
+
+    if (a->offline) {
+        if (lr_cache_toc_get(book->id, &toc) != 0) {
+            lr_log("app: offline and no cached toc for %d", book->id);
+            lr_screen_message(&a->scr, "目录尚未缓存", book->title);
+            wait_retry(a, 5);
+            return g_quit ? -1 : 0;
+        }
+        lr_log("app: toc for %d from cache (%d chapters)", book->id,
+               toc.count);
+    } else {
+        for (;;) {
+            lr_screen_message(&a->scr, "正在加载目录", book->title);
+            a->err[0] = '\0';
+            if (lr_api_toc(&a->net, book->id, &toc, a->err,
+                           sizeof(a->err)) == 0) {
+                lr_cache_toc_put(book->id, &toc);
+                break;
+            }
+            lr_log("app: toc for %d: %s", book->id, a->err);
+            if (strstr(a->err, "过期") && connect_server(a, 3) == 0) {
+                continue;
+            }
+            if (lr_cache_toc_get(book->id, &toc) == 0) {
+                lr_log("app: toc for %d from cache after error "
+                       "(%d chapters)", book->id, toc.count);
+                break;
+            }
+            lr_screen_message(&a->scr, "目录加载失败", a->err);
+            wait_retry(a, 10);
+            return g_quit ? -1 : 0;
+        }
+    }
+    if (toc.count <= 0) {
+        lr_screen_message(&a->scr, "目录为空", book->title);
+        wait_retry(a, 5);
+        lr_api_toc_free(&toc);
+        return g_quit ? -1 : 0;
+    }
+
+    memset(&session, 0, sizeof(session));
+    session.net = &a->net;
+    session.id = book->id;
+    session.offline = a->offline;
+    snprintf(session.title, sizeof(session.title), "%s", book->title);
+    session.toc = &toc;
+
+    chapter = prog.chapter_index;
+    if (chapter < 0) {
+        chapter = 0;
+    }
+    if (chapter >= toc.count) {
+        chapter = toc.count > 0 ? toc.count - 1 : 0;
+    }
+
+    for (;;) {
+        int picked;
+
+        install_signals();
+        if (g_quit) {
+            break;
+        }
+        /* Open straight at the saved chapter and percentage, like the App
+         * does; the TOC is one long press away. */
+        lr_reader_run_book(a->cfg, &a->scr, &session, &prog);
+        chapter = prog.chapter_index;
+        install_signals();
+        if (g_quit || lr_reader_stopped()) {
+            break;
+        }
+        picked = toc_screen(a, &session, chapter);
+        if (picked < 0) {
+            break;
+        }
+        prog.chapter_index = picked;
+        prog.chapter_percent = 0;
+        chapter = picked;
+    }
+
+    if (g_quit || lr_reader_stopped()) {
+        lr_api_toc_free(&toc);
+        return -1;
+    }
+
+    book->progress_percent = prog.progress_percent;
+    book->chapter_index = prog.chapter_index;
+    snprintf(book->chapter_title, sizeof(book->chapter_title), "%s",
+             prog.chapter_title);
+    lr_api_toc_free(&toc);
+    return 0;
+}
+
 /* ---- startup ---------------------------------------------------------- */
 
 /* Shelf folders are a filter, not a requirement: a server that answers 404
@@ -763,6 +3343,51 @@ static int load_shelf(app *a)
     lr_log("app: shelf has %d books", a->nbooks);
     reset_covers(a);
     load_folders(a);
+    return 0;
+}
+
+/* Re-reads the shelf after the management screens changed it, without the
+ * loading screen. The selected folder filter survives when it still exists. */
+static int reload_shelf_quiet(app *a)
+{
+    lr_book *books = NULL;
+    int n = 0;
+    int want = a->folder_sel;
+
+    if (a->offline) {
+        return -1;
+    }
+    a->err[0] = '\0';
+    if (lr_api_bookshelf(&a->net, &books, &n, a->err, sizeof(a->err)) != 0) {
+        if (!(strstr(a->err, "过期") && connect_server(a, 3) == 0)) {
+            return -1;
+        }
+        a->err[0] = '\0';
+        if (lr_api_bookshelf(&a->net, &books, &n, a->err, sizeof(a->err)) !=
+            0) {
+            return -1;
+        }
+    }
+    lr_api_books_free(a->books);
+    a->books = books;
+    a->nbooks = n;
+    lr_cache_shelf_put(a->books, a->nbooks);
+    reset_covers(a);
+    load_folders(a);
+    if (want >= 0) {
+        int i;
+        int found = 0;
+
+        for (i = 0; i < a->nfolders; i++) {
+            if (a->folders[i].id == want) {
+                found = 1;
+            }
+        }
+        if (found) {
+            a->folder_sel = want;
+        }
+    }
+    lr_log("app: shelf reloaded (%d books)", a->nbooks);
     return 0;
 }
 
@@ -976,144 +3601,8 @@ int lr_app_run(lr_config *cfg)
             continue;
         }
 
-        {
-            lr_book *book = &a.books[sel];
-            lr_progress prog;
-            lr_toc toc;
-            lr_book_session session;
-            int chapter;
-
-            memset(&prog, 0, sizeof(prog));
-            {
-                lr_progress local;
-                int have_local =
-                    lr_cache_progress_get(book->id, &local) == 0;
-
-                if (a.offline) {
-                    if (have_local) {
-                        prog = local;
-                        lr_log("app: progress for %d from cache (ch %d)",
-                               book->id, prog.chapter_index);
-                    }
-                } else if (have_local && local.pending) {
-                    /* Offline work wins over an older server row; try once
-                     * more to push it before reading. */
-                    a.err[0] = '\0';
-                    if (lr_api_progress_put(&a.net, book->id, &local, 1, NULL,
-                                            a.err, sizeof(a.err)) == 0) {
-                        local.pending = 0;
-                        lr_cache_progress_put(book->id, &local);
-                        lr_log("app: pending progress for %d pushed (ch %d)",
-                               book->id, local.chapter_index);
-                    } else {
-                        lr_log("app: progress for %d stays local: %s", book->id,
-                               a.err);
-                    }
-                    prog = local;
-                } else if (lr_api_progress_get(&a.net, book->id, &prog, a.err,
-                                               sizeof(a.err)) == 0) {
-                    lr_cache_progress_put(book->id, &prog);
-                } else {
-                    lr_log("app: progress for %d: %s", book->id, a.err);
-                    /* A 401 here has one fix: log in again, ask once more. */
-                    if (strstr(a.err, "过期") && connect_server(&a, 3) == 0 &&
-                        lr_api_progress_get(&a.net, book->id, &prog, a.err,
-                                            sizeof(a.err)) == 0) {
-                        lr_cache_progress_put(book->id, &prog);
-                    } else if (have_local) {
-                        prog = local;
-                    } else {
-                        memset(&prog, 0, sizeof(prog));
-                    }
-                }
-            }
-
-            if (a.offline) {
-                if (lr_cache_toc_get(book->id, &toc) != 0) {
-                    lr_log("app: offline and no cached toc for %d", book->id);
-                    lr_screen_message(&a.scr, "目录尚未缓存", book->title);
-                    wait_retry(&a, 5);
-                    continue;
-                }
-                lr_log("app: toc for %d from cache (%d chapters)", book->id,
-                       toc.count);
-            } else {
-                lr_screen_message(&a.scr, "正在加载目录", book->title);
-                if (lr_api_toc(&a.net, book->id, &toc, a.err, sizeof(a.err)) !=
-                    0) {
-                    lr_log("app: toc for %d: %s", book->id, a.err);
-                    if (strstr(a.err, "过期") && connect_server(&a, 3) == 0) {
-                        continue;
-                    }
-                    if (lr_cache_toc_get(book->id, &toc) == 0) {
-                        lr_log("app: toc for %d from cache after error "
-                               "(%d chapters)", book->id, toc.count);
-                    } else {
-                        lr_screen_message(&a.scr, "目录加载失败", a.err);
-                        wait_retry(&a, 10);
-                        continue;
-                    }
-                } else {
-                    lr_cache_toc_put(book->id, &toc);
-                }
-            }
-            if (toc.count <= 0) {
-                lr_screen_message(&a.scr, "目录为空", book->title);
-                wait_retry(&a, 5);
-                lr_api_toc_free(&toc);
-                continue;
-            }
-
-            memset(&session, 0, sizeof(session));
-            session.net = &a.net;
-            session.id = book->id;
-            session.offline = a.offline;
-            snprintf(session.title, sizeof(session.title), "%s",
-                     book->title);
-            session.toc = &toc;
-
-            chapter = prog.chapter_index;
-            if (chapter < 0) {
-                chapter = 0;
-            }
-            if (chapter >= toc.count) {
-                chapter = toc.count > 0 ? toc.count - 1 : 0;
-            }
-
-            for (;;) {
-                int picked;
-
-                install_signals();
-                if (g_quit) {
-                    break;
-                }
-                /* Open straight at the saved chapter and percentage, like the
-                 * App does; the TOC is one long press away. */
-                lr_reader_run_book(cfg, &a.scr, &session, &prog);
-                chapter = prog.chapter_index;
-                install_signals();
-                if (g_quit || lr_reader_stopped()) {
-                    break;
-                }
-                picked = toc_screen(&a, &session, chapter);
-                if (picked < 0) {
-                    break;
-                }
-                prog.chapter_index = picked;
-                prog.chapter_percent = 0;
-                chapter = picked;
-            }
-
-            if (g_quit || lr_reader_stopped()) {
-                lr_api_toc_free(&toc);
-                break;
-            }
-
-            book->progress_percent = prog.progress_percent;
-            book->chapter_index = prog.chapter_index;
-            snprintf(book->chapter_title, sizeof(book->chapter_title), "%s",
-                     prog.chapter_title);
-            lr_api_toc_free(&toc);
+        if (open_book_screen(&a, &a.books[sel]) != 0) {
+            break;
         }
     }
 
@@ -1131,6 +3620,11 @@ done:
     }
     lr_api_folders_free(a.folders);
     lr_api_books_free(a.books);
+    lr_api_books_free(a.lib_books);
+    lr_api_repo_folders_free(a.repo_folders);
+    lr_api_public_free(a.pub_libs);
+    lr_api_public_free(a.lib_folders);
+    free(a.shelf_sel);
     lr_screen_close(&a.scr);
     return rc;
 }

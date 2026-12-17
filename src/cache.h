@@ -9,6 +9,8 @@
  *   books/<id>/ch<index>.html  chapter bytes exactly as the server sent them
  *   books/<id>/cover.img       cover bytes, so the shelf works offline
  *   books/<id>/img_<hash>.bin  chapter illustrations, same idea
+ *   books/<id>/bookmarks.json  last bookmark list fetched for the book
+ *   books/<id>/notes.json      last highlight/note list fetched for the book
  *   shelf.json                 last bookshelf listing
  *
  * Every get returns 0 on a hit and -1 on a miss (missing or unreadable file).
@@ -39,6 +41,11 @@ int lr_cache_progress_put(int book_id, const lr_progress *p);
  * (out = NULL, count = 0); a missing/corrupt file is a miss. */
 int lr_cache_bookmarks_get(int book_id, lr_bookmark **out, int *count);
 int lr_cache_bookmarks_put(int book_id, const lr_bookmark *bms, int count);
+
+/* Highlight / note list cache. Same semantics as bookmarks: an empty list is
+ * a hit (out = NULL, count = 0), a missing or corrupt file is a miss. */
+int lr_cache_notes_get(int book_id, lr_note **out, int *count);
+int lr_cache_notes_put(int book_id, const lr_note *notes, int count);
 
 /* Raw bytes of an image already downloaded for a book: covers ("cover.img")
  * and chapter illustrations ("img_<hash>.bin"). The data is the original

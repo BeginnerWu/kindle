@@ -1,6 +1,6 @@
 # 轻阅读 Kindle 原生版 · 技术设计
 
-版本：v0.6.1（2026-12-16）
+版本：v0.7.0（2026-12-17）
 路线：**从零写原生阅读器（C/C++）**
 设备假设：**Kindle Paperwhite 3（KPW3，第 7 代，2015）**，固件 **5.16.2.1.1**
 服务端：**不能改**，只适配现有 HTTP API
@@ -35,7 +35,11 @@ P1.2（v0.4.0，v0.4.1 补离线回写）补上离线缓存，待真机复验。
 shelf.json
 books/<id>/toc.json
 books/<id>/progress.json
+books/<id>/bookmarks.json      书签列表（空数组也是命中）
+books/<id>/notes.json          整本笔记/划线（空数组也是命中）
 books/<id>/ch<index>.html     服务端原文，逐字节保存
+books/<id>/cover.img          封面原始压缩字节
+books/<id>/img_<fnv32>.bin    章节插图原始压缩字节
 ```
 
 所有写入先写 `<文件>.tmp` 再 `rename` 覆盖，掉电不会留下半个 JSON；读取时文件缺失、
@@ -106,6 +110,54 @@ v0.6.1（翻页刷新修复）：
   `GC16_FAST + UPDATE_MODE_PARTIAL`（失败依次回退 `GC16 PARTIAL`、`GC16 FULL`），
   每 N 页清残影仍用 `GC16 + UPDATE_MODE_FULL`；等待完成用 8 字节
   `mxcfb_update_marker_data` + `_IOWR`。
+
+v0.7.0（P2 收尾：屏内键盘 / 书库 / 书架管理 / 封面墙 / 划线与笔记）：
+- 屏内键盘 `src/ime.c` + `src/ime.h`：`lr_ime_edit(scr, th, title, initial, out, cap, stopped)`，
+  返回 1 确定 / 0 取消 / -1 停止。布局为标题 + 文本框（40px 字体、6 行可见、最长 240 行/2048 字节）
+  + 候选条（9 个/页、最多 96 候选、`<`/`>` 翻页）+ 4 行键盘；支持中/英（`IMEK_MODE`）、符号页
+  （`IMEK_SYM`）、空格（有拼音候选时选第一个）、退格（先删拼音再删文本）、清空、取消、确定、
+  长按取消。候选为精确音节或前缀匹配，多音节输入只匹配前缀。键盘自带字体并在返回时关闭，
+  不改 `scr->font`。
+- 拼音表 `src/pinyin_data.c`（约 22.6 KB、401 音节、611 条候选）由 `tools/gen_pinyin.ps1`
+  从 `freq6763.txt`（频率序 6763 字）+ `common3500.txt`（保留字符集 3500 字）+
+  `pinyin.txt`（pinyin-data，多音字保留全部读音）生成；每音节去重按频率排序。
+- API 扩展（`src/api.c`）：个人书库 `GET /api/books/personal?limit=&offset=&sort=&search=&root=1|folder_id=`；
+  个人文件夹 `GET /api/books/folders?sort=`、`POST /api/books/folders`、`PUT .../{id}/rename`、
+  `DELETE .../{id}`；`PUT /api/books/move` `{bookIds,folderId}`、`DELETE /api/books/batch` `{bookIds}`；
+  书架文件夹 `GET/POST /api/books/bookshelf/folders`、`PUT .../{id}/rename`、`DELETE .../{id}`，
+  批量 `PUT /api/books/bookshelf/batch`（加入）、`PUT /api/books/bookshelf/move`、
+  `DELETE /api/books/bookshelf/batch`（移出）；公共书库 `GET /api/books/public/libraries?sort=`
+  （`{folders:[{name,path,count,mount_missing}]}` 或含 `isLibrary` 的条目）与
+  `GET /api/books/public?library=&path=&search=&sort=&limit=&offset=`（返回 `{folders,books,total}`）；
+  笔记 `GET /api/notes/{bookId}`（蛇形字段）、`POST /api/notes`（驼峰字段
+  `{bookId,chapterIndex,textContent,rangeStart,noteContent,style,color}`，回填 id/style/color 等）、
+  `PUT /api/notes/{id}`（`{style?,noteContent?}`，只改传入字段）、`DELETE /api/notes/{id}`。
+- 书架 `src/app.c`：头部右侧新增「书库」「管理」；`shelf_screen` 支持 3 列封面墙
+  （`grid_geometry`/`paint_shelf_grid`/`warm_grid_covers`，管理页可切换回列表）。
+  书架管理页（`manage_screen`）勾选多本后「移动」到书架文件夹/根目录、「移出」书架（二次确认）、
+  「文件夹」进入书架文件夹管理（新建/重命名/删除）；操作后静默刷新并保留当前筛选，
+  重置封面缓存（`reset_covers`）。所有写操作 401 含「过期」时自动重登重试一次。
+- 书库页（`library_screen`）：「个人」按 `/api/books/folders` + `/api/books/personal` 浏览，
+  「公共」按 `libraries` → 子目录/书籍浏览并在列表滑到底自动加载下一页；底部右侧点按循环 5 种排序
+  （`read_desc`/`name_asc`/`name_desc`/`time_desc`/`time_asc`）；「搜索」用屏内键盘；
+  文件夹行「选项」= 进入/重命名/删除（公共只有进入/取消）；书籍行「选项」= 阅读 /（个人）移动 /
+  加入或移出书架 /（个人）删除 / 取消；离线进书库直接提示不可用。
+- 划线与笔记 `src/reader.c`：阅读菜单扩为 2×4（可用高度不足时自动压缩按钮高）：
+  目录 / 添加书签 / 书签列表 / 笔记列表 / 文本选择 / 排版设置 / 主题 / 关闭。
+  `RM_SELECT` 文本选择模式：从菜单或笔记列表进入（仅在线服务端书籍），点字按字符中心吸附，
+  首次点选单字作为锚点、再点扩展，点选区内重选；底部两行操作栏（提示/选区预览 +
+  高亮/下划线/波浪线/写笔记/取消），长按回到阅读页；写笔记默认 `style=highlight`，
+  保存空内容提示「已添加划线」、非空提示「笔记已保存」。
+  笔记定位与 App 一致：`text_content` 为去空白选区文本，`range_start` 为章节去空白扁平文本中
+  该文本之前不重叠出现的次数（`selection_occ`）；渲染时按相同算法（`flat_find_occ`）映射回
+  当前章节原文字节范围。`paint_text_lines` 按与 `lr_draw_run` 相同的 justify 算法逐字计算 x 位置，
+  先画高亮/选区底带再画文字，再画下划线或点状波浪线。
+  `RM_NOTES` 笔记列表：模仿书签页（左右滑翻页、点行进编辑页、`管理` 后点行删除、头部「选文字」），
+  显示原文与笔记内容（无笔记内容显示样式名）；`RM_NOTE_EDIT` 编辑页：改样式循环
+  高亮→下划线→波浪线（PUT 只传 `style`，本地 `color` 保持不变）、编辑笔记（IME，
+  PUT 只传 `noteContent`）、删除、返回。整本笔记列表首次打开章节时加载（`ensure_notes`）并缓存到
+  `cache/books/<id>/notes.json`，离线或网络失败回退缓存并只读；所有笔记增删改在 401 含「过期」时
+  重登重试一次。
 
 HTTP 是自写的 socket 客户端（`src/net.c`），只支持 `http://`：Kindle 固件里没有可链接的
 TLS 库，`https://` 会在日志与屏幕上明确报错，等 P2 再考虑移植 mbedTLS。

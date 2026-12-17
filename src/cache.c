@@ -578,3 +578,109 @@ int lr_cache_bookmarks_get(int book_id, lr_bookmark **out, int *count)
     *count = (int)total;
     return 0;
 }
+
+/* ---- notes (highlights) ------------------------------------------------ */
+
+int lr_cache_notes_put(int book_id, const lr_note *notes, int count)
+{
+    lr_buf b;
+    char path[700];
+    int i;
+    int rc;
+
+    if (count < 0 || count > LR_NOTE_MAX || (count > 0 && !notes)) {
+        return -1;
+    }
+    lr_buf_init(&b);
+    lr_buf_addc(&b, '[');
+    for (i = 0; i < count; i++) {
+        const lr_note *nt = &notes[i];
+
+        if (i) {
+            lr_buf_addc(&b, ',');
+        }
+        lr_buf_addf(&b,
+                    "{\"id\":%d,\"book_id\":%d,\"chapter_index\":%d,"
+                    "\"text_content\":",
+                    nt->id, nt->book_id, nt->chapter_index);
+        lr_json_escape(&b, nt->text_content);
+        lr_buf_adds(&b, ",\"note_content\":");
+        lr_json_escape(&b, nt->note_content);
+        lr_buf_adds(&b, ",\"style\":");
+        lr_json_escape(&b, nt->style);
+        lr_buf_adds(&b, ",\"color\":");
+        lr_json_escape(&b, nt->color);
+        lr_buf_addf(&b, ",\"range_start\":%d,\"created_at\":%ld}",
+                    nt->range_start, nt->created_at);
+    }
+    lr_buf_addc(&b, ']');
+    rc = book_file(book_id, "notes.json", path, sizeof(path), 1) == 0
+             ? write_atomic(path, b.p, b.len)
+             : -1;
+    lr_buf_free(&b);
+    return rc;
+}
+
+int lr_cache_notes_get(int book_id, lr_note **out, int *count)
+{
+    char path[700];
+    char *text;
+    size_t n = 0;
+    lr_json *v;
+    const lr_json *arr;
+    size_t total;
+    size_t i;
+    lr_note *notes;
+
+    if (out) {
+        *out = NULL;
+    }
+    if (count) {
+        *count = 0;
+    }
+    if (!out || !count) {
+        return -1;
+    }
+    if (book_file(book_id, "notes.json", path, sizeof(path), 0) != 0) {
+        return -1;
+    }
+    text = lr_read_file(path, &n);
+    if (!text) {
+        return -1;
+    }
+    v = lr_json_parse(text, n);
+    free(text);
+    if (!v || lr_json_typeof(v) != LR_JSON_ARRAY) {
+        lr_json_free(v);
+        return -1;
+    }
+    arr = v;
+    total = lr_json_count(arr);
+    if (total > LR_NOTE_MAX) {
+        total = LR_NOTE_MAX;
+    }
+    notes = total ? lr_xmalloc(total * sizeof(*notes)) : NULL;
+    for (i = 0; i < total; i++) {
+        const lr_json *e = lr_json_at(arr, i);
+        lr_note *nt = &notes[i];
+
+        memset(nt, 0, sizeof(*nt));
+        nt->id = (int)lr_json_obj_int(e, "id", 0);
+        nt->book_id = (int)lr_json_obj_int(e, "book_id", 0);
+        nt->chapter_index = (int)lr_json_obj_int(e, "chapter_index", 0);
+        copy_utf8(nt->text_content, sizeof(nt->text_content),
+                  lr_json_obj_string(e, "text_content", ""));
+        copy_utf8(nt->note_content, sizeof(nt->note_content),
+                  lr_json_obj_string(e, "note_content", ""));
+        copy_utf8(nt->style, sizeof(nt->style),
+                  lr_json_obj_string(e, "style", "highlight"));
+        copy_utf8(nt->color, sizeof(nt->color),
+                  lr_json_obj_string(e, "color", "yellow"));
+        nt->range_start = (int)lr_json_obj_int(e, "range_start", 0);
+        nt->created_at = lr_json_obj_int(e, "created_at", 0);
+    }
+    lr_json_free(v);
+    *out = notes;
+    *count = (int)total;
+    return 0;
+}

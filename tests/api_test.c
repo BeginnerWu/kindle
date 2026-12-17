@@ -224,10 +224,117 @@ static void *server_main(void *arg)
                   "\"mtime\":1700000000},"
                   "{\"id\":12,\"title\":\"Empty\",\"in_bookshelf\":0}]");
         } else if (strstr(path, "/api/books/bookshelf/folders")) {
+            if (strcmp(s->method, "GET") == 0) {
+                reply(s, cfd, 200, "application/json",
+                      "[{\"id\":3,\"name\":\"\xe5\xb0\x8f\xe8\xaf\xb4\","
+                      "\"book_count\":1},"
+                      "{\"id\":4,\"name\":\"Tech\"}]");
+            } else {
+                reply(s, cfd, 200, "application/json", "{}");
+            }
+        } else if (strstr(path, "/api/books/bookshelf/batch") ||
+                   strstr(path, "/api/books/bookshelf/move")) {
+            reply(s, cfd, 200, "application/json", "{}");
+        } else if (strstr(path, "/api/books/personal?")) {
+            if (strstr(path, "search=bad")) {
+                reply(s, cfd, 500, "application/json",
+                      "{\"error\":\"boom\"}");
+            } else if (strstr(path, "folder_id=21")) {
+                reply(s, cfd, 200, "application/json",
+                      "{\"books\":[{\"id\":31,\"title\":\"Folder Book\","
+                      "\"author\":\"A\",\"in_bookshelf\":0}],\"total\":5}");
+            } else {
+                reply(s, cfd, 200, "application/json",
+                      "{\"books\":[{\"id\":11,\"title\":\"\xe4\xb8\x89\xe4\xbd\x93\","
+                      "\"author\":\"\xe5\x88\x98\xe6\x85\x88\xe6\xac\xa3\","
+                      "\"cover\":\"/images/cover_11.jpg\",\"in_bookshelf\":1},"
+                      "{\"id\":12,\"title\":\"Empty\"}],\"total\":2}");
+            }
+        } else if (strcmp(path, "/api/books/folders") == 0) {
+            reply(s, cfd, 200, "application/json", "{\"id\":23}");
+        } else if (strstr(path, "/api/books/folders?") ||
+                   strstr(path, "/api/books/folders/")) {
+            if (strcmp(s->method, "GET") == 0) {
+                reply(s, cfd, 200, "application/json",
+                      "[{\"id\":21,\"name\":\"\xe5\xb0\x8f\xe8\xaf\xb4\"},"
+                      "{\"id\":22,\"name\":\"Tech\"}]");
+            } else if (strcmp(s->method, "DELETE") == 0 &&
+                       strcmp(path, "/api/books/folders/999") == 0) {
+                reply(s, cfd, 404, "application/json",
+                      "{\"error\":\"folder not found\"}");
+            } else {
+                reply(s, cfd, 200, "application/json", "{}");
+            }
+        } else if (strcmp(path, "/api/books/move") == 0) {
+            reply(s, cfd, 200, "application/json", "{}");
+        } else if (strcmp(path, "/api/books/batch") == 0) {
+            reply(s, cfd, 200, "application/json", "{}");
+        } else if (strstr(path, "/api/books/public/libraries")) {
             reply(s, cfd, 200, "application/json",
-                  "[{\"id\":3,\"name\":\"\xe5\xb0\x8f\xe8\xaf\xb4\","
-                  "\"book_count\":1},"
-                  "{\"id\":4,\"name\":\"Tech\"}]");
+                  "{\"folders\":[{\"id\":8,\"name\":\"\xe5\x9b\xbe\xe4\xb9\xa6"
+                  "\xe9\xa6\x86\",\"count\":76,\"isLibrary\":true,"
+                  "\"mount_missing\":false}],\"books\":[],\"total\":0}");
+        } else if (strstr(path, "/api/books/public?")) {
+            if (strstr(path, "library=missing")) {
+                reply(s, cfd, 500, "application/json",
+                      "{\"error\":\"bad lib\"}");
+            } else {
+                reply(s, cfd, 200, "application/json",
+                      "{\"folders\":[{\"name\":\"\xe5\xad\x90\xe7\x9b\xae"
+                      "\xe5\xbd\x95\",\"path\":\"sub/dir\",\"count\":3,"
+                      "\"mount_missing\":true}],"
+                      "\"books\":[{\"id\":41,\"title\":\"Public Book\","
+                      "\"is_public\":1,\"in_bookshelf\":0},{\"id\":42,"
+                      "\"title\":\"Second\"}],\"total\":9}");
+            }
+        } else if (strstr(path, "/api/notes/")) {
+            if (strcmp(s->method, "GET") == 0) {
+                if (strcmp(path, "/api/notes/11") == 0) {
+                    reply(s, cfd, 200, "application/json",
+                          "[{\"id\":901,\"book_id\":11,\"chapter_index\":2,"
+                          "\"text_content\":\"\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8"
+                          "\x96\xe7\x95\x8c\","
+                          "\"note_content\":\"\xe6\x84\x9f\xe6\x83\xb3\","
+                          "\"style\":\"underline\",\"color\":\"blue\","
+                          "\"range_start\":1,\"created_at\":1700000300},"
+                          "{\"id\":902,\"book_id\":11,\"chapter_index\":0,"
+                          "\"text_content\":\"plain\",\"note_content\":\"\","
+                          "\"range_start\":0,\"created_at\":1700000400}]");
+                } else if (strcmp(path, "/api/notes/12") == 0) {
+                    reply(s, cfd, 200, "application/json", "[]");
+                } else if (strcmp(path, "/api/notes/13") == 0) {
+                    reply(s, cfd, 401, "application/json",
+                          "{\"error\":\"token expired\"}");
+                } else {
+                    reply(s, cfd, 200, "application/json", "{}");
+                }
+            } else if (strcmp(s->method, "PUT") == 0) {
+                if (strcmp(path, "/api/notes/777") == 0) {
+                    reply(s, cfd, 400, "application/json",
+                          "{\"error\":\"style invalid\"}");
+                } else {
+                    reply(s, cfd, 200, "application/json", "{\"ok\":true}");
+                }
+            } else {
+                if (strcmp(path, "/api/notes/999") == 0) {
+                    reply(s, cfd, 404, "application/json",
+                          "{\"error\":\"note not found\"}");
+                } else {
+                    reply(s, cfd, 200, "application/json",
+                          "{\"deleted\":true}");
+                }
+            }
+        } else if (strcmp(path, "/api/notes") == 0) {
+            if (strstr(s->body, "\"bookId\":12") != NULL) {
+                reply(s, cfd, 400, "application/json",
+                      "{\"error\":\"text too long\"}");
+            } else {
+                reply(s, cfd, 200, "application/json",
+                      "{\"id\":901,\"bookId\":11,\"chapterIndex\":2,"
+                      "\"textContent\":\"\xe4\xbd\xa0\xe5\xa5\xbd\","
+                      "\"rangeStart\":4,\"noteContent\":\"server note\","
+                      "\"style\":\"underline\",\"color\":\"blue\"}");
+            }
         } else if (strstr(path, "/images/cover_11.jpg")) {
             /* Bytes that are not valid UTF-8: the body must be handed over
              * untouched, never treated as text. */
@@ -358,7 +465,7 @@ int main(void)
     char *content = NULL;
     size_t clen = 0;
 
-    if (start_server(&srv, &th, 21) != 0) {
+    if (start_server(&srv, &th, 54) != 0) {
         printf("api_test: cannot start the local server\n");
         return 1;
     }
@@ -617,6 +724,428 @@ int main(void)
         expect(strcmp(err, "/images/cover_9.jpg") == 0, "cover path kept");
         lr_api_cover_path(9, "", err, sizeof(err));
         expect(strcmp(err, "/api/books/9/cover") == 0, "cover fallback path");
+    }
+
+    /* ---- P2: personal library, folders, batch and public library ------- */
+    {
+        lr_book *rbooks = NULL;
+        int rc_count = -1;
+        int rtotal = -1;
+        lr_repo_folder *rf = NULL;
+        int nrf = -1;
+        const int ids2[2] = {11, 12};
+        const int ids1[1] = {11};
+        lr_public_entry *pe = NULL;
+        int npe = -1;
+        int pnf = -1;
+        lr_book *pbooks = NULL;
+        int pcount = -1;
+        int ptotal = -1;
+
+        err[0] = '\0';
+        expect(lr_api_repo_books(&net, 0, "三体", "name_desc", 50, 0, &rbooks,
+                                 &rc_count, &rtotal, err, sizeof(err)) == 0,
+               "repo root books");
+        expect(strcmp(srv.method, "GET") == 0, "repo books is GET");
+        expect(strstr(srv.path, "/api/books/personal?") != NULL,
+               "repo books path");
+        expect(strstr(srv.path, "limit=50&offset=0&sort=name_desc") != NULL,
+               "repo books limit and sort");
+        expect(strstr(srv.path, "search=%E4%B8%89%E4%BD%93") != NULL,
+               "repo books search encoded");
+        expect(strstr(srv.path, "&root=1") != NULL, "repo root flag");
+        expect(strstr(srv.path, "folder_id=") == NULL,
+               "repo root has no folder_id");
+        expect(rc_count == 2 && rtotal == 2 && rbooks != NULL,
+               "repo books parsed");
+        if (rc_count == 2 && rbooks) {
+            expect(rbooks[0].id == 11 &&
+                       strcmp(rbooks[0].title, "三体") == 0,
+                   "repo book title");
+            expect(strcmp(rbooks[0].author, "刘慈欣") == 0,
+                   "repo book author");
+            expect(strcmp(rbooks[0].cover, "/images/cover_11.jpg") == 0,
+                   "repo book cover");
+            expect(rbooks[0].in_bookshelf == 1, "repo book shelf flag");
+            expect(rbooks[1].id == 12 && rbooks[1].in_bookshelf == 0,
+                   "repo second book");
+        }
+        lr_api_books_free(rbooks);
+        rbooks = NULL;
+
+        expect(lr_api_repo_books(&net, 21, NULL, NULL, 0, 100, &rbooks,
+                                 &rc_count, &rtotal, err, sizeof(err)) == 0,
+               "repo folder books");
+        expect(strstr(srv.path, "limit=100&offset=100&sort=name_asc") != NULL,
+               "repo books defaults");
+        expect(strstr(srv.path, "&folder_id=21") != NULL,
+               "repo folder id");
+        expect(strstr(srv.path, "root=1") == NULL &&
+                   strstr(srv.path, "search=") == NULL,
+               "repo folder omits root and search");
+        expect(rc_count == 1 && rtotal == 5, "repo total from server");
+        if (rc_count == 1 && rbooks) {
+            expect(rbooks[0].id == 31 &&
+                       strcmp(rbooks[0].title, "Folder Book") == 0,
+                   "repo folder book");
+        }
+        lr_api_books_free(rbooks);
+        rbooks = NULL;
+
+        err[0] = '\0';
+        expect(lr_api_repo_books(&net, 0, "bad", NULL, 10, 0, &rbooks,
+                                 &rc_count, &rtotal, err, sizeof(err)) != 0,
+               "repo books server error");
+        expect(rbooks == NULL && rc_count == 0 && rtotal == 0,
+               "failed repo books clears outputs");
+        expect(strstr(err, "boom") != NULL, "repo error shows server text");
+
+        err[0] = '\0';
+        expect(lr_api_repo_folders(&net, "name_desc", &rf, &nrf, err,
+                                   sizeof(err)) == 0,
+               "repo folders");
+        expect(strcmp(srv.path, "/api/books/folders?sort=name_desc") == 0,
+               "repo folders path");
+        expect(nrf == 2 && rf != NULL, "two repo folders");
+        if (nrf == 2 && rf) {
+            expect(rf[0].id == 21 && strcmp(rf[0].name, "小说") == 0,
+                   "repo folder 1");
+            expect(rf[1].id == 22 && strcmp(rf[1].name, "Tech") == 0,
+                   "repo folder 2");
+        }
+        lr_api_repo_folders_free(rf);
+
+        err[0] = '\0';
+        expect(lr_api_repo_folders(&net, NULL, &rf, &nrf, err, sizeof(err)) ==
+                   0,
+               "repo folders default sort");
+        expect(strcmp(srv.path, "/api/books/folders?sort=name_asc") == 0,
+               "repo folders default sort path");
+        lr_api_repo_folders_free(rf);
+
+        err[0] = '\0';
+        expect(lr_api_repo_folder_create(&net, "新\"文件夹", err,
+                                         sizeof(err)) == 0,
+               "repo folder create");
+        expect(strcmp(srv.method, "POST") == 0 &&
+                   strcmp(srv.path, "/api/books/folders") == 0,
+               "repo folder create request");
+        expect(strcmp(srv.body, "{\"name\":\"新\\\"文件夹\"}") == 0,
+               "repo folder create body");
+
+        err[0] = '\0';
+        expect(lr_api_repo_folder_rename(&net, 21, "改名", err, sizeof(err)) ==
+                   0,
+               "repo folder rename");
+        expect(strcmp(srv.method, "PUT") == 0 &&
+                   strcmp(srv.path, "/api/books/folders/21/rename") == 0,
+               "repo folder rename request");
+        expect(strcmp(srv.body, "{\"name\":\"改名\"}") == 0,
+               "repo folder rename body");
+
+        err[0] = '\0';
+        expect(lr_api_repo_folder_delete(&net, 21, err, sizeof(err)) == 0,
+               "repo folder delete");
+        expect(strcmp(srv.method, "DELETE") == 0 &&
+                   strcmp(srv.path, "/api/books/folders/21") == 0,
+               "repo folder delete request");
+        err[0] = '\0';
+        expect(lr_api_repo_folder_delete(&net, 999, err, sizeof(err)) != 0,
+               "repo folder delete missing fails");
+        expect(strstr(err, "folder not found") != NULL,
+               "repo folder delete error text");
+
+        err[0] = '\0';
+        expect(lr_api_repo_move(&net, ids2, 2, 21, err, sizeof(err)) == 0,
+               "repo move");
+        expect(strcmp(srv.method, "PUT") == 0 &&
+                   strcmp(srv.path, "/api/books/move") == 0,
+               "repo move request");
+        expect(strcmp(srv.body, "{\"bookIds\":[11,12],\"folderId\":21}") == 0,
+               "repo move body");
+        err[0] = '\0';
+        expect(lr_api_repo_move(&net, ids1, 1, 0, err, sizeof(err)) == 0,
+               "repo move to root");
+        expect(strcmp(srv.body, "{\"bookIds\":[11],\"folderId\":null}") == 0,
+               "repo move root body");
+        expect(lr_api_repo_move(&net, ids1, 0, 0, err, sizeof(err)) != 0,
+               "repo move empty rejected");
+
+        err[0] = '\0';
+        expect(lr_api_repo_delete(&net, ids2, 2, err, sizeof(err)) == 0,
+               "repo delete");
+        expect(strcmp(srv.method, "DELETE") == 0 &&
+                   strcmp(srv.path, "/api/books/batch") == 0,
+               "repo delete request");
+        expect(strcmp(srv.body, "{\"bookIds\":[11,12]}") == 0,
+               "repo delete body");
+
+        /* Bookshelf folders and batch operations. */
+        err[0] = '\0';
+        expect(lr_api_shelf_folder_create(&net, "书架夹", err, sizeof(err)) ==
+                   0,
+               "shelf folder create");
+        expect(strcmp(srv.method, "POST") == 0 &&
+                   strcmp(srv.path, "/api/books/bookshelf/folders") == 0,
+               "shelf folder create request");
+        expect(strcmp(srv.body, "{\"name\":\"书架夹\"}") == 0,
+               "shelf folder create body");
+        err[0] = '\0';
+        expect(lr_api_shelf_folder_rename(&net, 3, "换个名", err,
+                                          sizeof(err)) == 0,
+               "shelf folder rename");
+        expect(strcmp(srv.method, "PUT") == 0 &&
+                   strcmp(srv.path, "/api/books/bookshelf/folders/3/rename") ==
+                       0,
+               "shelf folder rename request");
+        err[0] = '\0';
+        expect(lr_api_shelf_folder_delete(&net, 3, err, sizeof(err)) == 0,
+               "shelf folder delete");
+        expect(strcmp(srv.method, "DELETE") == 0 &&
+                   strcmp(srv.path, "/api/books/bookshelf/folders/3") == 0,
+               "shelf folder delete request");
+
+        err[0] = '\0';
+        expect(lr_api_shelf_add(&net, ids1, 1, 3, err, sizeof(err)) == 0,
+               "shelf add to folder");
+        expect(strcmp(srv.method, "PUT") == 0 &&
+                   strcmp(srv.path, "/api/books/bookshelf/batch") == 0,
+               "shelf add request");
+        expect(strcmp(srv.body, "{\"bookIds\":[11],\"folderId\":3}") == 0,
+               "shelf add body");
+        err[0] = '\0';
+        expect(lr_api_shelf_add(&net, ids2, 2, 0, err, sizeof(err)) == 0,
+               "shelf add to root");
+        expect(strcmp(srv.body, "{\"bookIds\":[11,12],\"folderId\":null}") ==
+                   0,
+               "shelf add root body");
+        err[0] = '\0';
+        expect(lr_api_shelf_move(&net, ids1, 1, 0, err, sizeof(err)) == 0,
+               "shelf move");
+        expect(strcmp(srv.method, "PUT") == 0 &&
+                   strcmp(srv.path, "/api/books/bookshelf/move") == 0,
+               "shelf move request");
+        expect(strcmp(srv.body, "{\"bookIds\":[11],\"folderId\":null}") == 0,
+               "shelf move body");
+        err[0] = '\0';
+        expect(lr_api_shelf_remove(&net, ids2, 2, err, sizeof(err)) == 0,
+               "shelf remove");
+        expect(strcmp(srv.method, "DELETE") == 0 &&
+                   strcmp(srv.path, "/api/books/bookshelf/batch") == 0,
+               "shelf remove request");
+        expect(strcmp(srv.body, "{\"bookIds\":[11,12]}") == 0,
+               "shelf remove body");
+        expect(lr_api_shelf_remove(&net, ids2, 0, err, sizeof(err)) != 0,
+               "shelf remove empty rejected");
+
+        /* Public library. */
+        err[0] = '\0';
+        expect(lr_api_public_libraries(&net, "time_desc", &pe, &npe, err,
+                                       sizeof(err)) == 0,
+               "public libraries");
+        expect(strcmp(srv.path, "/api/books/public/libraries?sort=time_desc") ==
+                   0,
+               "public libraries path");
+        expect(npe == 1 && pe != NULL, "one public library entry");
+        if (npe == 1 && pe) {
+            expect(strcmp(pe[0].name, "图书馆") == 0,
+                   "public library name utf8");
+            expect(strcmp(pe[0].path, "图书馆") == 0,
+                   "public library path falls back to name");
+            expect(pe[0].count == 76, "public library count");
+            expect(pe[0].mount_missing == 0, "public library not missing");
+        }
+        lr_api_public_free(pe);
+        pe = NULL;
+
+        err[0] = '\0';
+        expect(lr_api_public_list(&net, "lib1", "sub/dir", "三体", "time_desc",
+                                  20, 40, &pe, &pnf, &pbooks, &pcount,
+                                  &ptotal, err, sizeof(err)) == 0,
+               "public list");
+        expect(strstr(srv.path, "/api/books/public?library=lib1") != NULL,
+               "public list path");
+        expect(strstr(srv.path, "path=sub%2Fdir") != NULL,
+               "public list path encoded");
+        expect(strstr(srv.path, "limit=20&offset=40&sort=time_desc") != NULL,
+               "public list paging");
+        expect(strstr(srv.path, "search=%E4%B8%89%E4%BD%93") != NULL,
+               "public list search encoded");
+        expect(pnf == 1 && pe != NULL, "public list folders");
+        if (pnf == 1 && pe) {
+            expect(strcmp(pe[0].name, "子目录") == 0, "public subfolder name");
+            expect(strcmp(pe[0].path, "sub/dir") == 0,
+                   "public subfolder path");
+            expect(pe[0].count == 3, "public subfolder count");
+            expect(pe[0].mount_missing == 1, "public subfolder missing flag");
+        }
+        expect(pcount == 2 && ptotal == 9 && pbooks != NULL,
+               "public list books and total");
+        if (pcount == 2 && pbooks) {
+            expect(pbooks[0].id == 41 &&
+                       strcmp(pbooks[0].title, "Public Book") == 0,
+                   "public book title");
+            expect(pbooks[0].is_public == 1, "public book flag");
+            expect(pbooks[1].id == 42, "public second book");
+        }
+        lr_api_public_free(pe);
+        lr_api_books_free(pbooks);
+
+        err[0] = '\0';
+        expect(lr_api_public_list(&net, "missing", NULL, NULL, NULL, 0, 0,
+                                  NULL, NULL, &pbooks, &pcount, &ptotal, err,
+                                  sizeof(err)) != 0,
+               "public list error");
+        expect(strstr(err, "bad lib") != NULL,
+               "public list error shows server text");
+        expect(pbooks == NULL && pcount == 0 && ptotal == 0,
+               "failed public list clears outputs");
+    }
+
+    /* ---- P2: notes / highlights ---------------------------------------- */
+    {
+        lr_note *notes = NULL;
+        int nn = -1;
+        lr_note nt;
+        lr_note saved;
+
+        err[0] = '\0';
+        expect(lr_api_notes(&net, 11, &notes, &nn, err, sizeof(err)) == 0,
+               "notes get");
+        expect(strcmp(srv.method, "GET") == 0 &&
+                   strcmp(srv.path, "/api/notes/11") == 0,
+               "notes get request");
+        expect(nn == 2 && notes != NULL, "two notes");
+        if (nn == 2 && notes) {
+            expect(notes[0].id == 901 && notes[0].book_id == 11,
+                   "note id and book");
+            expect(notes[0].chapter_index == 2, "note chapter");
+            expect(strcmp(notes[0].text_content, "你好世界") == 0,
+                   "note text utf8");
+            expect(strcmp(notes[0].note_content, "感想") == 0,
+                   "note content utf8");
+            expect(strcmp(notes[0].style, "underline") == 0, "note style");
+            expect(strcmp(notes[0].color, "blue") == 0, "note color");
+            expect(notes[0].range_start == 1, "note range_start");
+            expect(notes[0].created_at == 1700000300L, "note created_at");
+            expect(notes[1].id == 902 && notes[1].note_content[0] == '\0',
+                   "second note empty content");
+            expect(strcmp(notes[1].style, "highlight") == 0,
+                   "missing style defaults to highlight");
+            expect(strcmp(notes[1].color, "yellow") == 0,
+                   "missing color defaults to yellow");
+        }
+        lr_api_notes_free(notes);
+        notes = NULL;
+
+        notes = (lr_note *)1;
+        nn = 99;
+        err[0] = '\0';
+        expect(lr_api_notes(&net, 12, &notes, &nn, err, sizeof(err)) == 0,
+               "empty notes list is success");
+        expect(notes == NULL && nn == 0, "empty notes clears outputs");
+
+        err[0] = '\0';
+        expect(lr_api_notes(&net, 13, &notes, &nn, err, sizeof(err)) != 0,
+               "notes 401 fails");
+        expect(strstr(err, "过期") != NULL,
+               "notes 401 mentions expired login");
+        expect(notes == NULL && nn == 0, "failed notes clears outputs");
+
+        err[0] = '\0';
+        expect(lr_api_notes(&net, 14, &notes, &nn, err, sizeof(err)) != 0,
+               "malformed notes reply fails");
+        expect(strstr(err, "格式") != NULL, "malformed notes message");
+
+        memset(&nt, 0, sizeof(nt));
+        nt.book_id = 11;
+        nt.chapter_index = 2;
+        snprintf(nt.text_content, sizeof(nt.text_content), "%s",
+                 "你好 \"quoted\" 世界");
+        snprintf(nt.note_content, sizeof(nt.note_content), "%s", "my note");
+        snprintf(nt.style, sizeof(nt.style), "%s", "underline");
+        snprintf(nt.color, sizeof(nt.color), "%s", "yellow");
+        nt.range_start = 3;
+        memset(&saved, 0, sizeof(saved));
+        err[0] = '\0';
+        expect(lr_api_note_add(&net, &nt, &saved, err, sizeof(err)) == 0,
+               "note add");
+        expect(strcmp(srv.method, "POST") == 0 &&
+                   strcmp(srv.path, "/api/notes") == 0,
+               "note add request");
+        expect(strstr(srv.body, "\"bookId\":11") != NULL &&
+                   strstr(srv.body, "\"chapterIndex\":2") != NULL,
+               "note add body ids");
+        expect(strstr(srv.body,
+                      "\"textContent\":\"你好 \\\"quoted\\\" 世界\"") != NULL,
+               "note add body escapes text");
+        expect(strstr(srv.body, "\"rangeStart\":3") != NULL &&
+                   strstr(srv.body, "\"noteContent\":\"my note\"") != NULL,
+               "note add body content");
+        expect(strstr(srv.body, "\"style\":\"underline\"") != NULL &&
+                   strstr(srv.body, "\"color\":\"yellow\"") != NULL,
+               "note add body style and color");
+        expect(saved.id == 901, "note add fills id from reply");
+        expect(saved.book_id == 11 && saved.chapter_index == 2,
+               "note add keeps ids");
+        expect(strcmp(saved.text_content, "你好") == 0,
+               "note add takes text from reply");
+        expect(strcmp(saved.note_content, "server note") == 0,
+               "note add takes content from reply");
+        expect(strcmp(saved.style, "underline") == 0 &&
+                   strcmp(saved.color, "blue") == 0,
+               "note add takes style and color from reply");
+        expect(saved.range_start == 4, "note add takes range_start from reply");
+
+        nt.book_id = 12;
+        memset(&saved, 0, sizeof(saved));
+        err[0] = '\0';
+        expect(lr_api_note_add(&net, &nt, &saved, err, sizeof(err)) != 0,
+               "note add error");
+        expect(strstr(err, "text too long") != NULL,
+               "note add error shows server text");
+
+        err[0] = '\0';
+        expect(lr_api_note_update(&net, 901, "wavy", NULL, err,
+                                  sizeof(err)) == 0,
+               "note update style");
+        expect(strcmp(srv.method, "PUT") == 0 &&
+                   strcmp(srv.path, "/api/notes/901") == 0,
+               "note update request");
+        expect(strcmp(srv.body, "{\"style\":\"wavy\"}") == 0,
+               "note update style body only");
+
+        err[0] = '\0';
+        expect(lr_api_note_update(&net, 901, "highlight", "新笔记 \"q\"", err,
+                                  sizeof(err)) == 0,
+               "note update style and content");
+        expect(strcmp(srv.body,
+                      "{\"style\":\"highlight\",\"noteContent\":\"新笔记 "
+                      "\\\"q\\\"\"}") == 0,
+               "note update both body");
+
+        expect(lr_api_note_update(&net, 901, NULL, NULL, err, sizeof(err)) !=
+                   0,
+               "note update nothing rejected");
+
+        err[0] = '\0';
+        expect(lr_api_note_update(&net, 777, NULL, "x", err, sizeof(err)) != 0,
+               "note update error");
+        expect(strstr(err, "style invalid") != NULL,
+               "note update error shows server text");
+
+        err[0] = '\0';
+        expect(lr_api_note_delete(&net, 901, err, sizeof(err)) == 0,
+               "note delete");
+        expect(strcmp(srv.method, "DELETE") == 0 &&
+                   strcmp(srv.path, "/api/notes/901") == 0,
+               "note delete request");
+
+        err[0] = '\0';
+        expect(lr_api_note_delete(&net, 999, err, sizeof(err)) != 0,
+               "note delete missing fails");
+        expect(strstr(err, "note not found") != NULL,
+               "note delete error shows server text");
     }
 
     err[0] = '\0';
