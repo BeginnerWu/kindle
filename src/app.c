@@ -4,8 +4,8 @@
  * The Kindle has no keyboard, so the server, user and password live in
  * config.ini; this file never asks for them. Everything is driven by taps:
  * a tap on a row opens it, a horizontal swipe pages a list, a long press goes
- * one level up (reader → toc → shelf, and exits from the shelf), a tap on the
- * footer reloads.
+ * one level up (or exits from the shelf), and the shelf header's 刷新 button
+ * reloads the shelf (and reconnects while offline).
  */
 
 #include "app.h"
@@ -119,10 +119,10 @@ static void install_signals(void)
     signal(SIGHUP, on_signal);
 }
 
-/* Rows are laid out between the header and the footer. footer_top may be
- * NULL when the caller only needs the row count. */
+/* Rows are laid out between the header and the bottom margin. `bottom_top`
+ * may be NULL when the caller only needs the row count. */
 static void list_geometry(app *a, int row_h, int *body_top, int *rows,
-                          int *footer_top)
+                          int *bottom_top)
 {
     int gap = a->scr.line_h / 3;
     int top;
@@ -130,7 +130,7 @@ static void list_geometry(app *a, int row_h, int *body_top, int *rows,
     int n;
 
     top = a->cfg->margin_v + a->scr.line_h + gap;
-    ftop = a->scr.fb.h - a->cfg->margin_v - a->scr.line_h;
+    ftop = a->scr.fb.h - a->cfg->margin_v;
     if (ftop < top + row_h) {
         ftop = top + row_h;
     }
@@ -140,8 +140,8 @@ static void list_geometry(app *a, int row_h, int *body_top, int *rows,
     }
     *body_top = top;
     *rows = n;
-    if (footer_top) {
-        *footer_top = ftop;
+    if (bottom_top) {
+        *bottom_top = ftop;
     }
 }
 
@@ -540,11 +540,10 @@ static int choice_menu(app *a, const char *title,
     int mh = a->cfg->margin_h;
     int width = a->scr.fb.w - 2 * mh;
     int asc = lr_font_ascent(f);
-    int desc = lr_font_descent(f);
     int btn_h = a->scr.line_h + a->scr.line_h / 4;
     int gap = a->scr.line_h / 6;
     int top = a->cfg->margin_v + a->scr.line_h + a->scr.line_h / 3;
-    int ftop = a->scr.fb.h - a->cfg->margin_v - a->scr.line_h;
+    int ftop = a->scr.fb.h - a->cfg->margin_v;
     int per;
     int pages;
     int page = 0;
@@ -564,9 +563,13 @@ static int choice_menu(app *a, const char *title,
 
         lr_canvas_set_ink(c, th->ink);
         lr_canvas_clear(c, th->paper);
-        lr_draw_fit(c, f, mh, a->cfg->margin_v + asc, width, title);
-        lr_canvas_hline(c, mh, top - gap - 4, width, 1, th->muted);
         snprintf(pbuf, sizeof(pbuf), "%d / %d", page + 1, pages);
+        lr_draw_fit(c, f, mh, a->cfg->margin_v + asc,
+                    width - lr_measure(f, pbuf, 0, strlen(pbuf)) - 24,
+                    title);
+        lr_draw_text_right(c, f, a->scr.fb.w - mh,
+                           a->cfg->margin_v + asc, pbuf);
+        lr_canvas_hline(c, mh, top - gap - 4, width, 1, th->muted);
         for (i = 0; i < per; i++) {
             int idx = page * per + i;
             app_rect r;
@@ -586,20 +589,6 @@ static int choice_menu(app *a, const char *title,
                 snprintf(label, sizeof(label), "%s%s", num, labels[idx]);
                 app_draw_button(a, &r, label, 0);
             }
-        }
-        lr_canvas_set_ink(c, th->ink);
-        {
-            int fbase = a->scr.fb.h - a->cfg->margin_v - desc;
-
-            lr_canvas_hline(c, mh, fbase - asc - 6, width, 1, th->muted);
-            lr_draw_text(c, f, mh, fbase, pbuf);
-            lr_canvas_set_ink(c, th->muted);
-            lr_draw_fit_right(c, f, a->scr.fb.w - mh, fbase,
-                              width - lr_measure(f, pbuf, 0, strlen(pbuf)) -
-                                  24,
-                              pages > 1 ? "点选项·上下滑动翻页·长按取消"
-                                        : "点选项·长按取消");
-            lr_canvas_set_ink(c, th->ink);
         }
         lr_screen_present(&a->scr, 1);
 
@@ -773,14 +762,14 @@ static int warm_shelf_covers(app *a, int page, int rows)
     return added;
 }
 
-static void shelf_buttons(app *a, app_rect btns[2], app_rect *hdr)
+static void shelf_buttons(app *a, app_rect btns[3], app_rect *hdr)
 {
     lr_font *f = a->scr.font;
     int mh = a->cfg->margin_h;
     int right = a->scr.fb.w - mh;
-    static const char *const labels[2] = {"书库", "管理"};
+    static const char *const labels[3] = {"书库", "管理", "刷新"};
 
-    app_buttons_right(f, right, a->cfg->margin_v, a->scr.line_h, labels, 2,
+    app_buttons_right(f, right, a->cfg->margin_v, a->scr.line_h, labels, 3,
                       btns);
     hdr->x = mh;
     hdr->y = a->cfg->margin_v;
@@ -878,10 +867,8 @@ static void paint_shelf_grid(app *a, int page)
     int sasc = lr_font_ascent(sf);
     int sdesc = lr_font_descent(sf);
     int mh = a->cfg->margin_h;
-    int right = a->scr.fb.w - mh;
     int width = a->scr.fb.w - 2 * mh;
     int ascent = lr_font_ascent(f);
-    int descent = lr_font_descent(f);
     int top;
     int ftop;
     int rows;
@@ -891,10 +878,7 @@ static void paint_shelf_grid(app *a, int page)
     int cell_h;
     int cols = 3;
     int gap;
-    int total = shelf_count(a);
-    int pages;
-    int footer_base = a->scr.fb.h - a->cfg->margin_v - descent;
-    app_rect btns[2];
+    app_rect btns[3];
     app_rect hdr;
     char buf[96];
     char title[96];
@@ -905,10 +889,6 @@ static void paint_shelf_grid(app *a, int page)
     if (gap < 8) {
         gap = 8;
     }
-    pages = (total + rows * cols - 1) / (rows * cols);
-    if (pages < 1) {
-        pages = 1;
-    }
 
     lr_canvas_set_ink(c, th->ink);
     lr_canvas_clear(c, th->paper);
@@ -917,6 +897,7 @@ static void paint_shelf_grid(app *a, int page)
                 shelf_title(a, title, sizeof(title)));
     app_draw_button(a, &btns[0], "书库", 0);
     app_draw_button(a, &btns[1], "管理", 0);
+    app_draw_button(a, &btns[2], "刷新", 0);
     lr_canvas_hline(c, mh, top - (a->scr.line_h / 6) - 1, width, 1, th->muted);
 
     for (i = 0; i < rows * cols; i++) {
@@ -964,22 +945,6 @@ static void paint_shelf_grid(app *a, int page)
         lr_draw_fit_center(c, sf, cx + cell_w / 2, base, cell_w - 8, buf);
         lr_canvas_set_ink(c, th->ink);
     }
-
-    snprintf(buf, sizeof(buf), "共 %d 本 · %d / %d", total, page + 1, pages);
-    lr_draw_text(c, f, mh, footer_base, buf);
-    lr_canvas_hline(c, mh, footer_base - ascent - 6, width, 1, th->muted);
-    lr_canvas_set_ink(c, th->muted);
-    {
-        int lw = lr_measure(f, buf, 0, strlen(buf));
-
-        lr_draw_fit_right(c, f, right, footer_base, width - lw - 24,
-                          a->offline
-                              ? "点书打开·点此重新联网"
-                              : (a->nfolders > 0
-                                     ? "点书打开·点标题分类·点此刷新"
-                                     : "点书打开·左右翻页·点此刷新"));
-    }
-    lr_canvas_set_ink(c, th->ink);
 }
 
 static void paint_shelf(app *a, int page, int rows)
@@ -995,15 +960,12 @@ static void paint_shelf(app *a, int page, int rows)
     int right = a->scr.fb.w - mh;
     int width = a->scr.fb.w - 2 * mh;
     int ascent = lr_font_ascent(f);
-    int descent = lr_font_descent(f);
     int row_h = shelf_row_h(a);
     int cw;
     int ch;
     int top;
     int total = shelf_count(a);
-    int pages;
-    int footer_base = a->scr.fb.h - a->cfg->margin_v - descent;
-    app_rect btns[2];
+    app_rect btns[3];
     app_rect hdr;
     char buf[96];
     char title[96];
@@ -1015,10 +977,6 @@ static void paint_shelf(app *a, int page, int rows)
     }
     shelf_cover_size(a, &cw, &ch);
     list_geometry(a, row_h, &top, &rows, NULL);
-    pages = (total + rows - 1) / rows;
-    if (pages < 1) {
-        pages = 1;
-    }
 
     lr_canvas_set_ink(c, th->ink);
     lr_canvas_clear(c, th->paper);
@@ -1027,6 +985,7 @@ static void paint_shelf(app *a, int page, int rows)
                 shelf_title(a, title, sizeof(title)));
     app_draw_button(a, &btns[0], "书库", 0);
     app_draw_button(a, &btns[1], "管理", 0);
+    app_draw_button(a, &btns[2], "刷新", 0);
     lr_canvas_hline(c, mh, top - (a->scr.line_h / 6) - 1, width, 1, th->muted);
 
     for (i = 0; i < rows; i++) {
@@ -1091,22 +1050,6 @@ static void paint_shelf(app *a, int page, int rows)
             lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, th->muted);
         }
     }
-
-    snprintf(buf, sizeof(buf), "共 %d 本 · %d / %d", total, page + 1, pages);
-    lr_draw_text(c, f, mh, footer_base, buf);
-    lr_canvas_hline(c, mh, footer_base - ascent - 6, width, 1, th->muted);
-    lr_canvas_set_ink(c, th->muted);
-    {
-        int lw = lr_measure(f, buf, 0, strlen(buf));
-
-        lr_draw_fit_right(c, f, right, footer_base, width - lw - 24,
-                          a->offline
-                              ? "点书打开·点此重新联网"
-                              : (a->nfolders > 0
-                                     ? "点书打开·点标题分类·点此刷新"
-                                     : "点书打开·左右翻页·点此刷新"));
-    }
-    lr_canvas_set_ink(c, th->ink);
 }
 
 /* Paint, show, then let the covers arrive in a second, partial update. */
@@ -1198,12 +1141,8 @@ static int shelf_screen(app *a)
 
         switch (ev.kind) {
         case LR_GESTURE_TAP:
-            if (ev.y >= g.ftop) {
-                a->shelf_page = page;
-                return -2;
-            }
             if (ev.y < g.top) {
-                app_rect btns[2];
+                app_rect btns[3];
                 app_rect hdr;
                 int act = 0;
 
@@ -1212,6 +1151,13 @@ static int shelf_screen(app *a)
                     act = 1;
                 } else if (app_rect_has(&btns[1], ev.x, ev.y)) {
                     act = 2;
+                } else if (app_rect_has(&btns[2], ev.x, ev.y)) {
+                    act = 3;
+                }
+                if (act == 3) {
+                    /* 刷新 also doubles as the reconnect button offline. */
+                    a->shelf_page = page;
+                    return -2;
                 }
                 if (act == 1) {
                     library_screen(a);
@@ -1343,7 +1289,7 @@ static void manage_geometry(app *a, int *top, int *rows, int *ftop)
     int row_h = a->scr.line_h * 2 + a->scr.line_h / 4;
 
     *top = a->cfg->margin_v + 2 * a->scr.line_h + gap * 2;
-    *ftop = a->scr.fb.h - a->cfg->margin_v - a->scr.line_h;
+    *ftop = a->scr.fb.h - a->cfg->margin_v;
     *rows = (*ftop - *top) / row_h;
     if (*rows < 1) {
         *rows = 1;
@@ -1374,8 +1320,6 @@ static void paint_manage(app *a, int page, int rows, int ftop)
     int row_h = a->scr.line_h * 2 + a->scr.line_h / 4;
     int top;
     int dummy;
-    int pages = (a->nbooks + rows - 1) / rows;
-    int footer_base = a->scr.fb.h - a->cfg->margin_v - descent;
     const char *all_label = shelf_sel_count(a) == a->nbooks && a->nbooks > 0
                                 ? "全不选"
                                 : "全选";
@@ -1388,9 +1332,6 @@ static void paint_manage(app *a, int page, int rows, int ftop)
     int i;
 
     manage_geometry(a, &top, &dummy, &ftop);
-    if (pages < 1) {
-        pages = 1;
-    }
     lr_canvas_set_ink(c, th->ink);
     lr_canvas_clear(c, th->paper);
 
@@ -1464,15 +1405,6 @@ static void paint_manage(app *a, int page, int rows, int ftop)
             lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, th->muted);
         }
     }
-
-    snprintf(buf, sizeof(buf), "%d / %d", page + 1, pages);
-    lr_draw_text(c, f, mh, footer_base, buf);
-    lr_canvas_hline(c, mh, footer_base - ascent - 6, width, 1, th->muted);
-    lr_canvas_set_ink(c, th->muted);
-    lr_draw_fit_right(c, f, right, footer_base,
-                      width - lr_measure(f, buf, 0, strlen(buf)) - 24,
-                      "点书勾选·左右翻页·长按返回");
-    lr_canvas_set_ink(c, th->ink);
 }
 
 static int api_msg_shelf_move(app *a, const int *ids, int n, int folder_id)
@@ -1856,7 +1788,7 @@ static int shelf_folders_screen(app *a)
     }
     row_h = a->scr.line_h * 2 + a->scr.line_h / 4;
     top = a->cfg->margin_v + a->scr.line_h + a->scr.line_h / 3;
-    ftop = a->scr.fb.h - a->cfg->margin_v - a->scr.line_h;
+    ftop = a->scr.fb.h - a->cfg->margin_v;
     rows = (ftop - top) / row_h;
     if (rows < 1) {
         rows = 1;
@@ -1871,7 +1803,6 @@ static int shelf_folders_screen(app *a)
         int width = a->scr.fb.w - 2 * mh;
         int ascent = lr_font_ascent(f);
         int descent = lr_font_descent(f);
-        int footer_base = a->scr.fb.h - a->cfg->margin_v - descent;
         int pages = (a->nfolders + rows - 1) / rows;
         const char *hlabels[2] = {"新建", "返回"};
         app_rect hbtns[2];
@@ -1945,14 +1876,6 @@ static int shelf_folders_screen(app *a)
                 lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, th->muted);
             }
         }
-        snprintf(buf, sizeof(buf), "%d / %d", page + 1, pages);
-        lr_draw_text(c, f, mh, footer_base, buf);
-        lr_canvas_hline(c, mh, footer_base - ascent - 6, width, 1, th->muted);
-        lr_canvas_set_ink(c, th->muted);
-        lr_draw_fit_right(c, f, right, footer_base,
-                          width - lr_measure(f, buf, 0, strlen(buf)) - 24,
-                          "点文件夹操作·左右翻页·长按返回");
-        lr_canvas_set_ink(c, th->ink);
         lr_screen_present(&a->scr, 1);
 
         got = lr_touch_wait(&a->scr.touch, 500, &ev);
@@ -2123,9 +2046,6 @@ static int shelf_folders_screen(app *a)
 
 static const char *const lib_sort_modes[5] = {
     "read_desc", "name_asc", "name_desc", "time_desc", "time_asc"
-};
-static const char *const lib_sort_labels[5] = {
-    "按最近阅读", "按名称升序", "按名称降序", "按时间从新到旧", "按时间从旧到新"
 };
 
 static int lib_ensure_online(app *a)
@@ -2382,7 +2302,7 @@ static void lib_geometry(app *a, int *top, int *rows, int *ftop, int *row_h,
         *tb_y = a->cfg->margin_v + a->scr.line_h + gap / 2;
     }
     *top = a->cfg->margin_v + 2 * a->scr.line_h + gap + gap / 2;
-    *ftop = a->scr.fb.h - a->cfg->margin_v - a->scr.line_h;
+    *ftop = a->scr.fb.h - a->cfg->margin_v;
     *row_h = a->scr.line_h * 2 + a->scr.line_h / 4;
     *rows = (*ftop - *top) / (*row_h);
     if (*rows < 1) {
@@ -2483,7 +2403,6 @@ static void paint_library(app *a, int page, int rows, int top, int ftop,
     int width = a->scr.fb.w - 2 * mh;
     int ascent = lr_font_ascent(f);
     int descent = lr_font_descent(f);
-    int footer_base = a->scr.fb.h - a->cfg->margin_v - descent;
     int nf = lib_folder_count(a);
     int nentries = nf + a->nlib_books;
     int pages = (nentries + rows - 1) / rows;
@@ -2491,14 +2410,13 @@ static void paint_library(app *a, int page, int rows, int top, int ftop,
     int dummy1;
     int dummy2;
     int dummy3;
-    const char *hlabels[3] = {"个人", "公共", "返回"};
-    app_rect hbtns[3];
+    const char *hlabels[4] = {"个人", "公共", "排序", "返回"};
+    app_rect hbtns[4];
     app_rect hdr;
     app_rect tbtns[4];
     int acts[4];
     int nt = lib_toolbar(a, tbtns, acts);
     char title[320];
-    char buf[256];
     int i;
 
     lib_geometry(a, &dummy1, &dummy2, &dummy3, &dummy3, &tb_y);
@@ -2508,7 +2426,7 @@ static void paint_library(app *a, int page, int rows, int top, int ftop,
     lr_canvas_set_ink(c, th->ink);
     lr_canvas_clear(c, th->paper);
 
-    app_buttons_right(f, right, a->cfg->margin_v, a->scr.line_h, hlabels, 3,
+    app_buttons_right(f, right, a->cfg->margin_v, a->scr.line_h, hlabels, 4,
                       hbtns);
     hdr.x = mh;
     hdr.y = a->cfg->margin_v;
@@ -2521,7 +2439,8 @@ static void paint_library(app *a, int page, int rows, int top, int ftop,
                 lib_title(a, title, sizeof(title)));
     app_draw_button(a, &hbtns[0], "个人", a->lib_mode == 0);
     app_draw_button(a, &hbtns[1], "公共", a->lib_mode == 1);
-    app_draw_button(a, &hbtns[2], "返回", 0);
+    app_draw_button(a, &hbtns[2], "排序", 0);
+    app_draw_button(a, &hbtns[3], "返回", 0);
     for (i = 0; i < nt; i++) {
         app_draw_button(a, &tbtns[i], acts[i] == 1 ? "搜索"
                                         : acts[i] == 2 ? "新建"
@@ -2579,26 +2498,6 @@ static void paint_library(app *a, int page, int rows, int top, int ftop,
             lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, th->muted);
         }
     }
-
-    if (a->lib_search[0]) {
-        snprintf(buf, sizeof(buf), "搜索：%s · %d / %d", a->lib_search,
-                 page + 1, pages);
-    } else {
-        snprintf(buf, sizeof(buf), "共 %d 项 · %d / %d", nf + a->lib_total,
-                 page + 1, pages);
-    }
-    lr_draw_text(c, f, mh, footer_base, buf);
-    lr_canvas_hline(c, mh, footer_base - ascent - 6, width, 1, th->muted);
-    lr_canvas_set_ink(c, th->muted);
-    {
-        char sbuf2[96];
-        int lw = lr_measure(f, buf, 0, strlen(buf));
-
-        snprintf(sbuf2, sizeof(sbuf2), "排序：%s（点此切换）",
-                 lib_sort_labels[a->lib_sort]);
-        lr_draw_fit_right(c, f, right, footer_base, width - lw - 24, sbuf2);
-    }
-    lr_canvas_set_ink(c, th->ink);
 }
 
 static int lib_open_book(app *a, lr_book *b)
@@ -2909,7 +2808,7 @@ static int library_screen(app *a)
     int pages = 1;
 
     if (lib_ensure_online(a) != 0) {
-        app_flash(a, "离线，书库不可用", "点书架底部重新联网");
+        app_flash(a, "离线，书库不可用", "点书架刷新重新联网");
         return 0;
     }
     lr_screen_message(&a->scr, "正在加载书库",
@@ -2989,21 +2888,13 @@ static int library_screen(app *a)
         }
         dirty = 1;
 
-        if (ev.y >= ftop) {
-            a->lib_sort = (a->lib_sort + 1) % 5;
-            page = 0;
-            if (lib_load(a, 1) != 0) {
-                app_flash(a, "书库读取失败", a->err);
-            }
-            continue;
-        }
         if (ev.y < ftop) {
             int mh = a->cfg->margin_h;
             int right = a->scr.fb.w - mh;
             int tb_y;
             lr_font *f = a->scr.font;
-            const char *hlabels[3] = {"个人", "公共", "返回"};
-            app_rect hbtns[3];
+            const char *hlabels[4] = {"个人", "公共", "排序", "返回"};
+            app_rect hbtns[4];
             app_rect tbtns[4];
             int acts[4];
             int nt;
@@ -3012,7 +2903,7 @@ static int library_screen(app *a)
 
             lib_geometry(a, &top, &rows, &ftop, &row_h, &tb_y);
             app_buttons_right(f, right, a->cfg->margin_v, a->scr.line_h,
-                              hlabels, 3, hbtns);
+                              hlabels, 4, hbtns);
             nt = lib_toolbar(a, tbtns, acts);
             if (ev.y < a->cfg->margin_v + a->scr.line_h) {
                 if (app_rect_has(&hbtns[0], ev.x, ev.y)) {
@@ -3020,6 +2911,8 @@ static int library_screen(app *a)
                 } else if (app_rect_has(&hbtns[1], ev.x, ev.y)) {
                     hit = 101;
                 } else if (app_rect_has(&hbtns[2], ev.x, ev.y)) {
+                    hit = 102;
+                } else if (app_rect_has(&hbtns[3], ev.x, ev.y)) {
                     a->lib_page = page;
                     return 0;
                 }
@@ -3039,6 +2932,12 @@ static int library_screen(app *a)
                     page = 0;
                     lib_clear_books(a);
                     lib_clear_folders(a);
+                    if (lib_load(a, 1) != 0) {
+                        app_flash(a, "书库读取失败", a->err);
+                    }
+                } else if (hit == 102) {
+                    a->lib_sort = (a->lib_sort + 1) % 5;
+                    page = 0;
                     if (lib_load(a, 1) != 0) {
                         app_flash(a, "书库读取失败", a->err);
                     }
@@ -3167,7 +3066,6 @@ static void paint_toc(app *a, lr_book_session *bs, int current, int page,
     int row_h = toc_row_h(a);
     int top;
     int pages = (bs->toc->count + rows - 1) / rows;
-    int footer_base = a->scr.fb.h - a->cfg->margin_v - descent;
     char buf[80];
     int i;
 
@@ -3207,9 +3105,6 @@ static void paint_toc(app *a, lr_book_session *bs, int current, int page,
             lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, th->muted);
         }
     }
-
-    lr_draw_text(c, f, mh, footer_base, "点章节打开·左右翻页·点顶部返回");
-    lr_canvas_hline(c, mh, footer_base - ascent - 6, width, 1, th->muted);
 }
 
 /* Returns the chapter the user picked, or -1 to go back to the shelf. */
@@ -3728,9 +3623,10 @@ int lr_app_run(lr_config *cfg)
             a.nbooks = 0;
             shelf_loaded = 0;
             if (a.offline) {
-                /* The footer is also the "reconnect" button while offline:
-                 * one quick login attempt, and on failure go straight back to
-                 * the cached shelf instead of a long retry loop. */
+                /* The 刷新 button is also the "reconnect" button while
+                 * offline: one quick login attempt, and on failure go
+                 * straight back to the cached shelf instead of a long retry
+                 * loop. */
                 a.offline = 0;
                 if (connect_server(&a, 1) == 0) {
                     lr_log("app: back online");

@@ -91,8 +91,8 @@ typedef struct {
     int header_base;
     int body_top;
     int body_h;
+    int body_bottom;
     int sep_top;
-    int footer_base;
     int lines_per_page;
 
     int page;
@@ -108,7 +108,7 @@ typedef struct {
 
     rmode mode;
     int go_toc; /* menu "目录" asks the caller to show the TOC */
-    int go_shelf; /* menu back icon returns straight to the shelf */
+    int go_shelf; /* menu "关闭" returns straight to the shelf */
     char notice[512];
     long long notice_until;
     lr_bookmark *bms;
@@ -206,10 +206,11 @@ static void compute_metrics(rstate *st)
 
     st->header_base = st->cfg->margin_v + st->ascent;
     st->body_top = st->cfg->margin_v + st->line_h + gap;
-    st->footer_base = h - st->cfg->margin_v - st->descent;
+    st->body_bottom = h - st->cfg->margin_v;
     st->sep_top = st->body_top - gap / 2;
 
-    st->body_h = (st->footer_base - st->ascent - gap) - st->body_top;
+    /* No footer: the body runs all the way down to the bottom margin. */
+    st->body_h = st->body_bottom - st->body_top;
     if (st->body_h < st->line_h) {
         st->body_h = st->line_h;
     }
@@ -1127,15 +1128,6 @@ static void paint_page(rstate *st)
     } else {
         paint_text_lines(st, first, last, justify);
     }
-
-    /* Footer: just the gesture reminder; page and progress live at the top. */
-    {
-        int fy = st->footer_base - st->ascent - 6;
-
-        lr_canvas_hline(c, mh, fy, st->width, 1, th->muted);
-        lr_draw_fit(c, f, mh, st->footer_base, st->width,
-                    "点中菜单·点左/右翻页");
-    }
 }
 
 static void present(rstate *st, int full)
@@ -1227,11 +1219,11 @@ static void draw_back_arrow(lr_canvas *c, const irect *r, unsigned char ink)
 
 /* The menu has eight large buttons: a 2x4 grid in the middle of the page.
  * The button height shrinks on very large type so the panel always fits.
- * The panel header carries a back button that returns straight to the shelf. */
+ * The 关闭 button returns straight to the shelf. */
 enum { MENU_COUNT = 8 };
 
 static void menu_layout(rstate *st, irect *panel, irect items[MENU_COUNT],
-                        irect *back)
+                        irect *head)
 {
     int w = st->scr->fb.w;
     int h = st->scr->fb.h;
@@ -1273,10 +1265,12 @@ static void menu_layout(rstate *st, irect *panel, irect items[MENU_COUNT],
     panel->y = py;
     panel->w = panel_w;
     panel->h = panel_h;
-    back->x = px + pad;
-    back->y = py + pad;
-    back->w = head_h;
-    back->h = head_h;
+    if (head) {
+        head->x = px + pad;
+        head->y = py + pad;
+        head->w = panel_w - 2 * pad;
+        head->h = head_h;
+    }
     for (i = 0; i < MENU_COUNT; i++) {
         int col = i % cols;
         int row = i / cols;
@@ -1295,7 +1289,7 @@ static void paint_menu(rstate *st)
     lr_font *f = st->scr->font;
     irect panel;
     irect items[MENU_COUNT];
-    irect back;
+    irect head;
     static const char *const labels[MENU_COUNT] = {
         "目录", "添加书签", "书签列表", "笔记列表",
         "文本选择", "排版设置", "主题", "关闭"
@@ -1305,17 +1299,12 @@ static void paint_menu(rstate *st)
 
     paint_page(st);
     lr_canvas_set_ink(c, th->ink);
-    menu_layout(st, &panel, items, &back);
+    menu_layout(st, &panel, items, &head);
     /* A dark rim separates the panel from the page underneath. */
     lr_canvas_fill_rect(c, panel.x - 4, panel.y - 4, panel.w + 8,
                         panel.h + 8, th->muted);
     lr_canvas_fill_rect(c, panel.x, panel.y, panel.w, panel.h, th->panel);
-    lr_canvas_fill_rect(c, back.x, back.y, back.w, back.h, th->paper);
-    draw_frame(c, back.x, back.y, back.w, back.h, 2, th->muted);
-    draw_back_arrow(c, &back, th->ink);
-    lr_canvas_set_ink(c, th->ink);
-    lr_draw_text(c, f, back.x + back.w + 18, box_baseline(f, &back),
-                 "阅读菜单");
+    lr_draw_text(c, f, head.x, box_baseline(f, &head), "阅读菜单");
     for (i = 0; i < MENU_COUNT; i++) {
         const char *label = labels[i];
 
@@ -1354,7 +1343,6 @@ typedef struct {
     int row_top;
     int row_h;
     int label_x;
-    int hint_base;
 } settings_ui;
 
 static lr_font *ui_font_of(rstate *st)
@@ -1437,7 +1425,6 @@ static void settings_layout(rstate *st, settings_ui *u)
     int px = w - edge - bw;
     int vx = mx + bw + gap;
     int vw = px - gap - vx;
-    int rows_end;
     int i;
 
     memset(u, 0, sizeof(*u));
@@ -1475,11 +1462,6 @@ static void settings_layout(rstate *st, settings_ui *u)
         u->val[i].y = by;
         u->val[i].w = vw < 8 ? 8 : vw;
         u->val[i].h = bh;
-    }
-    rows_end = u->row_top + SETTINGS_ROWS * u->row_h;
-    u->hint_base = rows_end + 54;
-    if (u->hint_base > h - 210) {
-        u->hint_base = h - 210;
     }
     u->done.x = edge;
     u->done.w = w - 2 * edge;
@@ -1532,7 +1514,6 @@ static void paint_settings(rstate *st)
     int width = w - 2 * edge;
     unsigned char sep_v = lr_theme_shade(th, 18);
     unsigned char box_border = lr_theme_shade(th, 55);
-    unsigned char hint_ink = lr_theme_shade(th, 65);
     static const char *const labels[SETTINGS_ROWS] = {
         "字体", "字号", "行距", "左右边距", "上下边距", "对齐", "主题"
     };
@@ -1587,9 +1568,6 @@ static void paint_settings(rstate *st)
         }
     }
 
-    lr_canvas_set_ink(c, hint_ink);
-    lr_draw_fit_center(c, uf, edge + width / 2, u.hint_base, width,
-                       "点两侧按钮调整 · 点中间值切换 · 改动自动保存");
     lr_canvas_set_ink(c, th->ink);
     draw_box_label(c, uf, &u.done, "完成", th->panel, th->muted);
 }
@@ -1606,8 +1584,7 @@ static int bm_top(rstate *st)
 
 static int bm_rows(rstate *st)
 {
-    int bottom = st->footer_base - st->ascent - 6;
-    int n = (bottom - bm_top(st)) / bm_row_h(st);
+    int n = (st->body_bottom - bm_top(st)) / bm_row_h(st);
 
     if (n < 1) {
         n = 1;
@@ -1656,7 +1633,6 @@ static void paint_bookmarks(rstate *st)
     irect manage;
     irect hdr;
     char tbuf[96];
-    char fbuf[32];
     int i;
 
     if (pages < 1) {
@@ -1695,7 +1671,7 @@ static void paint_bookmarks(rstate *st)
     lr_canvas_hline(c, mh, st->sep_top, width, 1, th->muted);
 
     if (st->nbms <= 0) {
-        int cy = (top + st->footer_base - asc - 6) / 2;
+        int cy = (top + st->body_bottom) / 2;
         int cy2 = cy + st->line_h + st->line_h / 4;
 
         lr_draw_fit_center(c, f, st->scr->fb.w / 2, cy, width,
@@ -1763,17 +1739,6 @@ static void paint_bookmarks(rstate *st)
             lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, soft);
         }
     }
-
-    lr_canvas_hline(c, mh, st->footer_base - asc - 6, width, 1, th->muted);
-    snprintf(fbuf, sizeof(fbuf), "%d / %d", page + 1, pages);
-    lr_draw_text(c, f, mh, st->footer_base, fbuf);
-    lr_canvas_set_ink(c, shade_ink);
-    lr_draw_fit_right(c, f, right, st->footer_base,
-                      width - lr_measure(f, fbuf, 0, strlen(fbuf)) - 24,
-                      st->bm_manage
-                          ? "点行删除·左右翻页·长按返回"
-                          : "点书签跳转·左右翻页·长按返回");
-    lr_canvas_set_ink(c, th->ink);
 }
 
 static void set_notice(rstate *st, const char *msg, int ms)
@@ -3391,7 +3356,6 @@ static void paint_notes(rstate *st)
     irect manage;
     irect hdr;
     char tbuf[96];
-    char fbuf[32];
     int i;
 
     if (pages < 1) {
@@ -3430,7 +3394,7 @@ static void paint_notes(rstate *st)
     lr_canvas_hline(c, mh, st->sep_top, width, 1, th->muted);
 
     if (st->nnotes <= 0) {
-        int cy = (top + st->footer_base - asc - 6) / 2;
+        int cy = (top + st->body_bottom) / 2;
         int cy2 = cy + st->line_h + st->line_h / 4;
 
         lr_draw_fit_center(c, f, st->scr->fb.w / 2, cy, width,
@@ -3485,16 +3449,6 @@ static void paint_notes(rstate *st)
             lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, soft);
         }
     }
-
-    lr_canvas_hline(c, mh, st->footer_base - asc - 6, width, 1, th->muted);
-    snprintf(fbuf, sizeof(fbuf), "%d / %d", page + 1, pages);
-    lr_draw_text(c, f, mh, st->footer_base, fbuf);
-    lr_canvas_set_ink(c, shade_ink);
-    lr_draw_fit_right(c, f, right, st->footer_base,
-                      width - lr_measure(f, fbuf, 0, strlen(fbuf)) - 24,
-                      st->note_manage ? "点行删除·左右翻页·长按返回"
-                                      : "点笔记编辑·左右翻页·长按返回");
-    lr_canvas_set_ink(c, th->ink);
 }
 
 static void open_note_editor(rstate *st, int idx)
@@ -3875,16 +3829,9 @@ static void menu_tap(rstate *st, const lr_touch_ev *ev)
 {
     irect panel;
     irect items[MENU_COUNT];
-    irect back;
     int i;
 
-    menu_layout(st, &panel, items, &back);
-    if (rect_has(&back, ev->x, ev->y)) {
-        lr_log("reader: menu back -> shelf");
-        clear_notice(st);
-        st->go_shelf = 1;
-        return;
-    }
+    menu_layout(st, &panel, items, NULL);
     for (i = 0; i < MENU_COUNT; i++) {
         if (rect_has(&items[i], ev->x, ev->y)) {
             break;
@@ -3930,10 +3877,10 @@ static void menu_tap(rstate *st, const lr_touch_ev *ev)
     case 6: /* 主题：tap cycles to the next palette */
         change_style(st, STYLE_THEME_NEXT, 0);
         break;
-    case 7: /* 关闭 */
+    case 7: /* 关闭：回到书架 */
     default:
-        st->mode = RM_PAGE;
-        repaint_view(st, 1);
+        lr_log("reader: menu close -> shelf");
+        st->go_shelf = 1;
         break;
     }
 }
@@ -4206,7 +4153,7 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
         }
 
         /* A long press in an overlay closes it. On the page itself it is
-         * ignored: the menu's back icon returns to the shelf and its TOC
+         * ignored: the menu's 关闭 button returns to the shelf and its TOC
          * button opens the table of contents. */
         if (ev.kind == LR_GESTURE_LONG) {
             if (st.mode == RM_PAGE) {

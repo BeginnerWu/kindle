@@ -1,4 +1,4 @@
-lightreader 0.8.0 - reader header progress, menu back button, redesigned typography with font selection (KUAL)
+lightreader 0.8.1 - no footers anywhere, menu Close returns to the shelf (KUAL)
 =====================================================================================================================
 
 Target: Kindle Paperwhite 3 (KPW3, 7th gen), armel, firmware 5.16.2.1.1
@@ -14,12 +14,31 @@ the reader status bar and shelf folders; 0.5.0 added the reading menu, themes,
 typography and bookmarks; 0.4.1 fixed progress units/throttle; 0.3.0 connected
 the network path; 0.2.0 was the local text kernel.
 
+New in 0.8.1:
+- The reading menu's top-left back icon is gone. The "关闭" (Close) button now
+  returns straight to the shelf, just like the old back icon did (the "目录"
+  button still opens the table of contents). Leftover buttons that only close
+  the menu still close the overlay as before.
+- All screens lost their footer: reading page, bookmarks, notes, TOC, the
+  typography hint line, shelf list, cover wall, shelf management, shelf
+  folders, library, TOC and choice menus. Lists and the reading body now run
+  all the way down to the bottom margin, so more rows fit on screen. The
+  reading page and TOC footers are gone as well (the old gesture hint and the
+  TOC paging hint had no controls on them).
+- Shelf header now has three buttons: "书库" (library), "管理" (manage) and
+  "刷新" (refresh). "刷新" replaces the old footer tap: it reloads the shelf
+  and, while offline, makes one quick login attempt to reconnect and push
+  pending progress.
+- Library header is now "个人 / 公共 / 排序 / 返回". "排序" cycles the five
+  sort modes and replaces the old footer sort tap. Library search no longer
+  has a footer count line.
+- Choice menus show "page / total" in the header instead of the footer.
+
 New in 0.8.0:
 - The reader header shows the chapter title on the left and the page number
   with reading progress on the right: "page/total · 全书 N% · 本章 M%",
   shortening automatically to "page/total · 全书 N%" and then
-  "page/total · N%" when the type is large. The footer keeps only the gesture
-  hint ("点中菜单·点左/右翻页").
+  "page/total · N%" when the type is large. (0.8.1 removed the footer.)
 - Long press on the reading page no longer opens the TOC or navigates back
   (long presses still close overlays), and vertical swipes no longer change
   the font size. Typography lives only in the Typography panel now.
@@ -56,7 +75,8 @@ New in 0.7.0:
   the folder tree (enter / up / create / rename / delete, books: read / move /
   add-move-to-remove-from shelf / delete). Public walks libraries and their
   sub-folders, pages in more books when swiping left at the end, and cycles 5
-  sort modes from the footer. Search uses the in-screen keyboard. Library needs
+  sort modes from the footer (the header 排序 button since 0.8.1). Search uses
+  the in-screen keyboard. Library needs
   the network; offline it explains that and returns.
 - Shelf management (shelf header "管理"): tick books to move them to a shelf
   folder (or root), remove them from the shelf after confirmation, and manage
@@ -186,7 +206,7 @@ Fixed in 0.4.1 (found while verifying P1.1 on the device):
   next_save_in. Chapter changes and leaving the reader send "force":true
   (like the App on exit), so the final page always reaches the server.
 - Progress saved offline is marked pending and pushed with force once the
-  network is back (shelf footer reconnect, next online start, or opening the
+  network is back (shelf 刷新 button since 0.8.1, next online start, or opening the
   book again).
 - Tapping a book on the shelf now opens the saved chapter and percentage
   directly instead of stopping at the table of contents first. (Since 0.8.0
@@ -283,10 +303,10 @@ KUAL -> 轻阅读 -> "打开书架 / 阅读器"
   swipe left/right to turn pages; chapters advance at the end. Vertical swipes
   and long presses on the reading page do nothing.
   Tap the middle 20% of the page to open the 2x4 reading menu: TOC, Add
-  bookmark, Bookmarks, Notes, Text select, Typography, Theme, Close. Its
-  header has a back arrow that returns straight to the shelf. Tap outside the
-  menu or long press to close it. Tap TOC, then tap a chapter to jump; long
-  press or tap the TOC header to go back to the shelf.
+  bookmark, Bookmarks, Notes, Text select, Typography, Theme, Close. Tap
+  "关闭" to return straight to the shelf (0.8.1 removed the old header back
+  icon). Tap outside the menu or long press to close it. Tap TOC, then tap a
+  chapter to jump; long press or tap the TOC header to go back to the shelf.
   The Typography panel has a back arrow + title, seven rows (font, size, line
   height, left/right margin, top/bottom margin, alignment, theme) and a
   "完成" button; changes apply immediately and are saved to config.ini.
@@ -300,19 +320,21 @@ KUAL -> 轻阅读 -> "打开书架 / 阅读器"
   back); "Manage" deletes rows. Notes are cached in notes.json and read-only
   offline.
   The shelf header has "书库" (Personal / Public library with search, folder
-  create/rename/delete, book move / add / remove / delete, sorting and
-  auto-paging in the Public library) and "管理" (multi-select move, remove
-  from shelf, shelf folder manager, cover-wall / list toggle). Both are
-  described in detail at the top of this file.
+  create/rename/delete, book move / add / remove / delete, sorting via the
+  排序 button and auto-paging in the Public library), "管理" (multi-select
+  move, remove from shelf, shelf folder manager, cover-wall / list toggle)
+  and "刷新" (reload the shelf; also reconnects while offline). All of these
+  are described in detail at the top of this file. No screen has a footer
+  since 0.8.1.
   Without [server] credentials it falls back to drawing sample.txt.
 
   Offline: the shelf, TOCs, chapters, bookmarks and progress already fetched
   are kept in /mnt/us/lightreader/cache/. If login fails at startup but a
   cached shelf exists, the app starts offline instead: the shelf header and
   reader header say "离线", cached chapters open normally, and progress is kept
-  locally as pending until the next online session. Tap the shelf footer to
-  try reconnecting; pending progress is then pushed with force:true. A
-  chapter that was never cached can only be read once the network is back.
+  locally as pending until the next online session. Tap the shelf's "刷新"
+  button to try reconnecting; pending progress is then pushed with force:true.
+  A chapter that was never cached can only be read once the network is back.
   Note: the offline-cache retest on the device is deferred (Wi-Fi could not
   be toggled during the 0.5.0 round).
 
@@ -344,9 +366,9 @@ c) Page turns are fast, the page is fully replaced (no part of the previous
    page, the home screen or the store survives), and the image does not smear;
    every 8th turn flashes the whole screen (ghosting cleanup, not a bug).
 d) Taps near the left/right edge (or horizontal swipes) turn pages. Tap the
-   middle to open the menu; its header back arrow returns to the shelf. Tap
-   "目录" for the TOC, where a long press or a tap on the header returns to
-   the shelf.
+   middle to open the menu; tap "关闭" to return to the shelf (there is no
+   header back icon and no footer). Tap "目录" for the TOC, where a long press
+   or a tap on the header returns to the shelf.
 e) Open the menu -> 排版设置: changing the font row cycles the reading face
    and keeps the same paragraph; size/margins/line height/alignment/theme
    apply immediately and survive a restart (check config.ini [reader]).
