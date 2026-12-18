@@ -24,17 +24,20 @@
 
 ```
 Kindle (C11, armel, 无第三方库)
-  main ──┬─ app      书架 / 书库（个人+公共）/ 书架管理 / 目录 / 登录（共享 screen）
+  main ──┬─ app      书架 / 书库（个人+公共）/ 书架管理 / 目录 / 启动登录与账号回调（共享 screen）
          ├─ reader   阅读界面（分页 / 翻页 / 刷新策略 / 章节切换 / 进度 / 菜单 / 设置 / 书签 / 划线与笔记）
-         ├─ ime      屏内键盘 + 拼音候选（中/英、符号页）
+         ├─ quickpanel 顶部点按呼出的快速设置浮层（飞行模式 / Wi-Fi / 亮度 / 同步 / 设置 / 关于本机）
+         ├─ login    全屏登录页（首次启动、服务器/用户/密码修改、切换账号）
+         ├─ hw       Kindle 系统适配（lipc Wi-Fi/前光、wpa_cli 扫描连接、设备信息、存储用量）
+         ├─ ime      屏内键盘 + 拼音候选（中/英、符号页，含 . / : - _ 等 ASCII 符号）
          ├─ pinyin   拼音音节候选表（pinyin_data.c 由 tools/gen_pinyin.ps1 生成）
          ├─ theme    3 套 8bpp 主题纸色/墨色调色（简白/羊皮纸/夜间）
          ├─ text     断行与分页（中英混排、避头尾、图片独占页）
          ├─ font     stb_truetype 栅格化 + LRU 字形缓存（mmap 字体，不占内存）
          ├─ image    stb_image 解码（JPEG/PNG/GIF/BMP）→ 8bpp 灰度 + 面积平均缩放
-         ├─ ui       8bpp 灰度画布（字形混合、两端对齐、省略号截断）
+         ├─ ui       8bpp 灰度画布（字形混合、两端对齐、省略号截断、抗锯齿圆点）
          ├─ fb       /dev/fb0 + MXCFB ioctl（翻页 GC16_FAST + PARTIAL，全刷 GC16 + FULL）
-         ├─ touch    /dev/input/event1（cyttsp4_mt → 点击 / 滑动 / 长按）
+         ├─ touch    /dev/input/event1（cyttsp4_mt → 点击 / 滑动 / 长按）+ 全局手势过滤器
          ├─ screen   framebuffer + 字体 + 触摸，只开一次
          ├─ net      自写 HTTP/1.1（IPv4/IPv6、Content-Length、chunked）
          ├─ json     严格 JSON 解析（含 \uXXXX / 代理对）
@@ -48,10 +51,11 @@ Kindle (C11, armel, 无第三方库)
 - 书签：`GET/POST /api/books/{id}/bookmarks`、`DELETE /api/bookmarks/{id}`，并在本地缓存最近列表
 - 书库：个人 `GET /api/books/personal`、文件夹 `GET/POST/PUT/DELETE /api/books/folders*`、移动/批量删除；公共 `GET /api/books/public/libraries` 与 `GET /api/books/public`；书架批量加入/移动/移出
 - 笔记：`GET /api/notes/{bookId}`、`POST /api/notes`、`PUT/DELETE /api/notes/{id}`，整本笔记缓存到 `cache/books/<id>/notes.json`
-- 输入：屏内键盘 + 拼音候选（`src/ime.c`），用于书库搜索、新建/重命名文件夹、写笔记
+- 输入：屏内键盘 + 拼音候选（`src/ime.c`），用于登录/切换账号、服务器设置、Wi-Fi 密码、书库搜索、新建/重命名文件夹、写笔记
 - PDF：`GET /api/books/{id}/pdf_stream`（支持 Range）→ MuPDF
 - 进度：`GET/POST /api/books/{id}/progress`，字段与 App 完全一致
-- 登录：MVP 用 USB 编辑 `config.ini`，不在墨水屏上做键盘
+- 登录：v0.8.3 起首次启动显示全屏登录页（服务器地址 / 用户名 / 密码），登录成功后保存到 `config.ini`，再次启动自动登录不弹登录页；设置 → 用户管理可「切换账号」
+- 快速设置：任意界面点顶部 48px 区域弹出深色面板，可切换飞行模式（唯一无线开关）、查看/连接 Wi-Fi、调节亮度、同步、进入设置（服务器设置 / 用户管理 / 关于本机：设备信息与存储用量）
 
 ## 仓库结构
 
@@ -63,21 +67,24 @@ src/reader.c                        阅读界面：排版、翻页、刷新策�
 src/ime.c, src/ime.h                屏内键盘 + 拼音候选（中/英、符号页）
 src/pinyin_data.c, src/pinyin.h     拼音音节候选表（401 音节）
 tools/gen_pinyin.ps1                从频率表 + pinyin-data 生成 pinyin_data.c
+src/quickpanel.c, src/quickpanel.h  快速设置浮层 + 设置/服务器/用户/关于本机子页
+src/login.c, src/login.h            全屏登录页与切换账号登录（保存 [server]）
+src/hw.c, src/hw.h                  Kindle 系统适配：Wi-Fi/飞行模式、亮度、设备信息、存储用量
 src/theme.c                         阅读主题：8bpp 灰度纸色/墨色/面板/分隔线
 src/text.c                          断行与分页（不依赖字体，可单测）
 src/font.c                          stb_truetype 封装、字形缓存、字体发现
-src/ui.c                            画布与文字绘制
+src/ui.c                            画布与文字绘制（含抗锯齿圆点）
 src/fb.c                            framebuffer 与 e-ink 波形
-src/touch.c                         evdev 触摸 → 手势
+src/touch.c                         evdev 触摸 → 手势 + 全局手势过滤器（顶部快速设置）
 src/screen.c                        framebuffer + 字体 + 触摸，全局只开一次
-src/app.c                           书架 / 书库 / 书架管理 / 目录界面与登录流程
+src/app.c                           书架 / 书库 / 书架管理 / 目录界面与启动登录/账号回调
 src/net.c                           自写 HTTP/1.1 客户端（http only）
 src/json.c                          小型 JSON 解析与转义
 src/api.c                           登录 / 书架 / 目录 SSE / 章节 / 进度
 src/cache.c                         离线缓存：章节 / 目录 / 书架 / 进度的落盘与读取
 src/html.c                          章节 HTML 子集 → 段落文本
 src/probe.c                         P0 探针（保留，用于换机/换固件）
-src/config.c                        config.ini 读取与单行写回（字号）
+src/config.c                        config.ini 读取与按 section 写回（[server] 账号 / [reader] 排版）
 src/stb_truetype.h                  单个头文件的 TrueType 实现（public domain）
 tests/text_test.c                   断行回归测试（host 上跑，无需字体）
 tests/font_test.c                   内置字体真的能栅格化中文（host 上跑）
@@ -103,9 +110,10 @@ docs/apk-analysis.md                APK / HarmonyOS 工程拆解、功能与 API
 docs/design.md                      备选方案（KOReader），仅作对照
 ```
 
-## 当前进度（P1.0–P1.2 已实现；P2 全部功能 v0.8.0 已实现；v0.6.1 翻页修复）
+## 当前进度（P1.0–P1.2 已实现；P2 全部功能已实现；最新 v0.8.3）
 
-> 离线缓存（P1.2）已实现但真机验收暂缓：目前无法在 Kindle 上关闭/打开 Wi-Fi，等功能完善后再测。
+> 离线缓存（P1.2）已实现但真机验收暂缓：v0.8.2 已加入快速设置里的飞行模式/Wi-Fi 控制与亮度调节
+> （`lipc` + `wpa_cli`），仍需在 KPW3 真机上验证后再关闭对应复验项。
 
 P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_length=1088 / mxc_epdc_fb`，
 触摸 `event1 = cyttsp4_mt`，坐标范围与屏幕一致（不需要坐标变换）。
@@ -151,7 +159,7 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
       提示后自动恢复当前页。写坏的 JSON 或残留 `.tmp` 不会被当成数据
 - [ ] 上机复验 P1.2：联网读几章后开飞行模式重启，仍能从书架进书、进已读章节、翻页；
       未缓存章节给出「离线，本章尚未缓存」并停在原页；恢复网络后点书架右上「刷新」重新联网，
-      手机端能看到离线期间读到的最新进度（暂缓：当前无法切换 Wi-Fi）
+      手机端能看到离线期间读到的最新进度（v0.8.2 已提供快速设置里的飞行模式/Wi-Fi 开关，待真机复验）
 - [x] **P2 v0.5.0 阅读菜单**（v0.7.0 扩为 2×4，v0.8.1 去返回图标）：阅读页点中间 20% 区域打开/关闭菜单
       （目录、添加书签、书签列表、笔记列表、文本选择、排版设置、主题、关闭；「关闭」直接回书架）；
       点菜单外区域关闭，长按关闭菜单/返回
@@ -211,6 +219,15 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
       字体（含 `lightreader/fonts`、`/mnt/us/fonts`、系统字体与当前字体，最多 32 个，常见字体内置短名如
       「文泉驿微米黑」）；设置页固定 36px UI 字体独立于阅读字号，切换字体后重开阅读字体与 UI 字体、
       立即重排并写回 `config.ini` 的 `font` 键
+- [x] **v0.8.2 快速设置与系统设置**（2026-12-18）：行尾「选项」改三个黑色小圆点（抗锯齿、点击区不变）；
+      任意界面点顶部 48px 弹出 Kindle 风格深色快速设置面板（保存/恢复底层画布）：飞行模式为唯一无线开关、
+      Wi-Fi 列表（扫描/信号格/加密锁/IME 输密码/刷新）、亮度滑条与 ±（lipc/sysfs 前光）、同步、
+      设置页（服务器设置 / 用户管理 / 关于本机）；关于本机显示设备名称/型号/固件/脱敏序列号与
+      存储用量进度条（已用/总量/可用/缓存/其他）；`config.ini [server]` 三键写回保留注释与其他 section
+- [x] **v0.8.3 登录页与切换账号**（2026-12-18）：首次启动或缺登录信息弹出全屏登录页（服务器地址/
+      用户名/密码，屏内键盘）；登录成功保存 `[server]` 三键并直接用 token 进入书架；再次启动自动登录
+      不再弹登录页；快速设置 → 设置 → 用户管理显示当前账号，点「切换账号」弹出带「返回」的登录页，
+      取消保留原账号、成功后保存新账号并重新连接；登录页不显示底部保存提示文案
 
 ## 怎么开始
 
@@ -223,9 +240,11 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
    把 `dist\extensions\` 拷进 Kindle 根目录（覆盖旧版本即可），详见 [docs/install.md](docs/install.md)。
    已有 `config.ini` 不会被覆盖：把 `[reader]` 的 `font_size` 改成 40（其余保持原样），
    或者进阅读器 → 菜单 → 排版设置里调好，程序会自己写回那一行。
-2. 在 `/mnt/us/lightreader/config.ini` 里填好 `[server]` 的 `url`/`username`/`password`
-   （`url` 形如 `http://192.168.32.10:58082`，暂不支持 `https`）。然后在 Kindle 上依次运行
-   KUAL 里的「接口自检（显示日志）」和「打开书架 / 阅读器」：
+2. 首次启动时若 `/mnt/us/lightreader/config.ini` 缺少 `[server]` 登录信息，会直接显示登录页，
+   用屏内键盘输入服务器地址（`url` 形如 `http://192.168.32.10:58082`，也可只填 `host:port`）、
+   用户名和密码，登录成功后自动保存到 `config.ini`；之后启动不再弹登录页。也可以继续用 USB 预填
+   `[server]`（暂不支持 `https`）。在 Kindle 上依次运行 KUAL 里的「接口自检（显示日志）」和
+   「打开书架 / 阅读器」：
    - 自检会把服务器、登录、书架、目录、章节的结果写进
      **`/mnt/us/lightreader/logs/app.log`** 并显示在屏幕上（`eips` 只能显示 ASCII，
      中文标题会丢，但 id/百分比/错误码都在）；
@@ -237,6 +256,7 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
    排版设置：顶部返回箭头 + 标题，7 行 字体 / 字号 / 行距 / 左右边距 / 上下边距 / 对齐 / 主题，每行 `<`/`>` 或 `-`/`+` 即时生效并写回 `config.ini`；底部 `完成` 返回（顶栏返回箭头或长按也可返回）；字体行循环选择已发现的中文字体。
    书签页：`添加` 记录当前页；点书签跳转；左右滑翻页；`管理` 后点行内 `删除`；长按返回阅读页。
    文本选择：点字选起点，再点另一字扩展（点选区内重选）；`高亮/下划线/波浪线` 立即保存，`写笔记` 打开屏内键盘；`取消` 或长按退出。
+   快速设置：任意界面点顶部 48px 区域弹出/收起深色面板；可切换飞行模式、进入 Wi-Fi 列表连接网络、调亮度、同步，以及进入设置 → 服务器设置 / 用户管理（当前账号 + 切换账号）/ 关于本机。
    笔记列表：`选文字` 进入选择模式，点笔记进编辑页（改样式/编辑笔记/删除/返回），`管理` 后点行删除；左右滑翻页，长按返回。
    目录页：点章节进入；左右滑翻页；点顶部或长按回书架。
    屏内键盘：上方文本框 6 行可见，候选条 9 个/页（`<`/`>` 翻页），4 行键盘；`中/英` 切换、`符号` 页、`空格`（有拼音候选时选第一个）、`退格`、`清空`、`取消`、`确定`；长按取消。
@@ -259,7 +279,7 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
 | P1.0 | 本地文本：字体、断行、分页、翻页、刷新 | ✅ 真机三轮（40px 观感待确认） |
 | P1.1 | 登录、书架、目录、章节 HTML、进度与直达进度页 | 🟡 v0.4.1 修复待复验 |
 | P1.2 | 章节/目录/书架/进度缓存、离线阅读 | 🟡 已实现，待真机复验（暂缓） |
-| P2 | 书库/搜索、封面图片、主题排版、书签、文件夹管理、书架管理、划线与笔记、屏内键盘、字体选择 | ✅ v0.8.1 实现，待真机验收 |
+| P2 | 书库/搜索、封面图片、主题排版、书签、文件夹管理、书架管理、划线与笔记、屏内键盘、字体选择、快速设置/系统设置、登录与切换账号 | ✅ v0.8.3 实现，待真机验收 |
 | P3 | PDF（MuPDF）、下载管理 | 3–4 周（笔记/划线已提前到 v0.7.0） |
 | P4 | 开机直达（可选，含恢复脚本） | 1 周 |
 
