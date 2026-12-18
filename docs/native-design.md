@@ -1,6 +1,6 @@
 # 轻阅读 Kindle 原生版 · 技术设计
 
-版本：v0.8.1（2026-12-18）
+版本：v0.8.3（2026-12-18）
 路线：**从零写原生阅读器（C/C++）**
 设备假设：**Kindle Paperwhite 3（KPW3，第 7 代，2015）**，固件 **5.16.2.1.1**
 服务端：**不能改**，只适配现有 HTTP API
@@ -9,7 +9,7 @@
 
 ---
 
-## 0. 实现状态与偏差（2026-12-16 更新）
+## 0. 实现状态与偏差（2026-12-18 更新）
 
 P0 已在真机（KPW3 / 5.16.2.1.1）验证通过：framebuffer 为 `1072x1448, 8bpp, line_length=1088, mxc_epdc_fb`，
 触摸为 `/dev/input/event1`（`cyttsp4_mt`，坐标范围与屏幕一致，无需变换）。
@@ -223,6 +223,62 @@ v0.8.1（2026-12-18 菜单关闭与取消页脚）：
   `library_screen` 点「排序」循环 5 种排序并重载，删除页脚点击排序；离线书库提示改为
   「点书架刷新重新联网」；其余页脚只承载提示文案，无功能迁移。
 
+v0.8.2（2026-12-18 快速设置浮层、系统设置与行尾三点）：
+- 行尾「选项」按钮改为三个黑色小圆点：`app_draw_more_dots()` 居中画在原来的命中矩形内
+  （点击区域不变），仍用于书架文件夹列表与书库列表；半径 `line_h / 16`（默认 40 字号下 4px）、
+  间距 `radius * 4`；`ui.c` 新增带 4×4 子像素覆盖混合的 `lr_canvas_fill_circle()`，避免小圆点锯齿。
+- 快速设置浮层 `src/quickpanel.c` + `src/quickpanel.h`：任意界面点顶部 48px 区域弹出，
+  用已确认的深色 Kindle 风格面板（圆角底部、卡片、开关、图标均由 8bpp 画布图元绘制）；
+  打开时保存底层画布并压暗 50%，关闭时（`收起`、面板外、顶部区域、长按）直接恢复原画布并全刷，
+  底层页面无需重绘。状态机 `QP_MAIN / QP_WIFI / QP_SETTINGS / QP_SERVER / QP_USER / QP_ABOUT`：
+  - 飞行模式是唯一无线总开关；Wi-Fi 卡片无开关，只显示状态并进入网络列表；列表显示信号格、
+    加密锁、当前连接，开放网络直接连接，加密网络用 IME 输入密码，底部「刷新列表」重扫；
+  - 亮度卡片 `-` / `+` 每次 ±1，滑条可点按或拖动（支持左右滑动事件），写回硬件背光；
+  - 「同步」重新登录并调用 `sync_pending_progress()`，页脚显示结果；
+  - 「设置」进入设置页：服务器设置（编辑 `[server] url` → `lr_config_save_server()` → 重连）、
+    用户管理（v0.8.3 改为当前账号 + 「切换账号」弹登录页）、关于本机（设备信息 + 存储用量）。
+- 触摸全局过滤：`touch.h/touch.c` 新增 `lr_touch_filter_fn`、`lr_touch_set_filter()` 和
+  `lr_touch_wait_raw()`；原 `lr_touch_wait()` 先交给过滤器，过滤器返回 1 表示事件已消费并继续等
+  下一个手势；浮层内部用 raw 等待避免递归。`lr_quickpanel_init()` 在 `lr_app_run()`（登录成功/网络
+  初始化后）与本地阅读 `lr_reader_run()` 安装过滤器；`lr_quick_hooks` 提供 `sync`、`apply_account`、
+  `stopped` 回调，`stopped` 让 SIGTERM 也能关闭已打开的浮层；IME 等模态输入期间用 `busy` 暂停拦截。
+- 硬件适配 `src/hw.c` + `src/hw.h`（只依赖 libc，不链接新库）：
+  - Wi-Fi：`lipc-get-prop/set-prop com.lab126.wifid enable` 开关无线；`wpa_cli -i wlan0
+    status/scan/scan_results/add_network/set_network/select_network/save_config` 读取当前连接、
+    扫描并按信号强度（dBm→1..4 格）去重排序、连接开放/WPA 网络；SSID/密码经 shell 单引号转义；
+  - 背光：优先 `lipc-get-prop/set-prop com.lab126.powerd flIntensity`（上限读 `flMaxIntensity`，
+    缺省 24），不可用时回退 `/sys/class/backlight/max77696-bl/brightness`（按 `max_brightness` 换算）；
+  - 设备信息：设备名 `lipc com.lab126.system deviceName`、型号 `/proc/device-tree/model`、
+    固件 `/etc/version.txt`、序列号 `/proc/usid`（中间脱敏为 `XXXX XXXX **** XXXX`）并各有 lipc 回退；
+  - 存储：`statvfs(lr_data_dir())` 计算总量/已用/可用，递归统计 `cache/` 作为轻阅读缓存，
+    其余记为其他数据（含系统占用）；关于本机以进度条 + `GB/MB` 文本显示。
+- 配置写回 `config.c/h`：原 `save_reader_keys()` 泛化为 `save_section_keys(path, section, ...)`，
+  新增 `lr_config_save_server()` 只改写 `[server]` 的 `url/username/password`，保留注释、其他 section
+  与键，仍走 `.tmp` + `rename` 原子替换（`config_test` 继续通过）。
+- IME 符号页（`k_symbols3`）为输入 URL/账号密码补充 ASCII `. / : - _`（保留 `@ #` 与中文标点行）。
+- 模拟器：`sim/stubs_hw.c` 提供可复现 Wi-Fi/背光/设备/存储桩（`SIM_WIFI`、`SIM_BLACKLIGHT`、
+  `SIM_WIFI_SSID`、`SIM_DEVICE_*`、`SIM_SERIAL`）；`sim/run.py` 在启动前加载复用数据目录里的
+  `config.ini` 以验证登录信息持久化；新增 `quickpanel*`、`login*` 场景；`sim/build.sh` 编译真实
+  `quickpanel.c/login.c` 并链接 `stubs_hw.c`。
+
+v0.8.3（2026-12-18 登录页、保存登录信息与切换账号）：
+- 新增 `src/login.c` + `src/login.h`：`lr_login_show(scr, cfg, config_path, heading, allow_cancel,
+  token_out, token_cap, stopped)` 全屏登录页，字段为服务器地址 / 用户名 / 密码，点字段调 `lr_ime_edit()`
+  编辑，密码框只显示 `*`；点「登录」先校验三项非空、拒绝 `https://`、给不带 scheme 的地址自动补
+  `http://`，再 `lr_net_init()` + `lr_api_login()`；成功后把三键写回 `*cfg` 与 `config.ini`（
+  `lr_config_save_server()`），并把 token 交给调用方。`allow_cancel` 时显示「返回」按钮（长按也可取消）。
+  页面底部不显示保存提示文字。返回 1=登录成功、0=取消、-1=收到退出信号。
+- 启动流程 `lr_app_run()`：`config.ini` 缺 `url/username/password` 时显示登录页（不再提示
+  「请先填写 config.ini」退出）；已保存的服务器地址解析失败也进登录页让用户修正；登录成功后用返回的
+  token 初始化 `a.net` 并设置 `skip_login_once`，`connect_server()` 首次直接跳过重复登录；使用保存的
+  完整账号时**不弹登录页**，仍按原逻辑自动登录（失败有缓存进离线书架、无缓存走登录失败提示）。
+- 用户管理页（`quickpanel.c`）：显示当前账号卡片（用户名 + `已登录 · 服务器`）和「切换账号」按钮；
+  点击后 `lr_login_show(..., "切换账号", allow_cancel=1, ...)` 弹出登录页（预填当前服务器、清空
+  用户名/密码，`busy=1` 暂停触摸过滤），取消保留原账号并提示「已取消切换账号」，成功后复制新配置、
+  调 `apply_account` 重新连接并提示「已切换账号 · 用户名」。IME 与服务器设置仍可继续使用。
+- 版本号 `LR_APP_VERSION` 同步升到 `0.8.3`；登录页/切换账号/自动登录/配置写回由模拟器场景
+  `login`、`login_reopen`、`login_switch` 覆盖。
+
 HTTP 是自写的 socket 客户端（`src/net.c`），只支持 `http://`：Kindle 固件里没有可链接的
 TLS 库，`https://` 会在日志与屏幕上明确报错，等 P2 再考虑移植 mbedTLS。
 
@@ -433,6 +489,13 @@ kindle-native/
     └── install.sh
 ```
 
+实际仓库（v0.8.3）采用扁平 `src/`，无 platform/gfx/doc/net/store/ui 子目录：`app.c`（书架/书库/
+状态机与系统浮层回调）、`reader.c`（阅读/菜单/排版/书签/笔记/选择）、`quickpanel.c`（快速设置与
+设置/关于本机）、`login.c`（登录页）、`hw.c`（Wi-Fi/背光/设备/存储）、`screen.c`、`ime.c`、
+`touch.c`（手势与全局触摸过滤）、`ui.c`（8bpp 画布与圆点等图元）、`fb.c`、`font.c`、`text.c`、
+`theme.c`、`config.c`、`cache.c`、`image.c`、`html.c`、`net.c`、`api.c`、`json.c`、`probe.c`、
+`util.c`、`pinyin_data.c`；模拟器与场景在 `sim/`，不属于设备安装包。
+
 ### 4.2 核心数据结构
 
 ```c
@@ -596,7 +659,9 @@ typedef struct {
   - 长按：覆盖层内关闭/返回；阅读页不处理（v0.8.0 起取消长按目录）；目录页长按回书架；书架长按退出
   - 阅读菜单「关闭」：直接回书架（v0.8.1 起删除顶部返回图标；「目录」进目录页）
   - 书架右上「刷新」：刷新书架，离线时兼重新联网；书库右上「排序」：循环排序（v0.8.1 起替代页脚点击）
-  - 所有界面不显示页脚；从顶部下滑：目录（P1；届时只认屏幕最上方一条，避免和调字号冲突）
+  - 任意界面点顶部 48px 区域：打开快速设置浮层（v0.8.2；阅读页/菜单/设置/IME 等界面均生效，
+    由 `touch.c` 的全局过滤器在事件分发给原页面之前拦截；浮层打开期间用 raw 读取自己的触摸事件）
+  - 所有界面不显示页脚（v0.8.1 起；快速设置浮层内部仍保留一行结果/操作提示）
 - 触摸坐标需要按 framebuffer rotation 变换；用 FBInk 的 state 或实测校准。
 - 按键：`KEY_POWER` 用于熄屏/唤醒（由系统处理）；`KEY_HOME`（如有）返回首页。
 
@@ -677,7 +742,7 @@ settings(key TEXT PRIMARY KEY, value TEXT);
 
 ### 4.10 配置与登录
 
-MVP 不做屏幕键盘。首次使用通过 USB 编辑 `config.ini`：
+配置文件仍是 `/mnt/us/lightreader/config.ini`，但 v0.8.3 起首次无需 USB 手改：
 
 ```ini
 [server]
@@ -691,17 +756,24 @@ font_size = 40
 line_height = 1.65
 margin_h = 56
 margin_v = 52
-theme = e_ink
+theme = light
 ```
 
-启动流程：
+启动流程（实际实现）：
 
-1. 读配置；缺省则显示“请通过 USB 配置服务器”，并给出路径。
-2. `POST /api/auth/login`；成功后 token 存 SQLite。
-3. 拉书架；进入首页。
-4. 后续启动用 token 校验；失败再登录。
-
-P2 可选：屏幕键盘（QWERTY + 拼音？）或二维码配对（Kindle 无摄像头，不可行）。更现实的是“手机端生成配置二维码 → Kindle 浏览器打开配对页”？但浏览器路径不可靠。配置文件是最稳的。
+1. `main.c` 初始化数据目录并 `lr_config_load()`；缺少 `url/username/password` 任一为空时
+   `lr_app_run()` 显示全屏登录页（`src/login.c`），不再要求 USB 预填。
+2. 登录页用屏内键盘编辑三项；提交时校验 URL（可省略 `http://` 自动补全，拒绝 `https://`）、
+   调用 `POST /api/auth/login`；成功后把 `[server]` 三键原子写回 `config.ini`
+   （`lr_config_save_server()`），并把 token 放在内存 `lr_net.token` 中（**不落盘 token**）。
+3. 首次登录的 token 由 `lr_net_init()` 带入并跳过 `connect_server()` 首次重复登录；之后拉书架进入首页。
+4. 再次启动时若 `config.ini` 已有完整登录信息，直接自动登录，不弹登录页；登录失败有缓存则进离线书架
+   （标题标「离线」），无缓存走「登录失败」提示/重试。token 过期时按既有 401 重登逻辑重新调用登录接口。
+5. 快速设置 → 设置 → 服务器设置可改 `[server] url` 并重连；用户管理 →「切换账号」弹出同一个登录页
+   （带「返回」，取消保留原账号），成功后保存新 `[server]` 三键并重新连接。
+6. 模拟器场景：`sim/scenarios/login.txt`（首次启动登录并保存）、`login_reopen.txt`（复用数据目录
+   验证自动登录）、`login_switch.txt`（切换账号/取消/成功）。登录页底部不显示任何“保存到 config.ini”
+   提示文案。
 
 ### 4.11 PDF
 
@@ -724,7 +796,16 @@ P2 可选：屏幕键盘（QWERTY + 拼音？）或二维码配对（Kindle 无�
 - 空闲休眠：MVP 不做主动休眠；依赖系统电源键。唤醒后收到输入事件，重绘当前页。
 - 电量：`lipc-get-prop com.lab126.powerd status` 或 `/sys/class/power_supply/...`。
 - 时间：`time()` + 本地时区。
-- Wi-Fi：由系统管理；同步前检查 `lipc-get-prop com.lab126.wifid enable`。
+- Wi-Fi：v0.8.2 起系统集成模块 `src/hw.c` 直接控制：`lipc-get-prop/set-prop com.lab126.wifid enable`
+  作为飞行模式/无线唯一开关；`wpa_cli -i wlan0` 负责当前连接查询、扫描（dBm→1..4 格）、
+  加密网络密码连接与 `save_config`；同步/重连前仍会检查无线状态。
+- 前光：`lipc com.lab126.powerd flIntensity`（`flMaxIntensity` 取上限，缺省 24）读取/设置，
+  无 lipc 时回退 `/sys/class/backlight/max77696-bl/brightness` 并按 `max_brightness` 换算。
+- 系统/存储信息：设备名、型号（`/proc/device-tree/model`）、固件（`/etc/version.txt`）、
+  序列号（`/proc/usid` 脱敏）及 `statvfs(lr_data_dir())` 总/用/余量与 `cache/` 递归大小，
+  供「关于本机」页显示。
+- 顶层入口：`lr_quickpanel_init()` 在应用与本地阅读器启动时给触摸设备安装过滤器；浮层打开时
+  保存/恢复底层画布并压暗背景，模态输入（IME/登录页）期间暂停过滤，退出信号通过 `stopped` 回调打断等待。
 - 不要停止 `cvm`/`framework`：MVP 与原生系统共存，风险最低。
 - “开机直达”：P4 可选，用 upstart 任务或替换启动脚本；必须提供恢复方法。
 
@@ -881,19 +962,24 @@ result: ok
 
 ### 5.4 视觉规范
 
-- 只使用黑白灰；1px 边框；无圆角/阴影/动画。
-- 正文默认：字号 32、行高 1.65、左右 56、上下 52、两端对齐（一行约 30 字）。
-- 主题：墨白、米黄、羊皮纸、护眼绿、夜间（5 套足够）。
-- 图标：24×24 线性，2px 描边。
-- 点击区 ≥ 48px。
+- 只使用黑白灰；主界面 1px 边框、无阴影/动画；快速设置浮层是例外：深色面板（Paper 26 左右）
+  带 28px 底部圆角、圆角卡片/开关/矢量图标，仍为 8bpp 灰度。
+- 正文默认：字号 40、行高 1.65、左右 56、上下 52、两端对齐（一行约 24 字）。
+- 主题：简白 `light`、羊皮纸 `sepia`、夜间 `dark` 三套（`theme.c`）。
+- 图标：面板内约 64×64 几何图标（飞机/ Wi-Fi 弧线/齿轮/同步双箭头/服务器/用户/信息），2–5px 描边。
+- 点击区 ≥ 48px，顶部快速设置热区 48px。
 
 ### 5.5 关键界面状态
 
-- 首次启动：配置引导（显示 `config.ini` 路径与示例）。
-- 登录失败：错误码 + “重试” + “查看日志”。
-- 书架为空：一句话 + “刷新”。
-- 章节加载：静态文字 + 细进度条（不用旋转动画）。
-- 网络失败：已缓存章节可继续读；顶部提示“离线”。
+- 首次启动：全屏登录页（服务器地址 / 用户名 / 密码 + 登录按钮；缺省登录信息时弹出，
+  登录成功写入 `config.ini`，再次启动自动登录不再弹出；不显示底部保存提示）。
+- 登录失败：登录页原地显示「登录失败：…」或「服务器地址无效」，可重试或修改输入。
+- 切换账号：用户管理 →「切换账号」弹出带「返回」的登录页；取消不改原账号。
+- 快速设置：深色下拉浮层（飞行模式 / Wi-Fi / 设置 / 同步 / 亮度 / 设置子页 / 关于本机），
+  关闭后恢复原界面；行尾更多操作显示三个黑色小圆点。
+- 书架为空：一句话 + 长按退出；书库为空显示空列表。
+- 章节加载：静态文字（无旋转动画）。
+- 网络失败：已缓存章节可继续读；标题/页眉标「离线」。
 
 ---
 
