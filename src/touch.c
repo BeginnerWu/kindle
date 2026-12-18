@@ -91,7 +91,7 @@ static void end_press(lr_touch *t, lr_touch_ev *ev)
     }
 }
 
-int lr_touch_wait(lr_touch *t, int timeout_ms, lr_touch_ev *ev)
+int lr_touch_wait_raw(lr_touch *t, int timeout_ms, lr_touch_ev *ev)
 {
     struct pollfd pfd;
     long long deadline = now_ms() + timeout_ms;
@@ -171,5 +171,37 @@ int lr_touch_wait(lr_touch *t, int timeout_ms, lr_touch_ev *ev)
                 }
             }
         }
+    }
+}
+
+void lr_touch_set_filter(lr_touch *t, lr_touch_filter_fn fn, void *ctx)
+{
+    if (!t) {
+        return;
+    }
+    t->filter = fn;
+    t->filter_ctx = ctx;
+}
+
+int lr_touch_wait(lr_touch *t, int timeout_ms, lr_touch_ev *ev)
+{
+    long long deadline = now_ms() + timeout_ms;
+
+    for (;;) {
+        int left = timeout_ms <= 0 ? timeout_ms
+                                   : (int)(deadline - now_ms());
+        int got;
+
+        if (timeout_ms > 0 && left <= 0) {
+            return 0;
+        }
+        got = lr_touch_wait_raw(t, left, ev);
+        if (got <= 0) {
+            return got;
+        }
+        if (t->filter && t->filter(t->filter_ctx, ev)) {
+            continue;
+        }
+        return 1;
     }
 }

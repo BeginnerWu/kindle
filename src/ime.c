@@ -110,8 +110,8 @@ static const ime_key k_punct[] = {
     {"）", 10, IMEK_CHAR}
 };
 static const ime_key k_symbols3[] = {
-    {"abc", 15, IMEK_SYM}, {"《", 10, IMEK_CHAR}, {"》", 10, IMEK_CHAR},
-    {"—", 10, IMEK_CHAR}, {"…", 10, IMEK_CHAR}, {"·", 10, IMEK_CHAR},
+    {"abc", 15, IMEK_SYM}, {".", 10, IMEK_CHAR}, {"/", 10, IMEK_CHAR},
+    {":", 10, IMEK_CHAR}, {"-", 10, IMEK_CHAR}, {"_", 10, IMEK_CHAR},
     {"@", 10, IMEK_CHAR}, {"#", 10, IMEK_CHAR}, {"退格", 15, IMEK_BACK}
 };
 static const ime_key k_bottom[] = {

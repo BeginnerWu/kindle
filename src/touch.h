@@ -29,6 +29,8 @@ typedef struct {
     int duration_ms;
 } lr_touch_ev;
 
+typedef int (*lr_touch_filter_fn)(void *ctx, lr_touch_ev *ev);
+
 typedef struct {
     int fd;
     int cur_x;
@@ -40,10 +42,19 @@ typedef struct {
     long long start_ms;
     int pending_begin;
     int pending_release;
+    lr_touch_filter_fn filter;
+    void *filter_ctx;
 } lr_touch;
 
 int lr_touch_open(lr_touch *t, const char *path);
 void lr_touch_close(lr_touch *t);
+
+/* Optional global gesture filter (used by the quick-settings overlay): it
+ * sees every complete gesture first and returns 1 to consume it. */
+void lr_touch_set_filter(lr_touch *t, lr_touch_filter_fn fn, void *ctx);
+
+/* Raw wait without running the filter; overlay loops use this directly. */
+int lr_touch_wait_raw(lr_touch *t, int timeout_ms, lr_touch_ev *ev);
 
 /* Blocks until a complete gesture or timeout_ms elapses.
  * Returns 1 when ev was filled, 0 on timeout, -1 on a read error. */

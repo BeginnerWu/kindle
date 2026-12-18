@@ -51,4 +51,8 @@ int lr_config_save_font_size(const char *path, int px);
  * section untouched. Missing keys are inserted under [reader]. */
 int lr_config_save_reader(const char *path, const lr_config *c);
 
+/* Rewrites url / username / password under [server], keeping every other
+ * key, comment and section intact. */
+int lr_config_save_server(const char *path, const lr_config *c);
+
 #endif /* LR_CONFIG_H */

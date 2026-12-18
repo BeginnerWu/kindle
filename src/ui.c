@@ -55,6 +55,50 @@ void lr_canvas_hline(lr_canvas *c, int x, int y, int w, int thickness,
     lr_canvas_fill_rect(c, x, y, w, thickness, v);
 }
 
+void lr_canvas_fill_circle(lr_canvas *c, int cx, int cy, int r,
+                           unsigned char v)
+{
+    int x;
+    int y;
+    int sx;
+    int sy;
+    int r2;
+
+    if (r <= 0) {
+        return;
+    }
+    r2 = 16 * r * r;
+    for (y = cy - r; y <= cy + r; y++) {
+        if (y < 0 || y >= c->h) {
+            continue;
+        }
+        for (x = cx - r; x <= cx + r; x++) {
+            int cover = 0;
+            int dx4;
+            int dy4;
+
+            if (x < 0 || x >= c->w) {
+                continue;
+            }
+            /* 4x4 sub-pixel samples, measured in quarter pixels. */
+            for (sy = 0; sy < 4; sy++) {
+                dy4 = 4 * (y - cy) + 2 * sy + 1;
+                for (sx = 0; sx < 4; sx++) {
+                    dx4 = 4 * (x - cx) + 2 * sx + 1;
+                    if (dx4 * dx4 + dy4 * dy4 <= r2) {
+                        cover++;
+                    }
+                }
+            }
+            if (cover) {
+                unsigned char *p = c->px + (size_t)y * (size_t)c->w + x;
+
+                *p = (unsigned char)((*p * (16 - cover) + v * cover) / 16);
+            }
+        }
+    }
+}
+
 int lr_measure(lr_font *f, const char *s, size_t start, size_t end)
 {
     size_t i = start;

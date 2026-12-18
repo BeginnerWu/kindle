@@ -29,6 +29,9 @@ void lr_canvas_fill_rect(lr_canvas *c, int x, int y, int w, int h,
                          unsigned char v);
 void lr_canvas_hline(lr_canvas *c, int x, int y, int w, int thickness,
                      unsigned char v);
+/* Filled disc with 4x4 coverage blending, for round UI bullets. */
+void lr_canvas_fill_circle(lr_canvas *c, int cx, int cy, int r,
+                           unsigned char v);
 
 /* Width in pixels of a byte range of UTF-8 text. */
 int lr_measure(lr_font *f, const char *s, size_t start, size_t end);

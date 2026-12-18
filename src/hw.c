@@ -1,0 +1,647 @@
+/*
+ * hw.c — Kindle front light, Wi-Fi and device/storage queries.
+ *
+ * The Kindle userland exposes the front light and Wi-Fi enable switch through
+ * lipc; wpa_cli handles scanning and joining networks. Every command is
+ * best-effort: if a tool is missing we fall back to sysfs/files or report an
+ * error instead of hanging the UI.
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "hw.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define BL_SYSFS "/sys/class/backlight/max77696-bl/brightness"
+#define BL_SYSFS_MAX "/sys/class/backlight/max77696-bl/max_brightness"
+
+static void trim_line(char *s)
+{
+    size_t n;
+
+    if (!s) {
+        return;
+    }
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') {
+        memmove(s, s + 1, strlen(s));
+    }
+    n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' ||
+                     s[n - 1] == '\r' || s[n - 1] == '\n')) {
+        s[--n] = '\0';
+    }
+}
+
+static int run_cmd(const char *cmd, char *out, size_t cap)
+{
+    FILE *f;
+    size_t used = 0;
+    int status;
+    int rc;
+
+    if (out && cap) {
+        out[0] = '\0';
+    }
+    f = popen(cmd, "r");
+    if (!f) {
+        return -1;
+    }
+    if (out && cap) {
+        while (used + 1 < cap && fgets(out + used, (int)(cap - used), f)) {
+            used = strlen(out);
+        }
+        if (used > 0) {
+            trim_line(out);
+        }
+    }
+    status = pclose(f);
+    if (status == -1) {
+        return -1;
+    }
+    rc = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    return rc == 0 ? 0 : -1;
+}
+
+static int read_file_line(const char *path, char *out, size_t cap)
+{
+    FILE *f;
+    size_t n;
+
+    if (!out || cap == 0) {
+        return -1;
+    }
+    out[0] = '\0';
+    f = fopen(path, "r");
+    if (!f) {
+        return -1;
+    }
+    if (!fgets(out, (int)cap, f)) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    /* device-tree strings may be NUL padded; stop at the first NUL */
+    n = 0;
+    while (n + 1 < cap && out[n] != '\0') {
+        n++;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (out[i] == '\n' || out[i] == '\r') {
+            out[i] = '\0';
+            break;
+        }
+    }
+    trim_line(out);
+    return out[0] ? 0 : -1;
+}
+
+/* ---- front light -------------------------------------------------------- */
+
+static int lipc_get_int(const char *cmd, int *out)
+{
+    char buf[128];
+    char *end = NULL;
+    long v;
+
+    if (run_cmd(cmd, buf, sizeof(buf)) != 0 || !buf[0]) {
+        return -1;
+    }
+    errno = 0;
+    v = strtol(buf, &end, 10);
+    if (errno != 0 || end == buf) {
+        return -1;
+    }
+    *out = (int)v;
+    return 0;
+}
+
+static int sysfs_backlight_max(void)
+{
+    char buf[64];
+    int v;
+
+    if (read_file_line(BL_SYSFS_MAX, buf, sizeof(buf)) == 0 &&
+        sscanf(buf, "%d", &v) == 1 && v > 0) {
+        return v;
+    }
+    return 255;
+}
+
+int lr_hw_backlight_max(void)
+{
+    int v;
+
+    if (lipc_get_int("lipc-get-prop com.lab126.powerd flMaxIntensity "
+                     "2>/dev/null", &v) == 0 &&
+        v > 0 && v <= 1000) {
+        return v;
+    }
+    return 24;
+}
+
+int lr_hw_backlight_get(void)
+{
+    int v;
+    int max = lr_hw_backlight_max();
+    char buf[64];
+
+    if (lipc_get_int("lipc-get-prop com.lab126.powerd flIntensity "
+                     "2>/dev/null", &v) == 0) {
+        if (v < 0) {
+            v = 0;
+        }
+        if (v > max) {
+            v = max;
+        }
+        return v;
+    }
+    if (read_file_line(BL_SYSFS, buf, sizeof(buf)) == 0 &&
+        sscanf(buf, "%d", &v) == 1) {
+        int sm = sysfs_backlight_max();
+
+        if (sm > 0) {
+            v = (v * max + sm / 2) / sm;
+        }
+        if (v < 0) {
+            v = 0;
+        }
+        if (v > max) {
+            v = max;
+        }
+        return v;
+    }
+    return 12;
+}
+
+int lr_hw_backlight_set(int level)
+{
+    int max = lr_hw_backlight_max();
+    char cmd[160];
+
+    if (level < 0) {
+        level = 0;
+    }
+    if (level > max) {
+        level = max;
+    }
+    snprintf(cmd, sizeof(cmd),
+             "lipc-set-prop com.lab126.powerd flIntensity %d >/dev/null "
+             "2>&1", level);
+    if (run_cmd(cmd, NULL, 0) == 0) {
+        return 0;
+    }
+    {
+        int sm = sysfs_backlight_max();
+        FILE *f = fopen(BL_SYSFS, "w");
+        int raw = sm > 0 ? (level * sm + max / 2) / max : level;
+
+        if (!f) {
+            return -1;
+        }
+        fprintf(f, "%d\n", raw);
+        fclose(f);
+        return 0;
+    }
+}
+
+/* ---- Wi-Fi -------------------------------------------------------------- */
+
+int lr_hw_wifi_enabled(void)
+{
+    char buf[128];
+    char *end = NULL;
+    long v;
+
+    if (run_cmd("lipc-get-prop com.lab126.wifid enable 2>/dev/null", buf,
+                sizeof(buf)) == 0 && buf[0]) {
+        errno = 0;
+        v = strtol(buf, &end, 10);
+        if (errno == 0 && end != buf) {
+            return v != 0 ? 1 : 0;
+        }
+    }
+    /* Older firmware may not expose the lipc property; wpa_cli status can
+     * at least tell us whether wlan0 is up. */
+    if (run_cmd("wpa_cli -i wlan0 status 2>/dev/null", buf, sizeof(buf)) ==
+            0 && buf[0]) {
+        return 1;
+    }
+    return -1;
+}
+
+int lr_hw_wifi_set_enabled(int on)
+{
+    char cmd[160];
+
+    snprintf(cmd, sizeof(cmd),
+             "lipc-set-prop com.lab126.wifid enable %d >/dev/null 2>&1",
+             on ? 1 : 0);
+    if (run_cmd(cmd, NULL, 0) == 0) {
+        return 0;
+    }
+    return -1;
+}
+
+void lr_hw_wifi_current(char *ssid, size_t cap, int *connected)
+{
+    char buf[2048];
+
+    if (ssid && cap) {
+        ssid[0] = '\0';
+    }
+    if (connected) {
+        *connected = 0;
+    }
+    if (run_cmd("wpa_cli -i wlan0 status 2>/dev/null", buf, sizeof(buf)) ==
+        0) {
+        char *p = strstr(buf, "wpa_state=COMPLETED");
+        char *q = strstr(buf, "ssid=");
+
+        if (p && q) {
+            char *nl = strchr(q + 5, '\n');
+
+            if (connected) {
+                *connected = 1;
+            }
+            if (ssid && cap) {
+                size_t n = nl ? (size_t)(nl - (q + 5)) : strlen(q + 5);
+
+                if (n >= cap) {
+                    n = cap - 1;
+                }
+                memcpy(ssid, q + 5, n);
+                ssid[n] = '\0';
+            }
+            return;
+        }
+    }
+    if (run_cmd("lipc-get-prop com.lab126.wifid ssid 2>/dev/null", buf,
+                sizeof(buf)) == 0 && buf[0]) {
+        if (ssid && cap) {
+            snprintf(ssid, cap, "%s", buf);
+        }
+        if (connected) {
+            *connected = 1;
+        }
+    }
+}
+
+static int signal_bars(int dbm)
+{
+    if (dbm >= -55) {
+        return 4;
+    }
+    if (dbm >= -67) {
+        return 3;
+    }
+    if (dbm >= -78) {
+        return 2;
+    }
+    return 1;
+}
+
+static int scan_has(const lr_wifi_net *out, int n, const char *ssid)
+{
+    int i;
+
+    for (i = 0; i < n; i++) {
+        if (strcmp(out[i].ssid, ssid) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int lr_hw_wifi_scan(lr_wifi_net *out, int max)
+{
+    FILE *f;
+    char line[512];
+    int n = 0;
+    int saw_header = 0;
+    int status;
+    int rc;
+    char cur_ssid[96];
+    int cur_connected = 0;
+
+    if (!out || max <= 0) {
+        return -1;
+    }
+    lr_hw_wifi_current(cur_ssid, sizeof(cur_ssid), &cur_connected);
+    run_cmd("wpa_cli -i wlan0 scan >/dev/null 2>&1", NULL, 0);
+    usleep(250000);
+    f = popen("wpa_cli -i wlan0 scan_results 2>/dev/null", "r");
+    if (!f) {
+        return -1;
+    }
+    while (fgets(line, sizeof(line), f)) {
+        char *p1;
+        char *p2;
+        char *p3;
+        char *p4;
+        char *name;
+        int dbm;
+        int bars;
+        int locked;
+        int idx;
+        size_t len;
+
+        if (strncmp(line, "bssid", 5) == 0 &&
+            strstr(line, "signal")) {
+            saw_header = 1;
+            continue;
+        }
+        if (strncmp(line, "Selected interface", 18) == 0) {
+            continue;
+        }
+        p1 = strchr(line, '\t');
+        if (!p1) {
+            continue;
+        }
+        p2 = strchr(p1 + 1, '\t');
+        if (!p2) {
+            continue;
+        }
+        p3 = strchr(p2 + 1, '\t');
+        if (!p3) {
+            continue;
+        }
+        p4 = strchr(p3 + 1, '\t');
+        if (!p4) {
+            continue;
+        }
+        *p1 = *p2 = *p3 = *p4 = '\0';
+        name = p4 + 1;
+        trim_line(name);
+        len = strlen(name);
+        if (len == 0) {
+            continue;
+        }
+        dbm = atoi(p2 + 1);
+        bars = signal_bars(dbm);
+        locked = (strstr(p3 + 1, "WPA") || strstr(p3 + 1, "RSN") ||
+                  strstr(p3 + 1, "WEP") || strstr(p3 + 1, "SAE"))
+                     ? 1
+                     : 0;
+        idx = scan_has(out, n, name);
+        if (idx >= 0) {
+            if (bars > out[idx].signal) {
+                out[idx].signal = bars;
+            }
+            if (locked) {
+                out[idx].locked = 1;
+            }
+            if (cur_connected && strcmp(name, cur_ssid) == 0) {
+                out[idx].current = 1;
+            }
+            continue;
+        }
+        if (n >= max) {
+            continue;
+        }
+        memset(&out[n], 0, sizeof(out[n]));
+        snprintf(out[n].ssid, sizeof(out[n].ssid), "%s", name);
+        out[n].signal = bars;
+        out[n].locked = locked;
+        out[n].current =
+            cur_connected && strcmp(name, cur_ssid) == 0;
+        n++;
+    }
+    status = pclose(f);
+    rc = status != -1 && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    if (!saw_header && rc != 0) {
+        return -1;
+    }
+    return n;
+}
+
+/* Shell-quote one argument. */
+static void sh_quote(const char *in, char *out, size_t cap)
+{
+    size_t k = 0;
+
+    if (cap < 3) {
+        if (cap) {
+            out[0] = '\0';
+        }
+        return;
+    }
+    out[k++] = '\'';
+    while (*in && k + 5 < cap) {
+        if (*in == '\'') {
+            memcpy(out + k, "'\\''", 4);
+            k += 4;
+        } else {
+            out[k++] = *in;
+        }
+        in++;
+    }
+    out[k++] = '\'';
+    out[k] = '\0';
+}
+
+int lr_hw_wifi_connect(const char *ssid, const char *password, int locked,
+                       char *err, size_t cap)
+{
+    char idbuf[64];
+    char arg[512];
+    char inner[256];
+    char quoted[1024];
+    char cmd[1400];
+    int id;
+    int rc;
+
+    if (!ssid || !ssid[0]) {
+        snprintf(err, cap, "网络名称为空");
+        return -1;
+    }
+    if (strchr(ssid, '\n') || strchr(ssid, '"')) {
+        snprintf(err, cap, "网络名称包含不支持的字符");
+        return -1;
+    }
+    if (locked && (!password || !password[0])) {
+        snprintf(err, cap, "需要密码");
+        return -1;
+    }
+    if (password && (strchr(password, '\n') || strchr(password, '"'))) {
+        snprintf(err, cap, "密码包含不支持的字符");
+        return -1;
+    }
+    lr_hw_wifi_set_enabled(1);
+    if (run_cmd("wpa_cli -i wlan0 add_network 2>/dev/null", idbuf,
+                sizeof(idbuf)) != 0 ||
+        sscanf(idbuf, "%d", &id) != 1 || id < 0) {
+        snprintf(err, cap, "无法添加网络配置");
+        return -1;
+    }
+    /* SSID / PSK must reach wpa_cli wrapped in double quotes. */
+    snprintf(inner, sizeof(inner), "\"%s\"", ssid);
+    sh_quote(inner, quoted, sizeof(quoted));
+    snprintf(cmd, sizeof(cmd),
+             "wpa_cli -i wlan0 set_network %d ssid %s >/dev/null 2>&1", id,
+             quoted);
+    rc = run_cmd(cmd, NULL, 0);
+    arg[0] = '\0';
+    if (rc == 0 && !locked) {
+        snprintf(cmd, sizeof(cmd),
+                 "wpa_cli -i wlan0 set_network %d key_mgmt NONE "
+                 ">/dev/null 2>&1", id);
+        rc = run_cmd(cmd, NULL, 0);
+    } else if (rc == 0 && locked) {
+        snprintf(inner, sizeof(inner), "\"%s\"", password ? password : "");
+        sh_quote(inner, arg, sizeof(arg));
+        snprintf(cmd, sizeof(cmd),
+                 "wpa_cli -i wlan0 set_network %d psk %s >/dev/null 2>&1",
+                 id, arg);
+        rc = run_cmd(cmd, NULL, 0);
+    }
+    if (rc == 0) {
+        snprintf(cmd, sizeof(cmd),
+                 "wpa_cli -i wlan0 select_network %d >/dev/null 2>&1", id);
+        rc = run_cmd(cmd, NULL, 0);
+    }
+    if (rc == 0) {
+        run_cmd("wpa_cli -i wlan0 save_config >/dev/null 2>&1", NULL, 0);
+    }
+    if (rc != 0) {
+        snprintf(err, cap, "连接失败");
+        return -1;
+    }
+    return 0;
+}
+
+/* ---- device information / storage --------------------------------------- */
+
+static void mask_serial(const char *raw, char *out, size_t cap)
+{
+    size_t n = strlen(raw);
+    char compact[64];
+    size_t k = 0;
+    size_t i;
+
+    for (i = 0; i < n && k + 1 < sizeof(compact); i++) {
+        if (raw[i] != ' ' && raw[i] != '\t') {
+            compact[k++] = raw[i];
+        }
+    }
+    compact[k] = '\0';
+    if (k < 12 || k < 8) {
+        snprintf(out, cap, "%s", raw);
+        return;
+    }
+    snprintf(out, cap, "%.4s %.4s **** %.4s", compact, compact + 4,
+             compact + k - 4);
+}
+
+void lr_hw_device_info(lr_device_info *info)
+{
+    char buf[256];
+
+    if (!info) {
+        return;
+    }
+    memset(info, 0, sizeof(*info));
+    snprintf(info->name, sizeof(info->name), "%s", "我的 Kindle");
+    if (run_cmd("lipc-get-prop com.lab126.system deviceName 2>/dev/null",
+                buf, sizeof(buf)) == 0 && buf[0]) {
+        snprintf(info->name, sizeof(info->name), "%s", buf);
+    }
+    if (read_file_line("/proc/device-tree/model", buf, sizeof(buf)) == 0 ||
+        read_file_line("/sys/firmware/devicetree/base/model", buf,
+                       sizeof(buf)) == 0) {
+        snprintf(info->model, sizeof(info->model), "%s", buf);
+    } else if (run_cmd("lipc-get-prop com.lab126.system model 2>/dev/null",
+                       buf, sizeof(buf)) == 0 && buf[0]) {
+        snprintf(info->model, sizeof(info->model), "%s", buf);
+    } else {
+        snprintf(info->model, sizeof(info->model), "%s",
+                 "Kindle");
+    }
+    if (read_file_line("/etc/version.txt", buf, sizeof(buf)) == 0) {
+        snprintf(info->firmware, sizeof(info->firmware), "%s", buf);
+    } else if (run_cmd("lipc-get-prop com.lab126.system version "
+                       "2>/dev/null", buf, sizeof(buf)) == 0 && buf[0]) {
+        snprintf(info->firmware, sizeof(info->firmware), "%s", buf);
+    } else {
+        snprintf(info->firmware, sizeof(info->firmware), "%s", "未知");
+    }
+    if (read_file_line("/proc/usid", buf, sizeof(buf)) == 0) {
+        mask_serial(buf, info->serial, sizeof(info->serial));
+    } else if (run_cmd("lipc-get-prop com.lab126.system serialNumber "
+                       "2>/dev/null", buf, sizeof(buf)) == 0 && buf[0]) {
+        mask_serial(buf, info->serial, sizeof(info->serial));
+    } else {
+        snprintf(info->serial, sizeof(info->serial), "%s", "未知");
+    }
+}
+
+static unsigned long long dir_size(const char *path, int depth)
+{
+    DIR *d;
+    struct dirent *e;
+    unsigned long long total = 0;
+
+    if (depth > 8) {
+        return 0;
+    }
+    d = opendir(path);
+    if (!d) {
+        return 0;
+    }
+    while ((e = readdir(d)) != NULL) {
+        char child[768];
+        struct stat st;
+
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) {
+            continue;
+        }
+        snprintf(child, sizeof(child), "%s/%s", path, e->d_name);
+        if (lstat(child, &st) != 0) {
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            total += dir_size(child, depth + 1);
+        } else if (S_ISREG(st.st_mode)) {
+            total += (unsigned long long)st.st_size;
+        }
+    }
+    closedir(d);
+    return total;
+}
+
+void lr_hw_storage(lr_storage_info *info)
+{
+    struct statvfs vfs;
+    const char *base = lr_data_dir();
+    char cache[512];
+    unsigned long long total = 0;
+    unsigned long long freeb = 0;
+
+    if (!info) {
+        return;
+    }
+    memset(info, 0, sizeof(*info));
+    if (!base || !base[0]) {
+        base = "/mnt/us";
+    }
+    if (statvfs(base, &vfs) == 0 && vfs.f_frsize > 0) {
+        total = (unsigned long long)vfs.f_blocks *
+                (unsigned long long)vfs.f_frsize;
+        freeb = (unsigned long long)vfs.f_bavail *
+                (unsigned long long)vfs.f_frsize;
+    }
+    snprintf(cache, sizeof(cache), "%s", lr_data_path("cache"));
+    info->total = total;
+    info->free_bytes = freeb;
+    info->used = total > freeb ? total - freeb : 0;
+    info->cache = dir_size(cache, 0);
+}

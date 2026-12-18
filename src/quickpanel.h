@@ -1,0 +1,32 @@
+/*
+ * quickpanel.h — global Kindle-style quick settings overlay.
+ *
+ * Once installed on a screen, a tap in the top strip opens the panel over
+ * whatever page is showing. The caller keeps its current loop; the touch
+ * filter consumes the opening tap and the overlay blocks until closed, then
+ * restores the screen underneath.
+ */
+
+#ifndef LR_QUICKPANEL_H
+#define LR_QUICKPANEL_H
+
+#include "config.h"
+#include "screen.h"
+
+typedef struct {
+    void *ctx;
+    /* Re-check the server / push pending data. Return 0 on success and fill
+     * msg with a short result line (shown in the panel footer). */
+    int (*sync)(void *ctx, char *msg, size_t cap);
+    /* Called after the server URL / username / password changed and saved.
+     * Should rebuild the connection and log in again. */
+    int (*apply_account)(void *ctx, char *msg, size_t cap);
+    /* Optional quit check so SIGTERM also closes the open overlay. */
+    int (*stopped)(void);
+} lr_quick_hooks;
+
+void lr_quickpanel_init(lr_screen *scr, lr_config *cfg,
+                        const char *config_path,
+                        const lr_quick_hooks *hooks);
+
+#endif /* LR_QUICKPANEL_H */

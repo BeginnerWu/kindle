@@ -29,6 +29,8 @@ add_executable(lightreader
     src/screen.c
     src/pinyin_data.c
     src/ime.c
+    src/hw.c
+    src/quickpanel.c
     src/app.c
 )
 

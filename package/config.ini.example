@@ -1,8 +1,8 @@
 # lightreader config
 #
 # Copy to /mnt/us/lightreader/config.ini and edit over USB (or with scp).
-# The reader never needs an on-screen keyboard for the MVP: everything the app
-# needs at first start is here.
+# The quick settings panel's Settings -> 服务器设置 / 用户管理 can also edit
+# these [server] keys in place and reconnect.
 
 [server]
 ; Base URL of your 轻阅读 server. Use the LAN IP, not "lr.local":

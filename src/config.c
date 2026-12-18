@@ -248,11 +248,12 @@ static void buf_insert(lr_buf *b, size_t at, const char *s)
     memcpy(b->p + at, s, n);
 }
 
-/* Replaces (or appends under [reader]) the given `key = value` pairs.
- * Every other line -- comments, [server] credentials, unrelated keys -- is
- * copied byte for byte. Existing duplicate lines for a key collapse to one. */
-static int save_reader_keys(const char *path, const char *const *keys,
-                            const char *const *vals, int n)
+/* Replaces (or appends under [section_name]) the given `key = value` pairs.
+ * Every other line -- comments, other sections, unrelated keys -- is copied
+ * byte for byte. Existing duplicate lines for a key collapse to one. */
+static int save_section_keys(const char *path, const char *section_name,
+                             const char *const *keys,
+                             const char *const *vals, int n)
 {
     char tmp_path[600];
     char section[64] = "";
@@ -315,15 +316,16 @@ static int save_reader_keys(const char *path, const char *const *keys,
             }
             lr_buf_add(&out, src + start, end - start);
             lr_buf_addc(&out, '\n');
-            /* Remember where a new key would go, right under [reader]. It is
-             * only used if the section turns out to lack that key. */
-            if (strcmp(section, "reader") == 0 && insert_at == (size_t)-1) {
+            /* Remember where a new key would go, right under the target
+             * section. Only used if the section turns out to lack that key. */
+            if (strcmp(section, section_name) == 0 &&
+                insert_at == (size_t)-1) {
                 insert_at = out.len;
             }
             continue;
         }
 
-        if (strcmp(section, "reader") == 0) {
+        if (strcmp(section, section_name) == 0) {
             int matched = 0;
 
             for (i = 0; i < n; i++) {
@@ -357,7 +359,7 @@ static int save_reader_keys(const char *path, const char *const *keys,
         if (insert_at != (size_t)-1) {
             buf_insert(&out, insert_at, missing.p);
         } else {
-            lr_buf_adds(&out, "\n[reader]\n");
+            lr_buf_addf(&out, "\n[%s]\n", section_name);
             lr_buf_add(&out, missing.p, missing.len);
         }
     }
@@ -386,6 +388,12 @@ static int save_reader_keys(const char *path, const char *const *keys,
 
     lr_buf_free(&out);
     return rc;
+}
+
+static int save_reader_keys(const char *path, const char *const *keys,
+                            const char *const *vals, int n)
+{
+    return save_section_keys(path, "reader", keys, vals, n);
 }
 
 int lr_config_save_font_size(const char *path, int px)
@@ -474,4 +482,42 @@ int lr_config_save_reader(const char *path, const lr_config *c)
     keys[6] = "theme";
     vals[6] = lr_theme_get(c->theme)->id;
     return save_reader_keys(path, keys, vals, 7);
+}
+
+static void ini_value(const char *src, char *dst, size_t cap)
+{
+    size_t i;
+
+    if (!src) {
+        src = "";
+    }
+    for (i = 0; src[i] && i + 1 < cap; i++) {
+        char ch = src[i];
+
+        dst[i] = (ch == '\n' || ch == '\r') ? ' ' : ch;
+    }
+    dst[i] = '\0';
+}
+
+int lr_config_save_server(const char *path, const lr_config *c)
+{
+    const char *keys[3];
+    const char *vals[3];
+    char server[sizeof(c->server)];
+    char user[sizeof(c->user)];
+    char pass[sizeof(c->pass)];
+
+    if (!c) {
+        return -1;
+    }
+    ini_value(c->server, server, sizeof(server));
+    ini_value(c->user, user, sizeof(user));
+    ini_value(c->pass, pass, sizeof(pass));
+    keys[0] = "url";
+    vals[0] = server;
+    keys[1] = "username";
+    vals[1] = user;
+    keys[2] = "password";
+    vals[2] = pass;
+    return save_section_keys(path, "server", keys, vals, 3);
 }

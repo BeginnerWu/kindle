@@ -16,8 +16,10 @@
 
 #include "api.h"
 #include "cache.h"
+#include "hw.h"
 #include "image.h"
 #include "ime.h"
+#include "quickpanel.h"
 #include "reader.h"
 #include "screen.h"
 #include "theme.h"
@@ -424,6 +426,27 @@ static void app_draw_button(app *a, const app_rect *r, const char *label,
 static int app_rect_has(const app_rect *r, int x, int y)
 {
     return x >= r->x && y >= r->y && x < r->x + r->w && y < r->y + r->h;
+}
+
+/* The per-row "more" control: three black dots in place of the old boxed
+ * "选项" label. The caller keeps the same hit rectangle, so tapping the dots
+ * opens the same menu as before. */
+static void app_draw_more_dots(app *a, const app_rect *r)
+{
+    const lr_theme *th = lr_theme_get(a->cfg->theme);
+    lr_canvas *c = &a->scr.cv;
+    int cx = r->x + r->w / 2;
+    int cy = r->y + r->h / 2;
+    int radius = a->scr.line_h / 16;
+    int pitch;
+
+    if (radius < 2) {
+        radius = 2;
+    }
+    pitch = radius * 4;
+    lr_canvas_fill_circle(c, cx - pitch, cy, radius, th->ink);
+    lr_canvas_fill_circle(c, cx, cy, radius, th->ink);
+    lr_canvas_fill_circle(c, cx + pitch, cy, radius, th->ink);
 }
 
 /* Places labels[0] leftmost .. labels[n-1] rightmost, right-aligned. */
@@ -1871,7 +1894,7 @@ static int shelf_folders_screen(app *a)
             }
             lr_draw_fit(c, f, mh, base2, opt.x - 16 - mh, buf);
             lr_canvas_set_ink(c, th->ink);
-            app_draw_button(a, &opt, "选项", 0);
+            app_draw_more_dots(a, &opt);
             if (i + 1 < rows && idx + 1 < a->nfolders) {
                 lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, th->muted);
             }
@@ -2493,7 +2516,7 @@ static void paint_library(app *a, int page, int rows, int top, int ftop,
             lr_draw_fit(c, f, mh, base2, opt.x - 16 - mh, meta);
         }
         lr_canvas_set_ink(c, th->ink);
-        app_draw_button(a, &opt, "选项", 0);
+        app_draw_more_dots(a, &opt);
         if (i + 1 < rows && k + 1 < nentries) {
             lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, th->muted);
         }
@@ -3494,6 +3517,49 @@ static int connect_server(app *a, int attempts)
 
 /* ---- entry ------------------------------------------------------------ */
 
+static int app_qp_sync(void *ctx, char *msg, size_t cap)
+{
+    app *a = ctx;
+
+    if (lr_hw_wifi_enabled() == 0) {
+        snprintf(msg, cap, "%s", "飞行模式已开启");
+        return -1;
+    }
+    a->err[0] = '\0';
+    if (lr_api_login(&a->net, a->cfg->user, a->cfg->pass, a->err,
+                     sizeof(a->err)) != 0) {
+        snprintf(msg, cap, "同步失败：%s",
+                 a->err[0] ? a->err : "无法连接服务器");
+        return -1;
+    }
+    a->offline = 0;
+    sync_pending_progress(a);
+    snprintf(msg, cap, "%s", "同步完成");
+    return 0;
+}
+
+static int app_qp_apply_account(void *ctx, char *msg, size_t cap)
+{
+    app *a = ctx;
+
+    if (lr_net_init(&a->net, a->cfg->server, "", a->cfg->connect_timeout,
+                    a->cfg->read_timeout) != 0) {
+        snprintf(msg, cap, "%s", "服务器地址无效");
+        return -1;
+    }
+    a->err[0] = '\0';
+    if (lr_api_login(&a->net, a->cfg->user, a->cfg->pass, a->err,
+                     sizeof(a->err)) != 0) {
+        snprintf(msg, cap, "登录失败：%s",
+                 a->err[0] ? a->err : "无法连接服务器");
+        return -1;
+    }
+    a->offline = 0;
+    a->shelf_dirty = 1;
+    snprintf(msg, cap, "%s", "已保存并重新登录");
+    return 0;
+}
+
 int lr_app_run(lr_config *cfg)
 {
     app a;
@@ -3553,6 +3619,17 @@ int lr_app_run(lr_config *cfg)
         lr_screen_wait_touch(&a.scr, 30000);
         rc = 8;
         goto done;
+    }
+
+    {
+        lr_quick_hooks qh;
+
+        memset(&qh, 0, sizeof(qh));
+        qh.ctx = &a;
+        qh.sync = app_qp_sync;
+        qh.apply_account = app_qp_apply_account;
+        qh.stopped = app_stopped;
+        lr_quickpanel_init(&a.scr, cfg, lr_data_path("config.ini"), &qh);
     }
 
     {

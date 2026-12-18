@@ -10,6 +10,7 @@
 #include "html.h"
 #include "image.h"
 #include "ime.h"
+#include "quickpanel.h"
 #include "screen.h"
 #include "text.h"
 #include "theme.h"
@@ -4358,6 +4359,13 @@ int lr_reader_run(lr_config *cfg)
     rc = lr_screen_open(&scr, cfg);
     if (rc != 0) {
         return rc;
+    }
+    {
+        lr_quick_hooks qh;
+
+        memset(&qh, 0, sizeof(qh));
+        qh.stopped = lr_reader_stopped;
+        lr_quickpanel_init(&scr, cfg, lr_data_path("config.ini"), &qh);
     }
     rc = reader_main(cfg, &scr, NULL, NULL);
     lr_screen_close(&scr);
