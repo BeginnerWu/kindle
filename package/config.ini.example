@@ -1,8 +1,9 @@
 # lightreader config
 #
 # Copy to /mnt/us/lightreader/config.ini and edit over USB (or with scp).
-# The quick settings panel's Settings -> 服务器设置 / 用户管理 can also edit
-# these [server] keys in place and reconnect.
+# First launch shows a login screen when these [server] keys are blank; the
+# credentials are saved here after a successful login. The quick settings
+# panel's Settings -> 服务器设置 can also edit the URL in place.
 
 [server]
 ; Base URL of your 轻阅读 server. Use the LAN IP, not "lr.local":

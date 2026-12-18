@@ -19,6 +19,7 @@
 #include "hw.h"
 #include "image.h"
 #include "ime.h"
+#include "login.h"
 #include "quickpanel.h"
 #include "reader.h"
 #include "screen.h"
@@ -79,6 +80,7 @@ typedef struct {
     unsigned char *shelf_sel; /* one flag per shelf book while managing */
     int shelf_sel_cap;
     int shelf_dirty;          /* shelf membership / folders changed elsewhere */
+    int skip_login_once;      /* fresh login token from the login screen */
 
     /* P2: library (personal and public) screen state. */
     int lib_mode; /* 0 = personal, 1 = public */
@@ -3491,6 +3493,10 @@ static int connect_server(app *a, int attempts)
 {
     int attempt;
 
+    if (a->skip_login_once && a->net.token[0]) {
+        a->skip_login_once = 0;
+        return 0;
+    }
     for (attempt = 1; attempt <= attempts; attempt++) {
         lr_screen_message(&a->scr, "正在登录", a->cfg->user);
         a->err[0] = '\0';
@@ -3599,26 +3605,49 @@ int lr_app_run(lr_config *cfg)
         goto done;
     }
 
-    if (cfg->server[0] == '\0' || cfg->user[0] == '\0' ||
-        cfg->pass[0] == '\0') {
-        /* The server answers 400 ("请输入用户名和密码") when either field is
-         * blank, which looks like a protocol problem but is a config one. */
-        lr_log("app: config incomplete: url=%d user=%d pass=%d (%s)",
-               cfg->server[0] != '\0', cfg->user[0] != '\0',
-               cfg->pass[0] != '\0', lr_data_path("config.ini"));
-        lr_screen_message(&a.scr, "请先填写 config.ini",
-                          "需要 url / username / password");
-        lr_screen_wait_touch(&a.scr, 30000);
-        rc = 7;
-        goto done;
-    }
+    {
+        char token[256];
+        int logged = 0;
 
-    if (lr_net_init(&a.net, cfg->server, "", cfg->connect_timeout,
-                    cfg->read_timeout) != 0) {
-        lr_screen_message(&a.scr, "服务器地址无效", cfg->server);
-        lr_screen_wait_touch(&a.scr, 30000);
-        rc = 8;
-        goto done;
+        token[0] = '\0';
+        if (cfg->server[0] == '\0' || cfg->user[0] == '\0' ||
+            cfg->pass[0] == '\0') {
+            int lr;
+
+            lr_log("app: config incomplete; showing login screen (%s)",
+                   lr_data_path("config.ini"));
+            lr = lr_login_show(&a.scr, cfg, lr_data_path("config.ini"),
+                               "登录", 0, token, sizeof(token), app_stopped);
+            if (lr != 1) {
+                rc = lr < 0 ? 0 : 7;
+                goto done;
+            }
+            logged = 1;
+        }
+
+        if (lr_net_init(&a.net, cfg->server, logged ? token : "",
+                        cfg->connect_timeout, cfg->read_timeout) != 0) {
+            int lr;
+
+            lr_log("app: invalid saved server; showing login screen");
+            lr = lr_login_show(&a.scr, cfg, lr_data_path("config.ini"),
+                               "登录", 0, token, sizeof(token), app_stopped);
+            if (lr != 1) {
+                rc = lr < 0 ? 0 : 8;
+                goto done;
+            }
+            logged = 1;
+            if (lr_net_init(&a.net, cfg->server, token,
+                            cfg->connect_timeout, cfg->read_timeout) != 0) {
+                lr_screen_message(&a.scr, "服务器地址无效", cfg->server);
+                lr_screen_wait_touch(&a.scr, 30000);
+                rc = 8;
+                goto done;
+            }
+        }
+        if (logged && a.net.token[0]) {
+            a.skip_login_once = 1;
+        }
     }
 
     {

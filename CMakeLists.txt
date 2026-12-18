@@ -31,6 +31,7 @@ add_executable(lightreader
     src/ime.c
     src/hw.c
     src/quickpanel.c
+    src/login.c
     src/app.c
 )
 

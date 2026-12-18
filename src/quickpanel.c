@@ -16,6 +16,7 @@
 
 #include "hw.h"
 #include "ime.h"
+#include "login.h"
 #include "net.h"
 #include "theme.h"
 #include "touch.h"
@@ -833,58 +834,49 @@ static void paint_server(lr_canvas *c)
 
 /* ---- user management ----------------------------------------------------- */
 
-static void user_geom(int *m, int *cw, int *cy, int *rowh, int *ph)
+static void user_geom(int *m, int *cw, int *cy, int *ch, int *by, int *bh,
+                      int *ph)
 {
     *m = 56;
     *cw = panel_w() - 2 * (*m);
     *cy = 172;
-    *rowh = 116;
-    *ph = 540;
+    *ch = 150;
+    *by = 356;
+    *bh = 88;
+    *ph = 600;
 }
 
 static void paint_user(lr_canvas *c)
 {
+    int w = panel_w();
     int m;
     int cw;
     int cy;
-    int rowh;
+    int ch;
+    int by;
+    int bh;
     int ph;
-    int i;
-    char hbuf[64];
-    static const char *const labels[2] = {"用户名", "密码"};
+    char sub[320];
 
-    user_geom(&m, &cw, &cy, &rowh, &ph);
+    user_geom(&m, &cw, &cy, &ch, &by, &bh, &ph);
     panel_base(c, ph);
     sub_header(c, "用户管理");
-    text_left(c, g.fsmall, m + 8, 128, "账号", C_MUTED);
-    outline_rrect(c, m, cy, cw, rowh * 2, 20, 2, C_EDGE, C_CARD);
-    for (i = 0; i < 2; i++) {
-        int ry = cy + i * rowh;
-
-        text_left(c, g.fsmall, m + 36, ry + 20, labels[i], C_MUTED);
-        if (i == 0) {
-            text_left_fit(c, g.fbig, m + 36, ry + 62, cw - 130,
-                          g.cfg->user[0] ? g.cfg->user : "(未登录)", C_TXT);
-        } else {
-            size_t k;
-            size_t n = strlen(g.cfg->pass);
-            size_t stars = n > 16 ? 16 : n;
-
-            hbuf[0] = '\0';
-            for (k = 0; k < stars; k++) {
-                hbuf[k] = '*';
-            }
-            hbuf[stars] = '\0';
-            text_left_fit(c, g.fbig, m + 36, ry + 62, cw - 130,
-                          stars ? hbuf : "(未设置)", C_TXT);
-        }
-        icon_chevron(c, m + cw - 42, ry + rowh / 2, C_MUTED, 0);
-        if (i == 0) {
-            lr_canvas_hline(c, m + 36, ry + rowh, cw - 72, 1, C_SEP);
-        }
+    text_left(c, g.fsmall, m + 8, 128, "当前账号", C_MUTED);
+    outline_rrect(c, m, cy, cw, ch, 20, 2, C_EDGE, C_CARD);
+    paint_icon(c, IC_USER, m + 66, cy + ch / 2, C_TXT, C_CARD);
+    text_left_fit(c, g.fbig, m + 128, cy + 30, cw - 190,
+                  g.cfg->user[0] ? g.cfg->user : "未登录", C_TXT);
+    if (g.cfg->user[0]) {
+        snprintf(sub, sizeof(sub), "已登录 · %s", g.cfg->server);
+    } else {
+        snprintf(sub, sizeof(sub), "%s", "未登录");
     }
-    text_left_fit(c, g.fsmall, m + 8, cy + rowh * 2 + 30, cw - 16,
-                  "点条目修改 · 保存后自动重新登录", C_MUTED);
+    text_left_fit(c, g.fsmall, m + 128, cy + 88, cw - 190, sub, C_MUTED);
+
+    outline_rrect(c, m, by, cw, bh, 16, 2, C_EDGE, C_CARD);
+    text_center(c, g.fbig, w / 2, by + bh / 2, "切换账号", C_TXT);
+    text_left_fit(c, g.fsmall, m + 8, by + bh + 28, cw - 16,
+                  "切换账号会弹出登录界面并保存新账号", C_MUTED);
     footer_line(c, ph, "点返回回到设置 · 点面板外收起");
 }
 
@@ -1410,12 +1402,12 @@ static void user_tap(int x, int y)
     int m;
     int cw;
     int cy;
-    int rowh;
+    int ch;
+    int by;
+    int bh;
     int ph;
-    int row;
-    char buf[160];
 
-    user_geom(&m, &cw, &cy, &rowh, &ph);
+    user_geom(&m, &cw, &cy, &ch, &by, &bh, &ph);
     if (y >= ph) {
         qp_close();
         return;
@@ -1424,30 +1416,41 @@ static void user_tap(int x, int y)
         g.state = QP_SETTINGS;
         return;
     }
-    if (!hit_rect(x, y, m, cy, cw, rowh * 2)) {
+    if (!hit_rect(x, y, m, by, cw, bh)) {
         return;
     }
-    row = (y - cy) / rowh;
-    if (row == 0) {
-        snprintf(buf, sizeof(buf), "%s", g.cfg->user);
-        if (qp_edit_text("用户名", buf, buf, sizeof(buf)) != 1) {
+    {
+        lr_config tmp = *g.cfg;
+        char msg[160];
+        int r;
+
+        tmp.user[0] = '\0';
+        tmp.pass[0] = '\0';
+        g.busy = 1;
+        r = lr_login_show(g.scr, &tmp, g.cfg_path, "切换账号", 1, NULL, 0,
+                          qp_stopped);
+        g.busy = 0;
+        if (r == -1) {
+            g.in_panel = 0;
             return;
         }
-        trim_str(buf);
-        if (!buf[0]) {
-            snprintf(g.notice, sizeof(g.notice), "%s", "用户名不能为空");
+        if (r == 0) {
+            snprintf(g.notice, sizeof(g.notice), "%s", "已取消切换账号");
             return;
         }
-        snprintf(g.cfg->user, sizeof(g.cfg->user), "%s", buf);
-        save_server_or_user();
-    } else if (row == 1) {
-        snprintf(buf, sizeof(buf), "%s", g.cfg->pass);
-        if (qp_edit_text("密码", buf, buf, sizeof(buf)) != 1) {
-            return;
+        *g.cfg = tmp;
+        msg[0] = '\0';
+        snprintf(g.notice, sizeof(g.notice), "%s", "正在重新连接…");
+        qp_paint();
+        if (g.hooks.apply_account) {
+            g.hooks.apply_account(g.hooks.ctx, msg, sizeof(msg));
         }
-        trim_str(buf);
-        snprintf(g.cfg->pass, sizeof(g.cfg->pass), "%s", buf);
-        save_server_or_user();
+        if (msg[0] && strstr(msg, "失败")) {
+            snprintf(g.notice, sizeof(g.notice), "%s", msg);
+        } else {
+            snprintf(g.notice, sizeof(g.notice), "已切换账号 · %s",
+                     g.cfg->user);
+        }
     }
 }
 

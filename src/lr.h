@@ -17,7 +17,7 @@
 #include <string.h>
 
 #define LR_APP_NAME "lightreader"
-#define LR_APP_VERSION "0.8.2"
+#define LR_APP_VERSION "0.8.3"
 
 /* ---- allocation / logging / paths ------------------------------------- */
 
