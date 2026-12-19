@@ -199,6 +199,23 @@ int lr_cache_blob_put(int book_id, const char *name, const void *data,
 
 /* ---- table of contents ------------------------------------------------- */
 
+/* PDF TOCs may legitimately be empty; the format alone tells the reader to
+ * use the PDF page count instead. */
+static int cache_toc_is_pdf(const char *fmt)
+{
+    if (!fmt) {
+        return 0;
+    }
+    while (*fmt == ' ' || *fmt == '\t') {
+        fmt++;
+    }
+    return (fmt[0] == 'p' || fmt[0] == 'P') &&
+           (fmt[1] == 'd' || fmt[1] == 'D') &&
+           (fmt[2] == 'f' || fmt[2] == 'F') &&
+           (fmt[3] == '\0' || fmt[3] == ' ' || fmt[3] == '\t' ||
+            fmt[3] == '\r' || fmt[3] == '\n');
+}
+
 int lr_cache_toc_put(int book_id, const lr_toc *toc)
 {
     lr_buf b;
@@ -206,7 +223,7 @@ int lr_cache_toc_put(int book_id, const lr_toc *toc)
     int i;
     int rc;
 
-    if (!toc || toc->count <= 0) {
+    if (!toc || (toc->count <= 0 && !cache_toc_is_pdf(toc->format))) {
         return -1;
     }
     lr_buf_init(&b);
@@ -293,7 +310,7 @@ int lr_cache_toc_get(int book_id, lr_toc *out)
         toc.count = (int)cnt;
     }
     lr_json_free(v);
-    if (toc.count <= 0) {
+    if (toc.count <= 0 && !cache_toc_is_pdf(toc.format)) {
         free(toc.items);
         return -1;
     }
