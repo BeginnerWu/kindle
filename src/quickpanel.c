@@ -1303,8 +1303,9 @@ static int main_tap(int x, int y)
         qp_close();
         return 0;
     }
-    if (hit_rect(x, y, m, y1, tw, th)) {
-        /* flight mode is the single radio switch */
+    /* Flight mode is controlled only by its toggle switch; tapping the icon,
+     * title or status area has no action and must not refresh the panel. */
+    if (hit_rect(x, y, m + tw - 40 - 84, y1 + 34, 84, 44)) {
         int turn_off = g.wifi_on;
 
         lr_hw_wifi_set_enabled(turn_off ? 0 : 1);

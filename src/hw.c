@@ -256,9 +256,46 @@ int lr_hw_wifi_set_enabled(int on)
     return -1;
 }
 
+/* Finds a "key=value" line in wpa_cli status output. The key must match at
+ * the start of a line: a plain strstr("ssid=") matches the middle of
+ * "bssid=cc:db:..." and shows the access point MAC as the network name. */
+static int wpa_status_value(const char *buf, const char *key, char *out,
+                            size_t cap)
+{
+    size_t kl = strlen(key);
+    const char *p = buf;
+
+    while (p && *p) {
+        const char *e = strchr(p, '\n');
+        size_t ll = e ? (size_t)(e - p) : strlen(p);
+
+        if (ll >= kl && strncmp(p, key, kl) == 0) {
+            size_t n = ll - kl;
+
+            if (n > 0 && p[kl + n - 1] == '\r') {
+                n--;
+            }
+            if (n >= cap) {
+                n = cap - 1;
+            }
+            if (out && cap) {
+                memcpy(out, p + kl, n);
+                out[n] = '\0';
+            }
+            return 0;
+        }
+        if (!e) {
+            break;
+        }
+        p = e + 1;
+    }
+    return -1;
+}
+
 void lr_hw_wifi_current(char *ssid, size_t cap, int *connected)
 {
     char buf[2048];
+    char name[128];
 
     if (ssid && cap) {
         ssid[0] = '\0';
@@ -266,25 +303,17 @@ void lr_hw_wifi_current(char *ssid, size_t cap, int *connected)
     if (connected) {
         *connected = 0;
     }
+    name[0] = '\0';
     if (run_cmd("wpa_cli -i wlan0 status 2>/dev/null", buf, sizeof(buf)) ==
         0) {
-        char *p = strstr(buf, "wpa_state=COMPLETED");
-        char *q = strstr(buf, "ssid=");
-
-        if (p && q) {
-            char *nl = strchr(q + 5, '\n');
-
+        if (strstr(buf, "wpa_state=COMPLETED") &&
+            wpa_status_value(buf, "ssid=", name, sizeof(name)) == 0 &&
+            name[0]) {
             if (connected) {
                 *connected = 1;
             }
             if (ssid && cap) {
-                size_t n = nl ? (size_t)(nl - (q + 5)) : strlen(q + 5);
-
-                if (n >= cap) {
-                    n = cap - 1;
-                }
-                memcpy(ssid, q + 5, n);
-                ssid[n] = '\0';
+                snprintf(ssid, cap, "%s", name);
             }
             return;
         }
