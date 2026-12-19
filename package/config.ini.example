@@ -22,8 +22,8 @@ read_timeout = 60
 
 [reader]
 ; Tuned on a 1072 px wide KPW3: font_size is one em (like CSS), 40 px gives
-; ~24 characters a line. Swipe up/down inside the reader to change it on the
-; spot; the new value is saved back into this file.
+; ~24 characters a line. Change typography in the reader menu -> 排版设置;
+; the new values are saved back into this file.
 font_size = 40
 line_height = 1.65
 margin_h = 56

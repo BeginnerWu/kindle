@@ -2,7 +2,7 @@
  * quickpanel.c — Kindle-style pull-down quick settings + settings pages.
  *
  * Everything is drawn in the app's 8bpp grayscale canvas. The overlay saves
- * the canvas under it, dims the page, draws the dark sheet and restores the
+ * the canvas under it, dims the page, draws the light sheet and restores the
  * original canvas when closed, so screens underneath do not need to repaint.
  */
 #ifndef _GNU_SOURCE
@@ -28,18 +28,20 @@
 
 #define QP_TOP_ZONE 48
 
-/* colours from the confirmed mockups */
-#define C_PANEL 26
-#define C_CARD 42
-#define C_EDGE 92
-#define C_TXT 238
-#define C_MUTED 158
-#define C_ACTIVE 228
-#define C_ACTIVE_FG 22
+/* Light e-ink palette: pale sheet, white cards and a clearly darker border
+ * so every card and page edge reads on the 16-shade panel. */
+#define C_PANEL 232
+#define C_CARD 252
+#define C_EDGE 112
+#define C_TXT 20
+#define C_MUTED 84
+#define C_ACTIVE 252
+#define C_ACTIVE_EDGE 20
+#define C_ACTIVE_FG 20
 #define C_ACTIVE_MUTED 84
-#define C_TRACK_OFF 82
-#define C_KNOB_OFF 204
-#define C_SEP 72
+#define C_TRACK_OFF 176
+#define C_KNOB 252
+#define C_SEP 164
 #define C_DIM_DIV 2
 
 enum {
@@ -81,6 +83,7 @@ typedef struct {
     char wifi_ssid[96];
     lr_wifi_net nets[LR_WIFI_MAX];
     int nnets;
+    int scan_failed;
 
     int bl_max;
     int bl;
@@ -446,8 +449,8 @@ static void paint_icon(lr_canvas *c, int kind, int cx, int cy,
 
 static void paint_toggle(lr_canvas *c, int x, int y, int on)
 {
-    unsigned char track = on ? C_ACTIVE_FG : C_TRACK_OFF;
-    unsigned char knob = on ? C_ACTIVE : C_KNOB_OFF;
+    unsigned char track = on ? C_ACTIVE_EDGE : C_TRACK_OFF;
+    unsigned char knob = C_KNOB;
     int kx = x + (on ? 62 : 22);
 
     fill_rrect(c, x, y, 84, 44, 22, track);
@@ -470,7 +473,7 @@ static void panel_base(lr_canvas *c, int ph)
 
 static void draw_handle(lr_canvas *c)
 {
-    fill_rrect(c, panel_w() / 2 - 56, 16, 112, 8, 4, 104);
+    fill_rrect(c, panel_w() / 2 - 56, 16, 112, 8, 4, C_EDGE);
 }
 
 static void draw_back_button(lr_canvas *c, int *hit)
@@ -516,7 +519,7 @@ static void paint_tile(lr_canvas *c, int x, int y, int w, int h,
                        int active, int toggle, int arrow)
 {
     unsigned char bg = active ? C_ACTIVE : C_CARD;
-    unsigned char edge = active ? C_ACTIVE : C_EDGE;
+    unsigned char edge = active ? C_ACTIVE_EDGE : C_EDGE;
     unsigned char fg = active ? C_ACTIVE_FG : C_TXT;
     unsigned char sub = active ? C_ACTIVE_MUTED : C_MUTED;
     int ix = x + 56;
@@ -607,13 +610,13 @@ static void paint_brightness(lr_canvas *c, int by)
     thick_line(c, plus_x + 32, btn_y + 20, plus_x + 32, btn_y + 44, 5,
                C_TXT);
 
-    fill_rrect(c, left, cy - 5, right - left, 10, 5, 86);
+    fill_rrect(c, left, cy - 5, right - left, 10, 5, C_TRACK_OFF);
     frac = g.bl_max > 0 ? g.bl * 100 / g.bl_max : 0;
     kx = left + (right - left) * frac / 100;
     if (kx > left) {
         fill_rrect(c, left, cy - 5, kx - left, 10, 5, C_TXT);
     }
-    lr_canvas_fill_circle(c, kx, cy, 24, C_PANEL);
+    lr_canvas_fill_circle(c, kx, cy, 24, C_CARD);
     lr_canvas_fill_circle(c, kx, cy, 20, C_TXT);
     lr_canvas_fill_circle(c, left - 4, cy + 48, 5, C_MUTED);
     lr_canvas_fill_circle(c, right + 4, cy + 48, 8, C_MUTED);
@@ -684,19 +687,20 @@ static void paint_wifi_row(lr_canvas *c, int x, int y, int w, int h,
 {
     int bx;
     int i;
+    unsigned char rowbg = n->current ? C_CARD : C_PANEL;
 
     if (n->current) {
-        outline_rrect(c, x, y, w, h, 16, 2, C_EDGE, 54);
+        outline_rrect(c, x, y, w, h, 16, 2, C_EDGE, C_CARD);
     }
     text_left_fit(c, g.fbig, x + 36, y + 20, w - 220, n->ssid, C_TXT);
     text_left_fit(c, g.fsmall, x + 36, y + 66, w - 220,
                   n->current ? "已连接 · 信号强" : (n->locked ? "加密网络" : "开放网络"),
-                  n->current ? 196 : C_MUTED);
+                  n->current ? C_TXT : C_MUTED);
 
     bx = x + w - 152;
     for (i = 0; i < 4; i++) {
         int hh = 12 + i * 9;
-        unsigned char v = i < n->signal ? C_TXT : 86;
+        unsigned char v = i < n->signal ? C_TXT : C_TRACK_OFF;
 
         fill_rrect(c, bx + i * 17, y + 68 - hh, 10, hh, 3, v);
     }
@@ -704,7 +708,7 @@ static void paint_wifi_row(lr_canvas *c, int x, int y, int w, int h,
         int lx = x + w - 68;
         int ly = y + 42;
 
-        outline_rrect(c, lx - 10, ly - 2, 20, 17, 4, 3, C_MUTED, C_PANEL);
+        outline_rrect(c, lx - 10, ly - 2, 20, 17, 4, 3, C_MUTED, rowbg);
         draw_arc(c, lx, ly - 2, 6, 180.0 * M_PI / 180.0,
                  360.0 * M_PI / 180.0, 3, C_MUTED);
     }
@@ -736,7 +740,9 @@ static void paint_wifi(lr_canvas *c)
 
     if (g.nnets <= 0) {
         text_center_fit(c, g.fsmall, w / 2, ry + 2 * rh, cw - 80,
-                        "未发现网络，点刷新列表重试", C_MUTED);
+                        g.scan_failed ? "扫描失败，点刷新列表重试"
+                                      : "未发现网络，点刷新列表重试",
+                        g.scan_failed ? C_TXT : C_MUTED);
     }
     for (i = 0; i < g.nnets && i < 5; i++) {
         paint_wifi_row(c, m, ry + i * (rh + 6), cw, rh, &g.nets[i]);
@@ -973,7 +979,7 @@ static void paint_about(lr_canvas *c)
     bx = m + 36;
     bw = cw - 72;
     by = sy + 100;
-    fill_rrect(c, bx, by, bw, 18, 9, 78);
+    fill_rrect(c, bx, by, bw, 18, 9, C_TRACK_OFF);
     if (g.sto.total > 0 && g.sto.used > 0) {
         fw = (int)((unsigned long long)bw * g.sto.used / g.sto.total);
         if (fw < 1) {
@@ -1072,12 +1078,28 @@ static void refresh_backlight_state(void)
 static void load_networks(void)
 {
     int n = lr_hw_wifi_scan(g.nets, LR_WIFI_MAX);
+    int i;
 
     if (n < 0) {
-        g.nnets = 0;
-        snprintf(g.notice, sizeof(g.notice), "%s", "扫描 Wi-Fi 失败");
-    } else {
-        g.nnets = n;
+        /* Keep any list already on screen; the notice explains the failure. */
+        g.scan_failed = 1;
+        return;
+    }
+    if (n > LR_WIFI_MAX) {
+        n = LR_WIFI_MAX;
+    }
+    g.scan_failed = 0;
+    g.nnets = n;
+    /* Strongest first, so the five visible rows are the best candidates. */
+    for (i = 1; i < n; i++) {
+        lr_wifi_net t = g.nets[i];
+        int j = i - 1;
+
+        while (j >= 0 && g.nets[j].signal < t.signal) {
+            g.nets[j + 1] = g.nets[j];
+            j--;
+        }
+        g.nets[j + 1] = t;
     }
 }
 
@@ -1187,10 +1209,13 @@ static void main_tap(int x, int y)
                      "飞行模式已开启，先关闭飞行模式");
             return;
         }
+        /* Always open the Wi-Fi page; a failed scan is shown inside it
+         * instead of keeping the user on the main panel. */
+        g.state = QP_WIFI;
+        refresh_wifi_state();
         load_networks();
-        if (g.nnets >= 0 && !g.notice[0]) {
-            refresh_wifi_state();
-            g.state = QP_WIFI;
+        if (g.scan_failed) {
+            snprintf(g.notice, sizeof(g.notice), "%s", "扫描 Wi-Fi 失败");
         }
         return;
     }
@@ -1270,9 +1295,14 @@ static void wifi_connect_to(const lr_wifi_net *n)
     snprintf(g.notice, sizeof(g.notice), "%s", "正在连接…");
     qp_paint();
     if (lr_hw_wifi_connect(n->ssid, pass, locked, err, sizeof(err)) == 0) {
+        int i;
+
+        for (i = 0; i < g.nnets; i++) {
+            g.nets[i].current = strcmp(g.nets[i].ssid, n->ssid) == 0;
+        }
         snprintf(g.notice, sizeof(g.notice), "已连接 %s", n->ssid);
         refresh_wifi_state();
-        load_networks();
+        load_networks(); /* keep the connection notice, even if rescans fail */
     } else {
         snprintf(g.notice, sizeof(g.notice), "连接失败：%s",
                  err[0] ? err : "未知错误");
@@ -1302,11 +1332,8 @@ static void wifi_tap(int x, int y)
     if (hit_rect(x, y, m, refresh_y, cw, 76)) {
         load_networks();
         refresh_wifi_state();
-        if (g.notice[0] == '\0' || strstr(g.notice, "扫描")) {
-            if (!g.notice[0]) {
-                snprintf(g.notice, sizeof(g.notice), "%s", "网络列表已刷新");
-            }
-        }
+        snprintf(g.notice, sizeof(g.notice), "%s",
+                 g.scan_failed ? "扫描 Wi-Fi 失败" : "网络列表已刷新");
         return;
     }
     if (y >= ry && y < ry + 5 * (rh + 6)) {
@@ -1554,66 +1581,90 @@ static void qp_close(void)
     g.in_panel = 0;
 }
 
+static void qp_run(void)
+{
+    lr_screen *scr = g.scr;
+
+    if (!scr || !scr->touch_open || g.in_panel) {
+        return;
+    }
+    if (!g.bg || g.bg_len != scr->fb.w * (size_t)scr->fb.h) {
+        g.bg_len = scr->fb.w * (size_t)scr->fb.h;
+        free(g.bg);
+        g.bg = lr_xmalloc(g.bg_len);
+    }
+    memcpy(g.bg, scr->cv.px, g.bg_len);
+    g.in_panel = 1;
+    qp_paint();
+    while (g.in_panel) {
+        lr_touch_ev pev;
+        int got;
+
+        if (qp_stopped()) {
+            g.in_panel = 0;
+            break;
+        }
+        got = lr_touch_wait_raw(&scr->touch, 500, &pev);
+        if (got < 0) {
+            g.in_panel = 0;
+            break;
+        }
+        if (!got) {
+            continue;
+        }
+        if (pev.kind == LR_GESTURE_LONG) {
+            g.in_panel = 0;
+            break;
+        }
+        if (pev.kind == LR_GESTURE_TAP) {
+            qp_tap(pev.x, pev.y);
+        } else if (pev.kind == LR_GESTURE_SWIPE_LEFT ||
+                   pev.kind == LR_GESTURE_SWIPE_RIGHT) {
+            qp_drag(&pev);
+        }
+        if (g.in_panel) {
+            qp_paint();
+        }
+    }
+    memcpy(scr->cv.px, g.bg, g.bg_len);
+    lr_screen_present(scr, 1);
+}
+
+static void qp_begin(void)
+{
+    g.state = QP_MAIN;
+    g.notice[0] = '\0';
+    g.nnets = 0;
+    g.scan_failed = 0;
+    refresh_wifi_state();
+    refresh_backlight_state();
+}
+
 static int qp_filter(void *ctx, lr_touch_ev *ev)
 {
-    lr_screen *scr = (lr_screen *)ctx;
-
-    (void)scr;
-    if (g.busy || !g.scr) {
+    (void)ctx;
+    if (g.busy || !g.scr || g.in_panel) {
         return 0;
     }
-    if (ev->kind == LR_GESTURE_TAP && ev->y >= 0 &&
-        ev->y < QP_TOP_ZONE) {
-        g.in_panel = 1;
-        g.state = QP_MAIN;
-        g.notice[0] = '\0';
-        g.nnets = 0;
-        if (!g.bg || g.bg_len != g.scr->fb.w * (size_t)g.scr->fb.h) {
-            g.bg_len = g.scr->fb.w * (size_t)g.scr->fb.h;
-            free(g.bg);
-            g.bg = lr_xmalloc(g.bg_len);
-        }
-        memcpy(g.bg, g.scr->cv.px, g.bg_len);
-        refresh_wifi_state();
-        refresh_backlight_state();
-        qp_paint();
-        while (g.in_panel) {
-            lr_touch_ev pev;
-            int got;
-
-            if (qp_stopped()) {
-                g.in_panel = 0;
-                break;
-            }
-            got = lr_touch_wait_raw(&g.scr->touch, 500, &pev);
-            if (got < 0) {
-                g.in_panel = 0;
-                break;
-            }
-            if (!got) {
-                continue;
-            }
-            if (pev.kind == LR_GESTURE_LONG) {
-                g.in_panel = 0;
-                break;
-            }
-            if (pev.kind == LR_GESTURE_TAP) {
-                qp_tap(pev.x, pev.y);
-            } else if (pev.kind == LR_GESTURE_SWIPE_LEFT ||
-                       pev.kind == LR_GESTURE_SWIPE_RIGHT) {
-                qp_drag(&pev);
-            }
-            if (g.in_panel) {
-                qp_paint();
-            }
-        }
-        if (g.scr && g.bg) {
-            memcpy(g.scr->cv.px, g.bg, g.bg_len);
-            lr_screen_present(g.scr, 1);
-        }
+    if ((ev->kind == LR_GESTURE_TAP || ev->kind == LR_GESTURE_SWIPE_DOWN) &&
+        ev->y >= 0 && ev->y < QP_TOP_ZONE) {
+        qp_begin();
+        qp_run();
         return 1;
     }
     return 0;
+}
+
+/* Open the panel from a screen's own header tap. The reading page calls
+ * this for its whole header band, so the panel stays reachable even when a
+ * tap lands a little below the global 48 px strip. */
+void lr_quickpanel_open(void)
+{
+    if (g.busy || !g.scr || !g.scr->touch_open || g.in_panel) {
+        return;
+    }
+    qp_begin();
+    qp_run();
 }
 
 void lr_quickpanel_init(lr_screen *scr, lr_config *cfg,

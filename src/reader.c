@@ -4265,22 +4265,37 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
             continue;
         }
 
-        /* RM_PAGE: taps turn pages and the middle fifth opens the menu;
-         * horizontal swipes turn pages too. Font size lives only in the
-         * typography panel now. */
+        /* RM_PAGE: only a tap inside the central region of the screen opens
+         * the reading menu; the header band opens quick settings, the left
+         * and right thirds turn pages, and taps in the middle column above
+         * or below the central region do nothing. Font size lives only in
+         * the typography panel now. */
         switch (ev.kind) {
         case LR_GESTURE_TAP:
-            if (ev.x > scr->fb.w * 3 / 5) {
-                next = st.page + 1;
-            } else if (ev.x < scr->fb.w * 2 / 5) {
-                next = st.page - 1;
-            } else {
+        {
+            int cx0 = scr->fb.w * 2 / 5;
+            int cx1 = scr->fb.w * 3 / 5;
+            int cy0 = scr->fb.h / 4;
+            int cy1 = scr->fb.h * 3 / 4;
+
+            if (ev.y < st.body_top) {
+                lr_quickpanel_open();
+                continue;
+            }
+            if (ev.x >= cx0 && ev.x <= cx1 && ev.y >= cy0 &&
+                ev.y <= cy1) {
                 st.mode = RM_MENU;
                 clear_notice(&st);
                 repaint_view(&st, 1);
                 continue;
             }
+            if (ev.x > scr->fb.w * 3 / 5) {
+                next = st.page + 1;
+            } else if (ev.x < scr->fb.w * 2 / 5) {
+                next = st.page - 1;
+            }
             break;
+        }
         case LR_GESTURE_SWIPE_LEFT:
             next = st.page + 1;
             break;

@@ -1,18 +1,83 @@
-lightreader 0.8.1 - no footers anywhere, menu Close returns to the shelf (KUAL)
+lightreader 0.8.3 - login page, switch account, quick settings, Wi-Fi/brightness (KUAL)
 =====================================================================================================================
 
 Target: Kindle Paperwhite 3 (KPW3, 7th gen), armel, firmware 5.16.2.1.1
 Requires: jailbreak + KUAL. Nothing here touches the system partition.
 
-0.7.0 reads from the LightReading server (login, shelf, SSE table of contents,
-chapter HTML, progress sync, bookmarks, covers and illustrations, personal and
-public library, shelf folders and notes/highlights) and caches the shelf, TOC,
-chapters, progress, bookmarks, notes and image bytes under
-/mnt/us/lightreader/cache/ so already-fetched books can be read with no
-network. 0.6.1 fixed page-turn refreshes; 0.6.0 added covers, illustrations,
-the reader status bar and shelf folders; 0.5.0 added the reading menu, themes,
-typography and bookmarks; 0.4.1 fixed progress units/throttle; 0.3.0 connected
-the network path; 0.2.0 was the local text kernel.
+0.8.3 reads from the LightReading server (login screen, shelf, SSE table of
+contents, chapter HTML, progress sync, bookmarks, covers and illustrations,
+personal and public library, shelf folders, notes/highlights, quick settings
+with flight mode/Wi-Fi/brightness/sync, saved auto-login and account
+switching) and caches the shelf, TOC, chapters, progress, bookmarks, notes and
+image bytes under /mnt/us/lightreader/cache/ so already-fetched books can be
+read with no network. 0.8.2 added the global quick settings panel; 0.8.1
+removed all footers and made Close return to the shelf; 0.8.0 added the
+progress header and the typography redesign; 0.7.0 completed P2 (keyboard,
+library, shelf management, notes); 0.6.1 fixed page-turn refreshes; 0.6.0
+added covers, illustrations, the reader status bar and shelf folders; 0.5.0
+added the reading menu, themes, typography and bookmarks; 0.4.1 fixed progress
+units/throttle; 0.3.0 connected the network path; 0.2.0 was the local text
+kernel.
+
+New in 0.8.3:
+- Full-screen login page (src/login.c). On startup, if config.ini is missing
+  url/username/password (or the saved url does not parse), the login form is
+  shown: server address / username / password (masked with "*") and a "登录"
+  button, no footer hint. Each field opens the in-screen keyboard (cancel
+  keeps the old value). A server address without a scheme gets http:// added
+  automatically; https:// is rejected with "当前版本不支持 https://".
+- A successful login validates the three fields, calls POST /api/auth/login,
+  writes [server] url/username/password back into config.ini (comments and
+  other keys kept) and enters the shelf with the returned token without
+  logging in a second time. A complete config logs in automatically on later
+  starts, with no login page.
+- Leaving url empty still falls back to the local sample.txt reader.
+- Switch account: quick settings -> 设置 -> 用户管理 -> 切换账号 opens the
+  login page titled "切换账号" (server prefilled, username/password blank,
+  with a "返回" button; a long press cancels too). Cancelling keeps the
+  current account ("已取消切换账号"); success saves the new account,
+  reconnects and shows "已切换账号 · <user>".
+
+New in 0.8.2:
+- Global quick settings panel (src/quickpanel.c + src/hw.c): tap the top
+  48 px strip (or swipe down from it) on any app screen (not the login page
+  or an open keyboard), or
+  anywhere on the reading page's header band, to pull down a light sheet
+  (pale panel, white cards, dark borders separating cards and page edges)
+  that dims the page underneath. Closing it ("收起", tap below the sheet,
+  tap the top strip again, or long press) restores the saved canvas, so the
+  page underneath does not repaint; it can be reopened from the top.
+  It stays open over whatever screen is showing, including the reader.
+- Tiles: 飞行模式 (flight mode), Wi-Fi, 设置 (Settings), 同步 (Sync), and a
+  brightness card showing current / max with - / + buttons (+-1 each) and a
+  slider (tap or horizontal drag; writes lipc-set-prop com.lab126.powerd
+  flIntensity, falling back to /sys/class/backlight/max77696-bl/brightness).
+- Flight mode is the only radio switch (lipc-set-prop com.lab126.wifid
+  enable). The Wi-Fi card shows "已连接 · SSID" or "未连接 · 点击选择网络"
+  (or "飞行模式已开启" while in flight mode) and always opens the network
+  list (a failed scan stays on the list page with a "扫描 Wi-Fi 失败"
+  message instead of blocking entry; up to 5 networks sorted by signal;
+  open networks connect directly, secured ones ask for the password with
+  the in-screen keyboard; "刷新列表" rescans; "返回" goes back to the
+  panel). Backed by wpa_cli -i wlan0 (scans poll scan_results for about two
+  seconds and also trigger lipc-set-prop com.lab126.wifid scan 1); a status
+  line at the bottom shows connecting / connected / errors.
+- The reading page wakes the reading menu only when the tap is inside the
+  screen's central region (middle 20% horizontally and middle 50%
+  vertically); left/right thirds still turn pages and the header band opens
+  quick settings instead.
+- 同步 logs in again and pushes pending progress. 设置 opens a settings page:
+  * 服务器设置: edit [server] url with the keyboard, validated (https://
+    rejected), saved to config.ini, then reconnects and reloads the shelf.
+  * 用户管理: current account + 切换账号 (see 0.8.3).
+  * 关于本机: device name, model, firmware, masked serial (first 4 + "****"
+    + last 4) and storage usage (bar, used/total/percent, free space,
+    lightreader cache size, other data).
+- Row-end "选项" buttons in the library and shelf-folder lists became a
+  three-dot icon (same hit box).
+- Touch gained a global gesture filter (lr_touch_set_filter /
+  lr_touch_wait_raw) so the panel can intercept the top-strip tap; ui.c
+  gained an antialiased circle helper for icons, dots and the slider knob.
 
 New in 0.8.1:
 - The reading menu's top-left back icon is gone. The "关闭" (Close) button now
@@ -161,8 +226,9 @@ New in 0.6.0:
   e-ink Kindle has no keyboard and no Chinese IME) and a cover-wall layout (the
   shelf is a list with thumbnails).
 
-Known deferred: P1.2 offline cache still awaits an on-device retest (it was
-not possible to toggle Wi-Fi on the Kindle during this round).
+Known deferred: P1.2 offline cache still awaits an on-device retest (Wi-Fi
+could not be toggled on the Kindle during the earlier rounds; 0.8.2 added
+flight mode / Wi-Fi controls in quick settings, so it can be retested now).
 
 New in 0.5.0:
 - Reading menu: tap the middle 20% of the page in the reader to open a 2x3
@@ -193,8 +259,9 @@ New in 0.5.0:
 - The shelf parser and cache now also keep each book's cover path for a
   later P2 batch (cover/image rendering is not in 0.5.0 yet).
 
-Known deferred: P1.2 offline cache still awaits an on-device retest (it was
-not possible to toggle Wi-Fi on the Kindle during this round).
+Known deferred: P1.2 offline cache still awaits an on-device retest (Wi-Fi
+could not be toggled on the Kindle during the earlier rounds; 0.8.2 added
+flight mode / Wi-Fi controls in quick settings, so it can be retested now).
 
 Fixed in 0.4.1 (found while verifying P1.1 on the device):
 - Progress now matches the App's units: chapter_percent is 0..100 with one
@@ -246,8 +313,12 @@ To read with another face, drop a .ttf/.ttc/.otf into /mnt/us/lightreader/fonts
 The live config is always /mnt/us/lightreader/config.ini, never the copy next
 to the program. On first launch the app copies config.ini.example there, or an
 edited config.ini you left in /mnt/us/extensions/lightreader/ if there is one,
-so the obvious place works the first time. After that, edit
-/mnt/us/lightreader/config.ini over USB.
+so the obvious place works the first time. If [server] url is set but the
+username or password is missing (or the saved url is invalid), the app shows
+the full-screen login page instead: fill server URL / username / password
+with the in-screen keyboard, and a successful login writes [server] back into
+config.ini; later starts log in automatically with no login page. You can
+still edit /mnt/us/lightreader/config.ini over USB.
 
     [server]
     url = http://192.168.32.10:58082
@@ -256,7 +327,8 @@ so the obvious place works the first time. After that, edit
 
 Only plain http:// is supported (no TLS in the binary). Both url and the two
 credentials are required: the server answers HTTP 400 when either field is
-empty, which the launcher reports as "check config.ini".
+empty, which the login page and the self-test report. If [server] url itself
+is empty, the launcher skips the app and draws the local sample.txt instead.
 
     [reader]
     font_size = 40
@@ -302,11 +374,21 @@ KUAL -> 轻阅读 -> "打开书架 / 阅读器"
   title and "page/total · 全书 N% · 本章 M%" on the right. Tap right/left or
   swipe left/right to turn pages; chapters advance at the end. Vertical swipes
   and long presses on the reading page do nothing.
-  Tap the middle 20% of the page to open the 2x4 reading menu: TOC, Add
-  bookmark, Bookmarks, Notes, Text select, Typography, Theme, Close. Tap
-  "关闭" to return straight to the shelf (0.8.1 removed the old header back
-  icon). Tap outside the menu or long press to close it. Tap TOC, then tap a
-  chapter to jump; long press or tap the TOC header to go back to the shelf.
+  Tap the screen's central region (middle 20% horizontally AND middle 50%
+  vertically) to open the 2x4 reading menu: TOC, Add bookmark, Bookmarks,
+  Notes, Text select, Typography, Theme, Close. Tap "关闭" to return straight
+  to the shelf (0.8.1 removed the old header back icon). Tap outside the menu
+  or long press to close it. Tap TOC, then tap a chapter to jump; long press
+  or tap the TOC header to go back to the shelf.
+  Tap anywhere on the reading page's header band (above the body text) or the
+  global top 48 px strip to open the light quick settings sheet (see New in
+  0.8.2 above): flight mode, Wi-Fi list, brightness, Sync, and Settings
+  (server URL, user management -> 切换账号, about device). "收起", tapping
+  below the sheet, tapping the top strip again or a long press closes it and
+  restores the page underneath; it can be reopened from the top afterwards.
+  In Settings -> 用户管理 -> 切换账号 the login page opens again (titled
+  "切换账号", with a "返回" button); cancel keeps the current account and a
+  successful login saves the new one and reloads the shelf.
   The Typography panel has a back arrow + title, seven rows (font, size, line
   height, left/right margin, top/bottom margin, alignment, theme) and a
   "完成" button; changes apply immediately and are saved to config.ini.
@@ -326,7 +408,8 @@ KUAL -> 轻阅读 -> "打开书架 / 阅读器"
   and "刷新" (reload the shelf; also reconnects while offline). All of these
   are described in detail at the top of this file. No screen has a footer
   since 0.8.1.
-  Without [server] credentials it falls back to drawing sample.txt.
+  Without [server] url it falls back to drawing sample.txt (with a URL but
+  missing username/password it shows the login page instead).
 
   Offline: the shelf, TOCs, chapters, bookmarks and progress already fetched
   are kept in /mnt/us/lightreader/cache/. If login fails at startup but a
@@ -335,8 +418,8 @@ KUAL -> 轻阅读 -> "打开书架 / 阅读器"
   locally as pending until the next online session. Tap the shelf's "刷新"
   button to try reconnecting; pending progress is then pushed with force:true.
   A chapter that was never cached can only be read once the network is back.
-  Note: the offline-cache retest on the device is deferred (Wi-Fi could not
-  be toggled during the 0.5.0 round).
+  Note: the offline-cache retest on the device is deferred (0.8.2 added
+  flight mode / Wi-Fi controls in quick settings so it can be retested).
 
   The launcher stops the Kindle UI job (lab126_gui) for as long as the reader
   owns the screen: the framework would otherwise keep painting the home/store
@@ -366,9 +449,11 @@ c) Page turns are fast, the page is fully replaced (no part of the previous
    page, the home screen or the store survives), and the image does not smear;
    every 8th turn flashes the whole screen (ghosting cleanup, not a bug).
 d) Taps near the left/right edge (or horizontal swipes) turn pages. Tap the
-   middle to open the menu; tap "关闭" to return to the shelf (there is no
-   header back icon and no footer). Tap "目录" for the TOC, where a long press
-   or a tap on the header returns to the shelf.
+   screen's central region (middle 20% horizontally and middle 50%
+   vertically) to open the reading menu; tap "关闭" to return to the shelf
+   (there is no header back icon and no footer). Tap the TOC header or long
+   press on the TOC to return to the shelf. Tapping the reading page's header
+   band opens quick settings instead of the reading menu.
 e) Open the menu -> 排版设置: changing the font row cycles the reading face
    and keeps the same paragraph; size/margins/line height/alignment/theme
    apply immediately and survive a restart (check config.ini [reader]).

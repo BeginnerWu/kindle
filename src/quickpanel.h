@@ -28,5 +28,8 @@ typedef struct {
 void lr_quickpanel_init(lr_screen *scr, lr_config *cfg,
                         const char *config_path,
                         const lr_quick_hooks *hooks);
+/* Open the panel directly (used by the reader's header tap). No-op when the
+ * touch device is unavailable or the panel is already open. */
+void lr_quickpanel_open(void);
 
 #endif /* LR_QUICKPANEL_H */

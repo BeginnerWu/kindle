@@ -293,6 +293,14 @@ void lr_hw_wifi_current(char *ssid, size_t cap, int *connected)
         if (connected) {
             *connected = 1;
         }
+    } else if (run_cmd("lipc-get-prop com.lab126.wifid currentEssid "
+                       "2>/dev/null", buf, sizeof(buf)) == 0 && buf[0]) {
+        if (ssid && cap) {
+            snprintf(ssid, cap, "%s", buf);
+        }
+        if (connected) {
+            *connected = 1;
+        }
     }
 }
 
@@ -324,104 +332,113 @@ static int scan_has(const lr_wifi_net *out, int n, const char *ssid)
 
 int lr_hw_wifi_scan(lr_wifi_net *out, int max)
 {
-    FILE *f;
-    char line[512];
-    int n = 0;
-    int saw_header = 0;
-    int status;
-    int rc;
     char cur_ssid[96];
     int cur_connected = 0;
+    int attempt;
+    int n = 0;
+    int saw_header = 0;
 
     if (!out || max <= 0) {
         return -1;
     }
     lr_hw_wifi_current(cur_ssid, sizeof(cur_ssid), &cur_connected);
+    /* Ask both wpa_supplicant and (as a fallback) wifid to start a scan; the
+     * results are not ready immediately, so poll for a few seconds. */
     run_cmd("wpa_cli -i wlan0 scan >/dev/null 2>&1", NULL, 0);
-    usleep(250000);
-    f = popen("wpa_cli -i wlan0 scan_results 2>/dev/null", "r");
-    if (!f) {
-        return -1;
-    }
-    while (fgets(line, sizeof(line), f)) {
-        char *p1;
-        char *p2;
-        char *p3;
-        char *p4;
-        char *name;
-        int dbm;
-        int bars;
-        int locked;
-        int idx;
-        size_t len;
+    run_cmd("lipc-set-prop com.lab126.wifid scan 1 >/dev/null 2>&1", NULL, 0);
+    for (attempt = 0; attempt < 8; attempt++) {
+        FILE *f;
+        char line[512];
+        int status;
+        int rc;
 
-        if (strncmp(line, "bssid", 5) == 0 &&
-            strstr(line, "signal")) {
-            saw_header = 1;
+        usleep(attempt == 0 ? 400000 : 250000);
+        n = 0;
+        saw_header = 0;
+        f = popen("wpa_cli -i wlan0 scan_results 2>/dev/null", "r");
+        if (!f) {
             continue;
         }
-        if (strncmp(line, "Selected interface", 18) == 0) {
-            continue;
-        }
-        p1 = strchr(line, '\t');
-        if (!p1) {
-            continue;
-        }
-        p2 = strchr(p1 + 1, '\t');
-        if (!p2) {
-            continue;
-        }
-        p3 = strchr(p2 + 1, '\t');
-        if (!p3) {
-            continue;
-        }
-        p4 = strchr(p3 + 1, '\t');
-        if (!p4) {
-            continue;
-        }
-        *p1 = *p2 = *p3 = *p4 = '\0';
-        name = p4 + 1;
-        trim_line(name);
-        len = strlen(name);
-        if (len == 0) {
-            continue;
-        }
-        dbm = atoi(p2 + 1);
-        bars = signal_bars(dbm);
-        locked = (strstr(p3 + 1, "WPA") || strstr(p3 + 1, "RSN") ||
-                  strstr(p3 + 1, "WEP") || strstr(p3 + 1, "SAE"))
-                     ? 1
-                     : 0;
-        idx = scan_has(out, n, name);
-        if (idx >= 0) {
-            if (bars > out[idx].signal) {
-                out[idx].signal = bars;
+        while (fgets(line, sizeof(line), f)) {
+            char *p1;
+            char *p2;
+            char *p3;
+            char *p4;
+            char *name;
+            int dbm;
+            int bars;
+            int locked;
+            int idx;
+            size_t len;
+
+            if (strncmp(line, "bssid", 5) == 0 &&
+                strstr(line, "signal")) {
+                saw_header = 1;
+                continue;
             }
-            if (locked) {
-                out[idx].locked = 1;
+            if (strncmp(line, "Selected interface", 18) == 0) {
+                continue;
             }
-            if (cur_connected && strcmp(name, cur_ssid) == 0) {
-                out[idx].current = 1;
+            p1 = strchr(line, '\t');
+            if (!p1) {
+                continue;
             }
-            continue;
+            p2 = strchr(p1 + 1, '\t');
+            if (!p2) {
+                continue;
+            }
+            p3 = strchr(p2 + 1, '\t');
+            if (!p3) {
+                continue;
+            }
+            p4 = strchr(p3 + 1, '\t');
+            if (!p4) {
+                continue;
+            }
+            *p1 = *p2 = *p3 = *p4 = '\0';
+            name = p4 + 1;
+            trim_line(name);
+            len = strlen(name);
+            if (len == 0) {
+                continue;
+            }
+            dbm = atoi(p2 + 1);
+            bars = signal_bars(dbm);
+            locked = (strstr(p3 + 1, "WPA") || strstr(p3 + 1, "RSN") ||
+                      strstr(p3 + 1, "WEP") || strstr(p3 + 1, "SAE"))
+                         ? 1
+                         : 0;
+            idx = scan_has(out, n, name);
+            if (idx >= 0) {
+                if (bars > out[idx].signal) {
+                    out[idx].signal = bars;
+                }
+                if (locked) {
+                    out[idx].locked = 1;
+                }
+                if (cur_connected && strcmp(name, cur_ssid) == 0) {
+                    out[idx].current = 1;
+                }
+                continue;
+            }
+            if (n >= max) {
+                continue;
+            }
+            memset(&out[n], 0, sizeof(out[n]));
+            snprintf(out[n].ssid, sizeof(out[n].ssid), "%s", name);
+            out[n].signal = bars;
+            out[n].locked = locked;
+            out[n].current =
+                cur_connected && strcmp(name, cur_ssid) == 0;
+            n++;
         }
-        if (n >= max) {
-            continue;
+        status = pclose(f);
+        rc = status != -1 && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+        if (n > 0 || (saw_header && rc == 0)) {
+            return n;
         }
-        memset(&out[n], 0, sizeof(out[n]));
-        snprintf(out[n].ssid, sizeof(out[n].ssid), "%s", name);
-        out[n].signal = bars;
-        out[n].locked = locked;
-        out[n].current =
-            cur_connected && strcmp(name, cur_ssid) == 0;
-        n++;
     }
-    status = pclose(f);
-    rc = status != -1 && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
-    if (!saw_header && rc != 0) {
-        return -1;
-    }
-    return n;
+    return saw_header ? 0 : -1;
 }
 
 /* Shell-quote one argument. */
