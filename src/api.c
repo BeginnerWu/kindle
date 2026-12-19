@@ -432,6 +432,23 @@ void lr_api_folders_free(lr_folder *folders)
     free(folders);
 }
 
+/* A PDF's table of contents is optional: the server may answer format=pdf
+ * with an empty toc array, and the reader uses the PDF page count instead. */
+static int toc_format_is_pdf(const char *fmt)
+{
+    if (!fmt) {
+        return 0;
+    }
+    while (*fmt == ' ' || *fmt == '\t') {
+        fmt++;
+    }
+    return (fmt[0] == 'p' || fmt[0] == 'P') &&
+           (fmt[1] == 'd' || fmt[1] == 'D') &&
+           (fmt[2] == 'f' || fmt[2] == 'F') &&
+           (fmt[3] == '\0' || fmt[3] == ' ' || fmt[3] == '\t' ||
+            fmt[3] == '\r' || fmt[3] == '\n');
+}
+
 static void fill_toc(lr_toc *toc, const lr_json *v)
 {
     const lr_json *arr = lr_json_get(v, "toc");
@@ -557,7 +574,7 @@ static int parse_toc_stream(const char *body, size_t len, lr_toc *out,
     }
     if (complete) {
         fill_toc(out, complete);
-        if (out->count == 0) {
+        if (out->count == 0 && !toc_format_is_pdf(out->format)) {
             snprintf(err, cap, "目录数据为空");
             goto out;
         }
@@ -577,7 +594,7 @@ static int parse_toc_stream(const char *body, size_t len, lr_toc *out,
         }
         fill_toc(out, v);
         lr_json_free(v);
-        if (out->count == 0) {
+        if (out->count == 0 && !toc_format_is_pdf(out->format)) {
             snprintf(err, cap, "目录数据为空");
             goto out;
         }
