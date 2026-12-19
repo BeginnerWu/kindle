@@ -30,8 +30,17 @@ New in 0.9.0:
   through 已关闭 / 1 分钟 / 5 分钟 / 10 分钟 / 30 分钟 and saves the value back
   to config.ini [device] keeping comments, touch_device, flip_touch and every
   other section.
-- Manual sleep: a full-width 休眠 button (crescent icon) at the bottom of the
-  quick settings main panel.
+- Manual sleep/wake uses the physical Kindle power button directly (there is
+  no sleep button on screen; quick settings only gets the auto-sleep row).
+  hw.c scans /dev/input/event0..31 for a non-touch node reporting KEY_POWER
+  (lr_hw_powerkey_find), power.c opens it non-blocking and polls it in the
+  idle tick. A KEY_POWER press while awake starts the normal sleep flow
+  (reason "power key": sleep page + suspend); another press wakes the device.
+  The queue is drained before sleeping, after waking and after an external
+  suspend, so the press that started sleep or woke the device never triggers
+  a second sleep. If powerd handled the physical press first and suspended
+  while the sleep page was being painted (prep takes >4 s), the app aborts
+  the second suspend and restores the previous canvas.
 - Magnetic cover: the reader enables the hall sensor (wario_hall0/hall_enable
   on PW3) and remembers hall_detect at startup as the "cover open" baseline
   (KUAL can only be launched with the cover open). A stable change (3 samples,
@@ -51,11 +60,16 @@ New in 0.9.0:
   is restored, the screen fully refreshed, preventScreenSaver restored, the
   wake touch drained (lr_touch_drain), and the idle timer and hall baseline
   reset. preventScreenSaver and hall_enable are restored again on exit.
-- Log lines for diagnosis: `power: init auto_sleep=... ss=... hall=...(enable=... open=...)`,
-  `power: sleep (manual|auto idle|magnetic cover) auto=...`,
-  `power: cover closed (hall=... open=...)`, `power: awake after ... ms`.
-- Note: the hall sensor is read and woken in software from the app loop; the
-  actual suspend and power-button wake remain powerd's job.
+- Log lines for diagnosis: `hw: power key at /dev/input/eventX name="..."`,
+  `power: init auto_sleep=... ss=... hall=...(enable=... open=...) pkey=1`,
+  `power: sleep (power key|auto idle|magnetic cover) auto=...`,
+  `power: cover closed (hall=... open=...)`, `power: awake after ... ms`,
+  `power: sleep aborted (external suspend during prep)`.
+  If the log says `power: no KEY_POWER input device found` (pkey=0), manual
+  power-button sleep is unavailable on that kernel (send the log and
+  /proc/bus/input/devices).
+- Note: the hall sensor and power key are read in software from the app loop;
+  the actual suspend and wake remain powerd's job.
 
 New in 0.8.3:
 - Full-screen login page (src/login.c). On startup, if config.ini is missing
@@ -426,16 +440,18 @@ KUAL -> 轻阅读 -> "打开书架 / 阅读器"
   or tap the TOC header to go back to the shelf.
   Tap anywhere on the reading page's header band (above the body text) or the
   global top 48 px strip to open the light quick settings sheet (see New in
-  0.8.2 above): flight mode, Wi-Fi list, brightness, Sync, 休眠 (sleep now),
-  and Settings (server URL, user management -> 切换账号, 自动休眠 auto-sleep
-  timeout, about device). "收起", tapping below the sheet, tapping the top
-  strip again or a long press closes it and restores the page underneath; it
-  can be reopened from the top afterwards.
+  0.8.2 above): flight mode, Wi-Fi list, brightness, Sync, and Settings
+  (server URL, user management -> 切换账号, 自动休眠 auto-sleep timeout, about
+  device). "收起", tapping below the sheet, tapping the top strip again or a
+  long press closes it and restores the page underneath; it can be reopened
+  from the top afterwards.
   Sleep/wake (0.9.0): 5 minutes without touch sleeps automatically (change or
-  disable in Settings -> 自动休眠); the 休眠 button sleeps immediately; closing
-  the magnetic cover sleeps too. Press the power button (or open the cover)
-  to wake; the previous screen comes back fully refreshed and the wake
-  gesture is swallowed so it does not tap a button. Tapping the screen also
+  disable in Settings -> 自动休眠); press the Kindle power button once to
+  sleep manually and again to wake (no on-screen sleep button; the quick
+  settings footer hints "电源键休眠/唤醒"); closing the magnetic cover sleeps
+  too. Press the power button (or open the cover) to wake; the previous screen
+  comes back fully refreshed and the wake press/gesture is swallowed so it
+  does not tap a button or immediately sleep again. Tapping the screen also
   wakes when the suspend request did not really power down the device.
   In Settings -> 用户管理 -> 切换账号 the login page opens again (titled
   "切换账号", with a "返回" button); cancel keeps the current account and a

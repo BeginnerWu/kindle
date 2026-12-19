@@ -14,13 +14,17 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include <linux/input.h>
 
 #define BL_SYSFS "/sys/class/backlight/max77696-bl/brightness"
 #define BL_SYSFS_MAX "/sys/class/backlight/max77696-bl/max_brightness"
@@ -801,4 +805,52 @@ int lr_hw_hall_detect(void)
         return -1;
     }
     return v;
+}
+
+static int hw_bit_set(const unsigned long *bits, int nr)
+{
+    int per = (int)(8 * sizeof(long));
+
+    return (int)((bits[nr / per] >> (nr % per)) & 1UL);
+}
+
+int lr_hw_powerkey_find(const char *exclude, char *out, size_t cap)
+{
+    int i;
+
+    for (i = 0; i < 32; i++) {
+        char path[64];
+        char name[64] = {0};
+        unsigned long ev_bits[(EV_MAX + 8 * sizeof(long)) /
+                              (8 * sizeof(long))] = {0};
+        unsigned long key_bits[(KEY_MAX + 8 * sizeof(long)) /
+                               (8 * sizeof(long))] = {0};
+        int fd;
+
+        snprintf(path, sizeof(path), "/dev/input/event%d", i);
+        if (exclude && strcmp(exclude, path) == 0) {
+            continue;
+        }
+        fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) {
+            continue;
+        }
+        if (ioctl(fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits) < 0 ||
+            !hw_bit_set(ev_bits, EV_KEY) ||
+            ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(key_bits)), key_bits) < 0 ||
+            !hw_bit_set(key_bits, KEY_POWER)) {
+            close(fd);
+            continue;
+        }
+        if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) < 0) {
+            name[0] = '\0';
+        }
+        close(fd);
+        if (out && cap > 0) {
+            snprintf(out, cap, "%s", path);
+        }
+        lr_log("hw: power key at %s name=\"%s\"", path, name);
+        return 0;
+    }
+    return -1;
 }

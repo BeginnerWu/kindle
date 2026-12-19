@@ -25,10 +25,11 @@ P1.1（v0.3.0，v0.4.1 修复，v0.8.1 调整导航，v0.8.2 快速设置，v0.8
 `chapter_index + chapter_percent` 还原。
 
 v0.9.0（2026-12-19）补齐休眠与唤醒（`src/power.c`、`src/hw.c`）：默认 5 分钟无触摸自动休眠
-（`[device] auto_sleep`，可在快速设置 → 设置 →「自动休眠」切换并写回），快速设置主面板底部
-「休眠」按钮手动休眠，磁吸保护套合上（霍尔传感器相对启动基线变化并去抖）自动休眠；休眠时备份
-当前画布、画休眠页并整屏刷新，临时清 `preventScreenSaver` 后经 `powerd` 挂起；电源键 / 打开保护套 /
-（未真正挂起时）触摸唤醒后恢复原画布、整屏刷新并丢弃唤醒触摸。
+（`[device] auto_sleep`，可在快速设置 → 设置 →「自动休眠」切换并写回），**按 Kindle 物理电源键
+手动休眠、再按唤醒**（`power.c` 从 evdev 读取 `KEY_POWER` 按下事件，面板不设休眠按钮），磁吸保护套
+合上（霍尔传感器相对启动基线变化并去抖）自动休眠；休眠时备份当前画布、画休眠页并整屏刷新，临时清
+`preventScreenSaver` 后经 `powerd` 挂起；电源键 / 打开保护套 /（未真正挂起时）触摸唤醒后恢复原画布、
+整屏刷新并丢弃唤醒那一下电源键/触摸事件。
 
 v0.4.1 修正了两处进度同步问题：
 - `chapter_percent` 与 App 一样是 **0..100 的百分数**（一位小数，
@@ -286,7 +287,7 @@ v0.8.3（2026-12-18 全屏登录页与切换账号）：
 
 v0.9.0（2026-12-19 休眠与唤醒）：
 - `src/power.c` / `src/power.h`：全局电源管理（`lr_power_init` / `lr_power_shutdown` /
-  `lr_power_activity` / `lr_power_idle_tick` / `lr_power_sleep_manual`）。`lr_power_init` 在
+  `lr_power_activity` / `lr_power_idle_tick`）。`lr_power_init` 在
   `lr_app_run` / `lr_reader_run` 打开屏幕后调用，备份启动时的 `preventScreenSaver`、`hall_enable`
   与 `hall_detect`（保护套必为打开，记为开盖基线）；`lr_power_shutdown` 恢复原状态并释放画布备份。
 - 空闲计时：`lr_touch_wait_raw` 把等待切成 ≤250ms 的 poll 分片，超时后驱动 `lr_power_idle_tick`；
@@ -303,12 +304,20 @@ v0.9.0（2026-12-19 休眠与唤醒）：
   （软休眠）或开盖回到基线。醒来后恢复 `preventScreenSaver`、画布并全刷、`lr_touch_drain()` 丢弃
   唤醒触摸，空闲计时清零并重读霍尔基线。`in_sleep` / `asleep` 防重入，休眠期间由同一进程同步阻塞。
 - `src/hw.c` / `src/hw.h` 新增：`lr_hw_power_state`、`lr_hw_prevent_ss_get/set`、
-  `lr_hw_power_suspend`、`lr_hw_hall_get_enable/set_enable/detect`；霍尔路径优先
-  `/sys/devices/system/wario_hall/wario_hall0`（PW3），并提供其他平台设备的回退路径。
-- `src/quickpanel.c`：主面板底部新增全宽「休眠」按钮（月亮图标）；设置页增加第 3 行「自动休眠」
-  （循环 `已关闭 / 1 分钟 / 5 分钟 / 10 分钟 / 30 分钟`），点按即更新 `cfg->auto_sleep` 并调用
-  `lr_config_save_device()` 写回 `[device] auto_sleep`（保留注释、`touch_device`、`flip_touch`
-  与其他段）；主面板高度 `MAIN_PH 1004`，设置页 `SETTINGS_PH 900`。
+  `lr_hw_power_suspend`、`lr_hw_hall_get_enable/set_enable/detect`、`lr_hw_powerkey_find`；霍尔
+  路径优先 `/sys/devices/system/wario_hall/wario_hall0`（PW3）并提供回退；电源键发现扫描
+  `/dev/input/event0..31`，用 `EVIOCGBIT` 找带 `EV_KEY`/`KEY_POWER` 且非触摸设备的节点。
+- 电源键手动休眠/唤醒：`power.c` 以非阻塞方式打开该 evdev，在 `lr_power_idle_tick` 中读取；
+  醒着时检测到 `KEY_POWER` 按下（`value == 1`）即调用休眠流程（原因记为 `power key`），休眠循环中
+  再次检测到按下即软唤醒；进入休眠前与唤醒恢复后都排空电源键队列（`powerkey_drain`），避免触发
+  休眠的那次按下或唤醒的那一下被重复处理。若 `powerd` 抢先在物理电源键上完成了挂起/唤醒（绘制
+  休眠页耗时超过 4 秒即视为发生过外部挂起），则放弃再次挂起并恢复原画布（日志
+  `sleep aborted (external suspend during prep)`）。外部挂起后 `idle_tick` 检测到墙钟跳变时也会
+  排空电源键队列再重置计时，防止唤醒键立刻再次触发休眠。
+- `src/quickpanel.c`：设置页增加第 3 行「自动休眠」（月亮图标，循环 `已关闭 / 1 分钟 / 5 分钟 /
+  10 分钟 / 30 分钟`），点按即更新 `cfg->auto_sleep` 并调用 `lr_config_save_device()` 写回
+  `[device] auto_sleep`（保留注释、`touch_device`、`flip_touch` 与其他段）；主面板不添加休眠按钮
+  （`MAIN_PH 928`，底部提示电源键休眠/唤醒），设置页 `SETTINGS_PH 900`。
 - `src/config.c` / `src/config.h`：`lr_config.auto_sleep` 默认 300 秒，加载时限制 0..86400；
   新增 `lr_config_save_device(path, cfg)`。`package/config.ini.example` 增加 `auto_sleep = 300`。
 - `src/touch.c` / `src/touch.h` 新增 `lr_touch_drain()`；`src/app.c`、`src/reader.c` 接入初始化和
@@ -824,7 +833,10 @@ auto_sleep = 300
   否则 `powerd` 会忽略挂起请求；唤醒与退出时恢复原值。退出后脚本再恢复 `PREV_SS`，两者兼容。
 - 自动休眠（v0.9.0）：默认 5 分钟无触摸（`[device] auto_sleep`，0 关闭，可在快速设置 → 设置 →
   「自动休眠」切换）。空闲计时由触摸等待分片（≤250ms）驱动，任意触摸输入重置。
-- 手动休眠（v0.9.0）：快速设置主面板底部「休眠」按钮。
+- 手动休眠 / 唤醒（v0.9.0）：直接使用 Kindle 物理电源键。醒着时按一下电源键进入休眠流程（绘制休眠页
+  并挂起，日志 `power: sleep (power key)`），休眠中再按一下电源键唤醒；快速设置面板不设休眠按钮。
+  程序通过 evdev 发现带 `KEY_POWER` 的非触摸节点（`lr_hw_powerkey_find`），非阻塞读取按下事件
+  （`value == 1`），并在进入休眠前、唤醒后及外部挂起恢复后排空队列，避免唤醒键连触发。
 - 磁吸保护套（v0.9.0）：启用 `/sys/devices/system/wario_hall/wario_hall0/hall_enable`，以启动时的
   `hall_detect` 为开盖基线；稳定偏离基线约 0.75 秒（3 次采样）视为合盖休眠，休眠中回到基线视为
   开盖唤醒。无传感器或读失败时自动禁用，不影响其他休眠方式。

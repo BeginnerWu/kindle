@@ -18,7 +18,6 @@
 #include "ime.h"
 #include "login.h"
 #include "net.h"
-#include "power.h"
 #include "theme.h"
 #include "touch.h"
 #include "ui.h"
@@ -28,9 +27,8 @@
 #endif
 
 #define QP_TOP_ZONE 48
-#define MAIN_PH 1004
+#define MAIN_PH 928
 #define SETTINGS_PH 900
-#define SLEEP_BH 84
 
 /* Light e-ink palette: pale sheet, white cards and a clearly darker border
  * so every card and page edge reads on the 16-shade panel. */
@@ -589,23 +587,6 @@ static void brightness_geom(int *left, int *right, int *cy, int *minus_x,
     *btn_y = by + 96;
 }
 
-/* Full-width manual sleep button below the brightness card. */
-static void sleep_geom(int *x, int *y, int *w, int *h)
-{
-    int m;
-    int tw;
-    int th;
-    int y1;
-    int y2;
-    int by;
-
-    main_geom(&m, &tw, &th, &y1, &y2, &by);
-    *x = m;
-    *y = by + 196 + 24;
-    *w = panel_w() - 2 * m;
-    *h = SLEEP_BH;
-}
-
 static void paint_brightness(lr_canvas *c, int by)
 {
     int m;
@@ -676,10 +657,6 @@ static void paint_main(lr_canvas *c)
     int y2;
     int by;
     int ph = MAIN_PH;
-    int sx;
-    int sy;
-    int sw;
-    int sh;
     char wbuf[160];
 
     main_geom(&m, &tw, &th, &y1, &y2, &by);
@@ -701,16 +678,7 @@ static void paint_main(lr_canvas *c)
                IC_SYNC, 0, -1, 1);
 
     paint_brightness(c, by);
-
-    sleep_geom(&sx, &sy, &sw, &sh);
-    fill_rrect(c, sx, sy, sw, sh, 20, C_EDGE);
-    fill_rrect(c, sx + 2, sy + 2, sw - 4, sh - 4, 18, C_CARD);
-    paint_icon(c, IC_SLEEP, sx + 58, sy + sh / 2, C_TXT, C_CARD);
-    text_left_fit(c, g.fbig, sx + 104, sy + 22, sw - 380, "休眠", C_TXT);
-    text_right_fit(c, g.fsmall, sx + sw - 40, sy + 32, 300,
-                   "点击立即进入休眠", C_MUTED);
-
-    footer_line(c, ph, "轻触顶部或面板外收起 · 休眠后按电源键唤醒");
+    footer_line(c, ph, "点面板外或顶部区域收起 · 电源键休眠/唤醒");
 }
 
 /* ---- Wi-Fi list ---------------------------------------------------------- */
@@ -1265,10 +1233,6 @@ static void main_tap(int x, int y)
     int plus_x;
     int btn_y;
     int ph = MAIN_PH;
-    int sx;
-    int sy;
-    int sw;
-    int sh;
 
     main_geom(&m, &tw, &th, &y1, &y2, &by);
     if (y >= ph) {
@@ -1318,12 +1282,6 @@ static void main_tap(int x, int y)
         }
         snprintf(g.notice, sizeof(g.notice), "%s",
                  msg[0] ? msg : "同步完成");
-        return;
-    }
-    sleep_geom(&sx, &sy, &sw, &sh);
-    if (hit_rect(x, y, sx, sy, sw, sh)) {
-        /* The overlay stays where it is: waking shows the panel again. */
-        lr_power_sleep_manual();
         return;
     }
     brightness_geom(&left, &right, &cy, &minus_x, &plus_x, &btn_y);

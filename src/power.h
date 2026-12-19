@@ -6,8 +6,10 @@
  * poll timeouts (and lr_screen_wait_touch calls on the no-touch fallback).
  * A sleep saves the current canvas, paints a sleep page, clears powerd's
  * preventScreenSaver flag, triggers suspend, and waits for a wake signal
- * (touch, power button resume, or the cover opening). The canvas is then
- * restored and the panel fully refreshed.
+ * (the physical power button, touch when suspend did not take, or the cover
+ * opening). The canvas is then restored and the panel fully refreshed.
+ * While awake the power button's evdev KEY_POWER event doubles as the manual
+ * sleep request, so no on-screen sleep button is needed.
  */
 
 #ifndef LR_POWER_H
@@ -25,12 +27,10 @@ void lr_power_shutdown(void);
 /* Any real user input resets the auto-sleep timer. */
 void lr_power_activity(void);
 
-/* Call periodically (every touch poll slice): fires magnetic-cover sleep or
- * the configured idle timeout when due. Cheap and re-entrancy safe. */
+/* Call periodically (every touch poll slice): handles the physical power
+ * button (manual sleep/wake), magnetic-cover sleep and the configured idle
+ * timeout. Cheap and re-entrancy safe. */
 void lr_power_idle_tick(void);
-
-/* Sleep right away (quick settings button). No-op (-1) without a screen. */
-int lr_power_sleep_manual(void);
 
 int lr_power_is_asleep(void);
 

@@ -17,11 +17,15 @@
 #endif
 #include "power.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+#include <linux/input.h>
 
 #include "hw.h"
 #include "touch.h"
@@ -32,6 +36,10 @@
  * suspended. Kept well above the loop's own 250 ms slices and the occasional
  * slow lipc-get-prop, so a busy system does not fake a wake-up. */
 #define SLEEP_GAP_MS 2500LL
+/* If the system was already suspended by powerd while we painted the sleep
+ * page (powerd reacted to the same physical power-button press), the paint
+ * takes way longer than any real refresh; abort instead of sleeping twice. */
+#define SLEEP_ABORT_MS 4000LL
 
 typedef struct {
     lr_screen *scr;
@@ -52,6 +60,7 @@ typedef struct {
     int hall_open;
     int hall_last;
     int hall_count;
+    int pkey_fd;
 } power_state;
 
 static power_state p;
@@ -64,6 +73,38 @@ static long long now_ms(void)
         return 0;
     }
     return (long long)tv.tv_sec * 1000LL + (long long)(tv.tv_usec / 1000);
+}
+
+/* Discards queued power-button events, e.g. the release half of the press
+ * that put us to sleep, or the press that woke the device. */
+static void powerkey_drain(void)
+{
+    struct input_event ie;
+
+    if (p.pkey_fd < 0) {
+        return;
+    }
+    while (read(p.pkey_fd, &ie, sizeof(ie)) == (ssize_t)sizeof(ie)) {
+        /* discard */
+    }
+}
+
+/* Non-blocking: drains the queue and reports whether KEY_POWER was pressed.
+ * Releases and repeats are ignored so only a fresh press counts. */
+static int powerkey_pressed(void)
+{
+    struct input_event ie;
+    int hit = 0;
+
+    if (p.pkey_fd < 0) {
+        return 0;
+    }
+    while (read(p.pkey_fd, &ie, sizeof(ie)) == (ssize_t)sizeof(ie)) {
+        if (ie.type == EV_KEY && ie.code == KEY_POWER && ie.value == 1) {
+            hit = 1;
+        }
+    }
+    return hit;
 }
 
 /* Reads hall_detect and debounces the reading across samples. */
@@ -133,9 +174,11 @@ static void draw_sleep_screen(lr_screen *s)
 
 /*
  * Paints the sleep page, suspends and blocks until a wake signal arrives.
- * Three wake paths are handled:
+ * Any of these ends the sleep:
+ *  - the physical power button (KEY_POWER) is pressed again (soft sleep);
  *  - the touch driver reports a gesture (soft sleep where suspend failed);
  *  - powerd state changes to non-active and later back to active;
+ *  - the cover returns to its open baseline;
  *  - the process was frozen by a real kernel suspend: wall time jumps ahead
  *    between loop iterations (or during the suspend command itself).
  */
@@ -144,6 +187,7 @@ static void power_sleep_now(const char *why)
     lr_screen *s = p.scr;
     long long t0;
     long long last;
+    long long prep_t0;
     int seen_off = 0;
     int state_wait = 0;
     int hall_was_closed;
@@ -155,13 +199,34 @@ static void power_sleep_now(const char *why)
     p.in_sleep = 1;
     hall_was_closed = p.hall_ok && p.hall_last != p.hall_open;
     p.hall_count = 0;
+    powerkey_drain();
 
     lr_log("power: sleep (%s) auto=%d", why,
            p.cfg ? p.cfg->auto_sleep : 0);
 
+    prep_t0 = now_ms();
     memcpy(p.backup, s->canvas, p.backup_len);
     draw_sleep_screen(s);
     lr_screen_present(s, 1);
+
+    if (now_ms() - prep_t0 >= SLEEP_ABORT_MS) {
+        /* An external suspend (powerd acting on the power button itself)
+         * happened during preparation; the press already slept and woke the
+         * device, so just put the previous screen back. */
+        memcpy(s->canvas, p.backup, p.backup_len);
+        lr_screen_present(s, 1);
+        if (s->touch_open) {
+            lr_touch_drain(&s->touch);
+        }
+        powerkey_drain();
+        p.asleep = 0;
+        p.in_sleep = 0;
+        p.last_active_ms = now_ms();
+        p.last_tick_ms = p.last_active_ms;
+        p.hall_count = 0;
+        lr_log("power: sleep aborted (external suspend during prep)");
+        return;
+    }
 
     if (p.prev_ss >= 0) {
         lr_hw_prevent_ss_set(0);
@@ -205,6 +270,12 @@ static void power_sleep_now(const char *why)
             }
         }
 
+        /* Soft sleep (suspend did not take): a fresh power-button press
+         * wakes too. The wake cleanup drains the queue afterwards. */
+        if (powerkey_pressed()) {
+            break;
+        }
+
         if (s->touch_open) {
             lr_touch_ev ev;
             int got = lr_touch_wait_raw(&s->touch, 250, &ev);
@@ -225,6 +296,7 @@ static void power_sleep_now(const char *why)
     if (s->touch_open) {
         lr_touch_drain(&s->touch);
     }
+    powerkey_drain();
 
     p.asleep = 0;
     p.in_sleep = 0;
@@ -251,11 +323,30 @@ void lr_power_init(lr_screen *scr, lr_config *cfg)
     memset(&p, 0, sizeof(p));
     p.scr = scr;
     p.cfg = cfg;
+    p.pkey_fd = -1;
     if (!scr || !scr->canvas) {
         return;
     }
     p.backup_len = (size_t)scr->fb.w * (size_t)scr->fb.h;
     p.backup = lr_xmalloc(p.backup_len);
+
+    {
+        char pkpath[64];
+        const char *exclude =
+            (cfg && cfg->touch_device[0]) ? cfg->touch_device : NULL;
+
+        if (lr_hw_powerkey_find(exclude, pkpath, sizeof(pkpath)) == 0) {
+            p.pkey_fd = open(pkpath, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (p.pkey_fd < 0) {
+                lr_log("power: cannot open power key %s: %s", pkpath,
+                       strerror(errno));
+            } else {
+                powerkey_drain();
+            }
+        } else {
+            lr_log("power: no KEY_POWER input device found");
+        }
+    }
 
     p.prev_ss = lr_hw_prevent_ss_get();
     if (p.prev_ss < 0) {
@@ -285,9 +376,9 @@ void lr_power_init(lr_screen *scr, lr_config *cfg)
     p.last_active_ms = now_ms();
     p.last_tick_ms = p.last_active_ms;
     p.ready = 1;
-    lr_log("power: init auto_sleep=%d ss=%d hall=%d(enable=%d open=%d)",
+    lr_log("power: init auto_sleep=%d ss=%d hall=%d(enable=%d open=%d) pkey=%d",
            cfg ? cfg->auto_sleep : 0, p.prev_ss, p.hall_ok,
-           p.hall_prev_enable, p.hall_open);
+           p.hall_prev_enable, p.hall_open, p.pkey_fd >= 0);
 }
 
 void lr_power_shutdown(void)
@@ -301,6 +392,10 @@ void lr_power_shutdown(void)
     }
     if (p.hall_touched && p.hall_prev_enable >= 0) {
         lr_hw_hall_set_enable(p.hall_prev_enable);
+    }
+    if (p.pkey_fd >= 0) {
+        close(p.pkey_fd);
+        p.pkey_fd = -1;
     }
     free(p.backup);
     p.backup = NULL;
@@ -326,13 +421,23 @@ void lr_power_idle_tick(void)
     now = now_ms();
     if (p.last_tick_ms != 0 && now - p.last_tick_ms > 3000) {
         /* The whole system stopped for a while (not our own sleep, which
-         * restores the timers): count it as a fresh start after resume. */
+         * restores the timers): count it as a fresh start after resume and
+         * drop the power-button press that woke it so it cannot immediately
+         * put the device back to sleep. */
         p.last_active_ms = now;
         p.last_tick_ms = now;
         p.hall_count = 0;
+        powerkey_drain();
         return;
     }
     p.last_tick_ms = now;
+
+    /* Kindle power button = manual sleep request while awake; the same
+     * button wakes the device from inside the sleep loop. */
+    if (powerkey_pressed()) {
+        power_sleep_now("power key");
+        return;
+    }
 
     if (p.hall_ok) {
         hall_sample();
@@ -348,15 +453,6 @@ void lr_power_idle_tick(void)
         now - p.last_active_ms >= (long long)p.cfg->auto_sleep * 1000LL) {
         power_sleep_now("auto idle");
     }
-}
-
-int lr_power_sleep_manual(void)
-{
-    if (!p.ready || !p.scr) {
-        return -1;
-    }
-    power_sleep_now("manual");
-    return 0;
 }
 
 int lr_power_is_asleep(void)

@@ -68,4 +68,9 @@ int lr_hw_hall_get_enable(void);
 int lr_hw_hall_set_enable(int on);
 int lr_hw_hall_detect(void);
 
+/* Locates the evdev node carrying KEY_POWER (the physical power button),
+ * ignoring `exclude` (the touch device). Returns 0 and copies the path on
+ * success, -1 when no such node exists. */
+int lr_hw_powerkey_find(const char *exclude, char *out, size_t cap);
+
 #endif /* LR_HW_H */
