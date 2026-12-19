@@ -1,6 +1,6 @@
 # 轻阅读 Kindle 原生版 · 技术设计
 
-版本：v0.10.0（2026-12-19；PDF 内置轻量引擎与下载管理：Range 续传、下载队列、翻页/缩放/裁边/跳页）
+版本：v0.11.0（2026-12-19；离线缓存全本与手动删除；下载管理与离线缓存合并为「离线缓存」统一入口）
 路线：**从零写原生阅读器（C/C++）**
 设备假设：**Kindle Paperwhite 3（KPW3，第 7 代，2015）**，固件 **5.16.2.1.1**
 服务端：**不能改**，只适配现有 HTTP API
@@ -38,6 +38,14 @@ v0.10.0（2026-12-19）实现 P3 的 PDF 与下载管理（`src/pdf.c`、`src/pd
 `Range` 断点续传与 `.part`/`pdf.json` 记录，打开 `format=pdf` 的书自动下载并进入 PDF 阅读；快速设置
 → 设置新增「下载管理」（开始/续传、两次点按删除、显示已完成大小）。
 
+v0.11.0（2026-12-19）实现手动离线缓存全本并合并下载管理（`src/offline.c`、`src/cache.c` 扩展、
+`src/app.c`、`src/quickpanel.c`）：设置页只保留一行「离线缓存」（显示全本缓存与 PDF 下载已占空间），
+统一管理页列出书架书与已缓存书；文字/EPUB/TXT 书点按/继续时逐章缓存 `ch<i>.html` 并按阅读页同一
+FNV 哈希/路径规则下载缺失插图、best-effort 缓存封面/书签/笔记，状态写入 `offline.json`，中断后
+只补缺失；PDF 书复用 Range 下载流程；有缓存行显示「删除 → 确认删除」，删除移除该书所有离线内容
+（含 PDF/`.part`/`pdf.json`）但保留 `progress.json`；未缓存行显示「缓存」；书库三点菜单同步增加
+「缓存全本/继续缓存/已缓存全本」与「删除缓存」；`reader.c` 的图片哈希/路径逻辑抽出为共享辅助函数。
+
 v0.4.1 修正了两处进度同步问题：
 - `chapter_percent` 与 App 一样是 **0..100 的百分数**（一位小数，
   `round(cur / (total - 1) * 1000) / 10`；服务端真实值如 `77.3`），不是 0..1 的小数。
@@ -59,6 +67,8 @@ books/<id>/notes.json          整本笔记/划线（空数组也是命中）
 books/<id>/ch<index>.html     服务端原文，逐字节保存
 books/<id>/cover.img          封面原始压缩字节
 books/<id>/img_<fnv32>.bin    章节插图原始压缩字节
+books/<id>/offline.json       文字书全本缓存清单（v0.11.0）：章节/图片计数、状态与错误
+books/<id>/book.pdf           已完成的 PDF 原文件；.part 为断点，pdf.json 为下载记录（v0.10.0）
 ```
 
 所有写入先写 `<文件>.tmp` 再 `rename` 覆盖，掉电不会留下半个 JSON；读取时文件缺失、
@@ -375,6 +385,54 @@ v0.10.0（2026-12-19 PDF 与下载管理）：
   传入内置字体时验证文字渲染）；`tests/http_test.c` 增加 `/pdf`、`/pdfignore`、404 的流式下载、
   Range 续传与服务器忽略 Range 的回归用例。
 
+v0.11.0（2026-12-19 离线缓存全本与删除，合并下载管理）：
+- `src/cache.c` / `cache.h` 新增：共享图片缓存命名 `lr_image_src_hash()` / `lr_image_cache_name()`
+  （FNV-1a 32 位，`img_%08lx.bin`）；`lr_cache_chapter_exists()` / `lr_cache_blob_exists()`；
+  `lr_cache_book_has_content()`（忽略 `progress.json` 与自动缓存的 `cover.img`，避免仅加载封面
+  的书被当成部分缓存）；`lr_cache_book_size()`；`lr_cache_book_remove_content()`（删除
+  `cache/books/<id>/` 下除 `progress.json` 外全部文件/子目录，目录为空时 `rmdir`）；
+  `lr_cache_total_size()`。
+- `src/offline.c` / `offline.h`：
+  - `lr_offline_item` 统一状态（`NONE / PARTIAL / COMPLETE / PDF_PARTIAL / PDF_DONE`，格式
+    `UNKNOWN / TEXT / PDF`，章节/图片计数、PDF `got/total/pdf_state`、目录字节数、`has_cache`）。
+    `lr_offline_get()` 优先读 `download.c` 的 PDF 记录/`book.pdf`，其次读 `offline.json`，否则由
+    `toc.json` 与现有缓存判定（旧版边读边缓存的书显示部分缓存；仅封面缓存的不算离线内容）。
+    `lr_offline_list()` 书架书按书架顺序 + 扫描 `cache/books/*` 追加已缓存但不在书架上的书（按 id 排序）。
+  - 清单 `cache/books/<id>/offline.json`：`book_id/state/title/author/cover/format/chapters_total/
+    chapters_done/images_done/images_failed/err`，`.tmp` 原子替换，每章结束更新。
+  - `lr_offline_cache_book()`：读取或联网拉取并缓存 `toc.json`；`format=pdf` 直接返回
+    `LR_OFFLINE_IS_PDF` 由 UI 转入 PDF 下载；文字书逐章处理：已缓存章节直接复用并从
+    `lr_html_to_text()` 输出扫描 `\x01src\x02` 图片标记，`lr_image_server_path()`（绝对 `/...` 原样、
+    相对路径去 `./` 后 URL 编码进 `/api/books/<id>/image?path=`，外部 http(s) 跳过）与
+    `lr_image_cache_name()` 得到与阅读页一致的缓存名；已有 blob 跳过，缺少则
+    `lr_api_fetch_binary()` + `lr_cache_blob_put()`；单张图片失败累计 `images_failed` 不中断，
+    全部章节完成但存在失败时返回 `LR_OFFLINE_PARTIAL` 并保存错误摘要，下次点按补缺；章节拉取/写盘
+    失败保存部分状态并返回 `LR_OFFLINE_ERR`（401 由 UI 重登后重试）；结束尽力缓存封面
+    （`cover` 字段）、书签（`lr_cache_bookmarks_put`）与笔记（`lr_cache_notes_put`），失败不影响
+    完整状态；回调 `lr_offline_progress`（章节/图片计数 + `stage`）可取消，`stopped` 也随时中断。
+    `lr_image_server_path` 由 `offline.c` 提供，`reader.c` 的 `load_image` 改用共享哈希/路径。
+- `src/app.c`：新增统一离线缓存管理页 `app_offline_screen()`（标题「离线缓存」，右侧
+  `已缓存 N 本 · 共占 X`；每行书名 + `off_status_line()` 状态 + 按钮：`has_cache` 时
+  `删除/确认删除`，否则 `缓存`；点条目或未缓存行的「缓存」进入 `app_cache_book_run()`，先尝试
+  恢复离线连接，再按 `format`/PDF 记录/`lr_offline_cache_book` 的 `IS_PDF` 分流到 `download.c`
+  的 Progress UI 或新的 `off_paint_progress()` 文字全本进度页（`正在缓存全本`、百分比、进度条、
+  `第 X / Y 章 · 图片 A · 失败 F`、stage、底部休眠/续传提示）；成功/部分/中断/失败以底部 notice
+  显示，致命错误弹「缓存失败」；下载与缓存回调均调用 `lr_power_activity()` + `lr_power_idle_tick()`；
+  删除直接 `lr_cache_book_remove_content()` 并提示「已删除缓存」。原来的独立
+  `app_downloads_screen()` / `dl_paint_manager()` / `open_downloads` 已删除；`app_download_one_ui()`
+  保留作为 PDF 下载进度 UI。
+- 书库/公共书库行尾菜单 `lib_row_book_actions()`：先 `lr_offline_get()`，新增「缓存全本 / 继续缓存 /
+  已缓存全本」（act 6，已完整则提示已缓存）与「删除缓存」（act 7，仅 `has_cache` 时出现，经
+  确认菜单「确认删除缓存」后删除）。
+- `src/quickpanel.c` / `quickpanel.h`：设置页恢复 5 行（服务器设置 / 用户管理 / 自动休眠 / 离线缓存 /
+  关于本机，`rh = 136`、`SETTINGS_PH = 900`）；第 4 行图标改为归档盒带勾 `IC_OFFLINE`，副标题
+  「全本缓存与 PDF 下载 · 已占 X MB」；`lr_quick_hooks.open_downloads` 改名为 `open_offline`。
+- 打开 PDF 的书（`open_pdf_book`）仍直接入 PDF 队列并显示下载进度；管理页/书库菜单走统一
+  `app_cache_book_run`。
+- 测试：新增 `tests/offline_test.c`（本机假服务端：2 章 + 2 图 + 外链跳过 + 封面/书签/笔记，
+  验证 `LR_OFFLINE_OK`、文件与 `img_<hash>.bin` 命名、统一列表/状态、`offline.json`、PDF 格式识别
+  `LR_OFFLINE_IS_PDF`、删除后 `progress.json` 保留且章节/图片消失）。
+
 HTTP 是自写的 socket 客户端（`src/net.c`），只支持 `http://`：Kindle 固件里没有可链接的
 TLS 库，`https://` 会在日志与屏幕上明确报错，等 P2 再考虑移植 mbedTLS。
 
@@ -543,7 +601,8 @@ kindle-native/
 │   │   ├── page.c / page.h        -- 页面缓存、进度映射
 │   │   ├── pdf.c / pdf.h          -- 内置轻量 PDF 解析与灰度渲染（无第三方库）
 │   │   ├── pdfview.c / .h         -- PDF 阅读界面（翻页/缩放/裁边/跳页/进度）
-│   │   └── download.c / .h        -- PDF Range 断点续传下载与队列
+│   │   ├── download.c / .h        -- PDF Range 断点续传下载与队列
+│   │   └── offline.c / .h         -- 文字书全本缓存、统一离线状态、图片哈希/路径与删除
 │   ├── net/
 │   │   ├── http.c / http.h        -- libcurl 封装
 │   │   ├── api.c / api.h          -- 轻阅读 API
@@ -876,7 +935,8 @@ v0.10.0 起按以下方式实现（原 MuPDF 方案未采用，原因见上文�
 
 - 下载：`GET /api/books/{id}/pdf_stream`，流式写入 `cache/books/<id>/book.pdf.part`（不断重试时发
   `Range: bytes=<已有字节>-`，206 追加，200 自动从头重写），完成后改名 `book.pdf`；`pdf.json`
-  保存书名/作者/总大小/状态。下载管理与开始/续传/删除见 `app_downloads_screen()`。
+  保存书名/作者/总大小/状态。v0.11.0 起 PDF 下载与文字书全本缓存合并在「离线缓存」管理页
+  （`app_offline_screen()`），PDF 条目同样可开始/续传与「删除 → 确认删除」。
 - 渲染：内置 `src/pdf.c`（`lr_pdf_open_file` → `lr_pdf_page_count` / `lr_pdf_page_info` →
   `lr_pdf_render_page`），按调用方给出的 `scale` 与 `(ox, oy)` 直接绘制到 8bpp 画布；文本/图片/
   矢量全部转为灰度并在主题 `ink`–`paper` 之间映射（深色主题自然反相）。文件整份读入内存（50 MB
@@ -1121,6 +1181,7 @@ result: ok
 ### P3 · PDF 与增强（3–4 周）
 
 - [x] PDF 下载/续传、内置轻量渲染、缩放/裁边（v0.10.0，待真机验收）
+- [x] 离线缓存全本（文字/EPUB/TXT 章节+插图+封面/书签/笔记）与手动删除，合并 PDF 下载管理（v0.11.0，待真机验收）
 - [ ] 阅读统计（本地）
 - [~] 服务端笔记同步（在线 CRUD 已有；离线只读，待做离线 outbox）
 - [ ] 可选：开机直达、KPM 打包

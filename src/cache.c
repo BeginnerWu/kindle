@@ -1,6 +1,9 @@
 #include "cache.h"
 
+#include <dirent.h>
 #include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "json.h"
 
@@ -683,4 +686,206 @@ int lr_cache_notes_get(int book_id, lr_note **out, int *count)
     *out = notes;
     *count = (int)total;
     return 0;
+}
+
+/* ---- per-book offline cache helpers ------------------------------------- */
+
+unsigned long lr_image_src_hash(const char *src)
+{
+    unsigned long h = 2166136261UL; /* FNV-1a, 32-bit */
+
+    while (src && *src) {
+        h ^= (unsigned char)*src++;
+        h = (h * 16777619UL) & 0xffffffffUL;
+    }
+    return h;
+}
+
+void lr_image_cache_name(const char *src, char *out, size_t cap)
+{
+    if (!out || cap == 0) {
+        return;
+    }
+    snprintf(out, cap, "img_%08lx.bin", lr_image_src_hash(src));
+}
+
+static int cache_regular_nonempty(const char *path)
+{
+    struct stat st;
+
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
+int lr_cache_chapter_exists(int book_id, int chapter)
+{
+    char name[32];
+    char path[700];
+
+    if (chapter < 0) {
+        return 0;
+    }
+    snprintf(name, sizeof(name), "ch%d.html", chapter);
+    if (book_file(book_id, name, path, sizeof(path), 0) != 0) {
+        return 0;
+    }
+    return cache_regular_nonempty(path);
+}
+
+int lr_cache_blob_exists(int book_id, const char *name)
+{
+    char path[700];
+
+    if (!blob_name_ok(name)) {
+        return 0;
+    }
+    if (book_file(book_id, name, path, sizeof(path), 0) != 0) {
+        return 0;
+    }
+    return cache_regular_nonempty(path);
+}
+
+static long long cache_dir_size(const char *path, int depth)
+{
+    DIR *d;
+    struct dirent *de;
+    long long total = 0;
+
+    if (depth > 8) {
+        return 0;
+    }
+    d = opendir(path);
+    if (!d) {
+        return 0;
+    }
+    while ((de = readdir(d)) != NULL) {
+        char child[900];
+        struct stat st;
+
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+            continue;
+        }
+        snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+        if (stat(child, &st) != 0) {
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            total += cache_dir_size(child, depth + 1);
+        } else {
+            total += (long long)st.st_size;
+        }
+    }
+    closedir(d);
+    return total;
+}
+
+long long lr_cache_book_size(int book_id)
+{
+    char dir[700];
+
+    if (book_id <= 0) {
+        return 0;
+    }
+    snprintf(dir, sizeof(dir), "%s/books/%d", lr_data_path("cache"), book_id);
+    return cache_dir_size(dir, 0);
+}
+
+int lr_cache_book_has_content(int book_id)
+{
+    char dir[700];
+    DIR *d;
+    struct dirent *de;
+    int found = 0;
+
+    if (book_id <= 0) {
+        return 0;
+    }
+    snprintf(dir, sizeof(dir), "%s/books/%d", lr_data_path("cache"), book_id);
+    d = opendir(dir);
+    if (!d) {
+        return 0;
+    }
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0 ||
+            strcmp(de->d_name, "progress.json") == 0 ||
+            strcmp(de->d_name, "cover.img") == 0) {
+            continue;
+        }
+        found = 1;
+        break;
+    }
+    closedir(d);
+    return found;
+}
+
+static int cache_remove_tree(const char *path)
+{
+    struct stat st;
+
+    if (lstat(path, &st) != 0) {
+        return 0;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        struct dirent *de;
+
+        if (d) {
+            while ((de = readdir(d)) != NULL) {
+                char child[900];
+
+                if (strcmp(de->d_name, ".") == 0 ||
+                    strcmp(de->d_name, "..") == 0) {
+                    continue;
+                }
+                snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+                cache_remove_tree(child);
+            }
+            closedir(d);
+        }
+        return rmdir(path) == 0 ? 0 : -1;
+    }
+    return remove(path) == 0 ? 0 : -1;
+}
+
+int lr_cache_book_remove_content(int book_id)
+{
+    char dir[700];
+    DIR *d;
+    struct dirent *de;
+    char progress[800];
+
+    if (book_id <= 0) {
+        return -1;
+    }
+    snprintf(dir, sizeof(dir), "%s/books/%d", lr_data_path("cache"), book_id);
+    d = opendir(dir);
+    if (!d) {
+        return 0;
+    }
+    while ((de = readdir(d)) != NULL) {
+        char child[900];
+
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0 ||
+            strcmp(de->d_name, "progress.json") == 0) {
+            continue;
+        }
+        snprintf(child, sizeof(child), "%s/%s", dir, de->d_name);
+        cache_remove_tree(child);
+    }
+    closedir(d);
+    snprintf(progress, sizeof(progress), "%s/progress.json", dir);
+    {
+        struct stat st;
+
+        if (stat(progress, &st) != 0) {
+            rmdir(dir);
+        }
+    }
+    return 0;
+}
+
+unsigned long long lr_cache_total_size(void)
+{
+    long long n = cache_dir_size(lr_data_path("cache"), 0);
+
+    return n > 0 ? (unsigned long long)n : 0ULL;
 }

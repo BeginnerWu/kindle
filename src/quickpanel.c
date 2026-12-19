@@ -14,7 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "download.h"
+#include "offline.h"
 #include "hw.h"
 #include "ime.h"
 #include "login.h"
@@ -65,7 +65,7 @@ enum {
     IC_USER,
     IC_INFO,
     IC_SLEEP,
-    IC_DOWNLOAD
+    IC_OFFLINE
 };
 
 typedef struct {
@@ -431,12 +431,14 @@ static void icon_sleep(lr_canvas *c, int cx, int cy, unsigned char v,
     lr_canvas_fill_circle(c, cx + 11, cy - 8, 21, bg);
 }
 
-static void icon_download(lr_canvas *c, int cx, int cy, unsigned char v)
+/* Archive box with a check mark: a fully cached book. */
+static void icon_offline(lr_canvas *c, int cx, int cy, unsigned char v,
+                         unsigned char bg)
 {
-    thick_line(c, cx, cy - 26, cx, cy + 8, 6, v);
-    thick_line(c, cx - 14, cy - 4, cx, cy + 10, 6, v);
-    thick_line(c, cx + 14, cy - 4, cx, cy + 10, 6, v);
-    thick_line(c, cx - 22, cy + 24, cx + 22, cy + 24, 6, v);
+    outline_rrect(c, cx - 24, cy - 25, 48, 17, 4, 4, v, bg);
+    outline_rrect(c, cx - 20, cy - 5, 40, 30, 4, 4, v, bg);
+    thick_line(c, cx - 9, cy + 9, cx - 2, cy + 16, 5, v);
+    thick_line(c, cx - 2, cy + 16, cx + 11, cy + 2, 5, v);
 }
 
 static void paint_icon(lr_canvas *c, int kind, int cx, int cy,
@@ -464,8 +466,8 @@ static void paint_icon(lr_canvas *c, int kind, int cx, int cy,
     case IC_SLEEP:
         icon_sleep(c, cx, cy, fg, bg);
         break;
-    case IC_DOWNLOAD:
-        icon_download(c, cx, cy, fg);
+    case IC_OFFLINE:
+        icon_offline(c, cx, cy, fg, bg);
         break;
     case IC_INFO:
     default:
@@ -830,9 +832,9 @@ static void paint_settings(lr_canvas *c)
     char slabel[48];
     char dsize[48];
     static const char *const titles[5] = {
-        "服务器设置", "用户管理", "自动休眠", "下载管理", "关于本机"
+        "服务器设置", "用户管理", "自动休眠", "离线缓存", "关于本机"
     };
-    static const int icons[5] = {IC_SERVER, IC_USER, IC_SLEEP, IC_DOWNLOAD,
+    static const int icons[5] = {IC_SERVER, IC_USER, IC_SLEEP, IC_OFFLINE,
                                  IC_INFO};
 
     settings_geom(&top, &rh);
@@ -854,15 +856,22 @@ static void paint_settings(lr_canvas *c)
             auto_sleep_label(g.cfg->auto_sleep, slabel, sizeof(slabel));
             snprintf(sub, sizeof(sub), "当前：%s（点按切换）", slabel);
         } else if (i == 3) {
-            unsigned long long sz = lr_dl_total_size();
+            unsigned long long sz = lr_offline_total_bytes();
 
-            if (sz >= 1024ULL * 1024ULL) {
-                snprintf(dsize, sizeof(dsize), "%.1f MB",
-                         (double)sz / (1024.0 * 1024.0));
+            if (sz == 0) {
+                snprintf(sub, sizeof(sub), "%s", "全本缓存与 PDF 下载");
             } else {
-                snprintf(dsize, sizeof(dsize), "%llu KB", sz / 1024ULL);
+                if (sz >= 1024ULL * 1024ULL) {
+                    snprintf(dsize, sizeof(dsize), "%.1f MB",
+                             (double)sz / (1024.0 * 1024.0));
+                } else if (sz >= 1024ULL) {
+                    snprintf(dsize, sizeof(dsize), "%llu KB", sz / 1024ULL);
+                } else {
+                    snprintf(dsize, sizeof(dsize), "%llu B", sz);
+                }
+                snprintf(sub, sizeof(sub), "全本缓存与 PDF 下载 · 已占 %s",
+                         dsize);
             }
-            snprintf(sub, sizeof(sub), "PDF 下载与续传 · 已完成 %s", dsize);
         } else {
             snprintf(sub, sizeof(sub), "%s", "设备信息与存储用量");
         }
@@ -1460,11 +1469,11 @@ static void settings_tap(int x, int y)
                 lr_log("power: auto_sleep=%d saved", next);
             }
         } else if (row == 3) {
-            if (g.hooks.open_downloads) {
+            if (g.hooks.open_offline) {
                 g.notice[0] = '\0';
-                g.hooks.open_downloads(g.hooks.ctx);
+                g.hooks.open_offline(g.hooks.ctx);
             } else {
-                snprintf(g.notice, sizeof(g.notice), "%s", "下载管理不可用");
+                snprintf(g.notice, sizeof(g.notice), "%s", "离线缓存不可用");
             }
         } else if (row == 4) {
             load_about();

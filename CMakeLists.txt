@@ -34,6 +34,7 @@ add_executable(lightreader
     src/pdf.c
     src/pdfview.c
     src/download.c
+    src/offline.c
     src/quickpanel.c
     src/login.c
     src/app.c
@@ -214,6 +215,23 @@ if(LR_BUILD_TESTS)
     )
     add_test(NAME pdf
              COMMAND lr_pdf_test ${CMAKE_SOURCE_DIR}/package/fonts/wqy-microhei.ttc)
+
+    # Full-book offline cache against a local fake server: chapters/images,
+    # resume, PDF detection, unified status and content-preserving deletion.
+    add_executable(lr_offline_test tests/offline_test.c src/offline.c
+                   src/download.c src/api.c src/net.c src/json.c src/html.c
+                   src/cache.c src/util.c)
+    target_include_directories(lr_offline_test PRIVATE src)
+    target_link_libraries(lr_offline_test PRIVATE Threads::Threads m)
+    target_compile_options(lr_offline_test PRIVATE
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+        -Werror=implicit-function-declaration
+        -Werror=incompatible-pointer-types
+        -Werror=int-conversion
+    )
+    add_test(NAME offline COMMAND lr_offline_test)
 
     # The API layer against a canned server: login, shelf, SSE toc, chapter,
     # progress and the 401/404 paths.

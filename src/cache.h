@@ -55,4 +55,26 @@ int lr_cache_blob_get(int book_id, const char *name, char **data, size_t *len);
 int lr_cache_blob_put(int book_id, const char *name, const void *data,
                       size_t len);
 
+/* ---- per-book offline cache helpers (v0.11.0) --------------------------- */
+
+/* Image cache key for a chapter image src attribute. The reader and the
+ * full-book offline downloader both use these, so an image fetched by the
+ * downloader is found by the reader (and vice versa). */
+unsigned long lr_image_src_hash(const char *src);
+void lr_image_cache_name(const char *src, char *out, size_t cap);
+
+int lr_cache_chapter_exists(int book_id, int chapter);
+int lr_cache_blob_exists(int book_id, const char *name);
+
+/* 1 when the book has any cached content besides progress.json. */
+int lr_cache_book_has_content(int book_id);
+/* Total bytes of all files under cache/books/<id>/ (0 when missing). */
+long long lr_cache_book_size(int book_id);
+/* Deletes every file of the book's cache except progress.json (and the
+ * directory itself when only progress.json is not present). Returns 0 even
+ * when the directory is already missing. */
+int lr_cache_book_remove_content(int book_id);
+/* Total bytes under cache/ (for the settings summary). */
+unsigned long long lr_cache_total_size(void);
+
 #endif /* LR_CACHE_H */

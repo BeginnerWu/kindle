@@ -1,17 +1,19 @@
-lightreader 0.10.0 - PDF reader + download manager, sleep/wake, quick settings (KUAL)
+lightreader 0.11.0 - offline cache (full-book cache + PDF downloads), PDF reader, sleep/wake, quick settings (KUAL)
 =====================================================================================================================
 
 Target: Kindle Paperwhite 3 (KPW3, 7th gen), armel, firmware 5.16.2.1.1
 Requires: jailbreak + KUAL. Nothing here touches the system partition.
 
-0.10.0 reads from the LightReading server (login screen, shelf, SSE table of
+0.11.0 reads from the LightReading server (login screen, shelf, SSE table of
 contents, chapter HTML, progress sync, bookmarks, covers and illustrations,
 PDF originals with resumable downloads, personal and public library, shelf
 folders, notes/highlights, quick settings with flight mode/Wi-Fi/brightness/
-sync/sleep, saved auto-login and account switching) and caches the shelf, TOC,
-chapters, progress, bookmarks, notes, image bytes and downloaded PDFs under
-/mnt/us/lightreader/cache/ so already-fetched books can be read with no
-network. 0.10.0 added a built-in PDF reader and the download manager; 0.9.0
+sync/sleep/offline cache, saved auto-login and account switching) and caches
+the shelf, TOC, chapters, progress, bookmarks, notes, image bytes and
+downloaded PDFs under /mnt/us/lightreader/cache/ so already-fetched books can
+be read with no network. 0.11.0 added manual full-book offline caching and
+deletion, and merged PDF downloads with offline caching into one "离线缓存"
+manager; 0.10.0 added a built-in PDF reader and the download manager; 0.9.0
 added auto sleep, manual sleep, magnetic-cover sleep and wake-up; 0.8.3 added
 the login page and account switching; 0.8.2 added the global quick settings
 panel; 0.8.1 removed all footers and made Close return to the shelf; 0.8.0
@@ -21,6 +23,57 @@ added the progress header and the typography redesign; 0.7.0 completed P2
 0.5.0 added the reading menu, themes, typography and bookmarks; 0.4.1 fixed
 progress units/throttle; 0.3.0 connected the network path; 0.2.0 was the local
 text kernel.
+
+New in 0.11.0:
+- Offline cache is now the single entry for both full-book text caching and
+  PDF downloads; the separate 下载管理 row is gone. Quick settings -> 设置 ->
+  离线缓存 opens the merged manager (the settings row shows how much space
+  offline content occupies). Its list contains shelf books in shelf order plus
+  any cached-only books found under cache/books/<id>/, sorted by id. Each row
+  shows title and state: 未缓存 · 点按缓存 / 部分缓存 6/24 章 · 2.1 MB /
+  已缓存全本 · 12.4 MB / PDF 未下载 · 点按下载 / PDF 已暂停 42% · a / b /
+  PDF 已下载 · 8.7 MB. The right button shows 缓存 for uncached rows and
+  删除 -> 确认删除 for rows with any cached content (two taps; deletion also
+  covers PDF records). Swipe left/right to page, 返回 or long press goes back.
+- Full-book cache for TXT / EPUB books (src/offline.c): fetches and caches the
+  TOC if needed, then walks every chapter; cached ch<i>.html files are reused,
+  missing ones are fetched with the same rules as the reader (epub href, txt
+  line range). Every chapter is parsed with lr_html_to_text() and every
+  \x01src\x02 image marker is downloaded with the same server path mapping and
+  FNV-1a hash name (img_<hash>.bin) that the reader uses, so pages and images
+  cached here open offline. External image URLs are skipped. A single failed
+  image increments images_failed and keeps going; the book ends as partial
+  ("部分完成：N 张图片下载失败") and tapping again retries only what is
+  missing. Chapters and images already on disk are skipped, so an interrupted
+  run resumes. Cover, bookmarks and notes are cached best-effort at the end.
+  Progress is written to cache/books/<id>/offline.json (state, chapter/image
+  counts, title/author/cover/format, last error) with atomic .tmp + rename.
+- Progress page: "正在缓存全本" with title, percent, bar, "第 X / Y 章 ·
+  图片 A · 失败 F", current stage (chapter / illustration) and a footer about
+  power-button sleep and resuming. It shares the PDF progress page style;
+  callbacks count as activity so auto-sleep stays away, while the power button
+  and magnetic cover still sleep. 401/expired logs in again and retries once.
+- PDF books reuse the existing Range-resumable download in the same manager:
+  when a TOC says format=pdf, the text cache run returns LR_OFFLINE_IS_PDF and
+  the UI switches to the PDF download progress page. Opening a PDF book from
+  the shelf still downloads it first and opens the viewer.
+- Manual delete (lr_cache_book_remove_content): removes every file of that
+  book under cache/books/<id>/ (offline.json, ch*.html, img_*.bin, toc.json,
+  cover.img, bookmarks.json, notes.json, book.pdf, book.pdf.part, pdf.json)
+  but keeps progress.json so reading position and pending sync survive; the
+  book directory is removed only when progress.json is absent. Other books,
+  shelf.json and the server are never touched. The manager uses the two-tap
+  删除 -> 确认删除 flow; the library menu asks for confirmation.
+- Library / public library three-dot menu (lib_row_book_actions) adds
+  缓存全本 (继续缓存 for partial, 已缓存全本 when complete) and 删除缓存 (only
+  when the book has cached content, with a 确认删除缓存 choice). Existing
+  items 阅读 / 移动 / 移出或加入书架 / 删除 / 取消 are kept.
+- Shared image cache helpers (lr_image_src_hash / lr_image_cache_name in
+  cache.c, lr_image_server_path in offline.c) are now used by reader.c too so
+  the fetch naming cannot drift between reading and pre-caching.
+- Tests: new tests/offline_test.c runs a local fake server and verifies full
+  cache of 2 chapters + 2 images (external image skipped) + cover/bookmarks/
+  notes, state/list, PDF TOC detection, and deletion keeping progress.json.
 
 New in 0.10.0:
 - Built-in PDF engine (src/pdf.c / pdf.h), no third-party PDF library (MuPDF
@@ -67,8 +120,9 @@ New in 0.10.0:
     chapter_percent/progress_percent = page percentage (one decimal,
     page/(n-1)*100) with chapter_title "第 X / N 页"; forced on exit; offline
     books open straight from the cached PDF.
-- Download manager: quick settings -> 设置 -> 下载管理 (the row also shows the
-  total size of completed downloads). Full-screen list with 返回, per-row
+- Download manager (0.10.0; merged into 离线缓存 in 0.11.0): quick settings ->
+  设置 -> 下载管理 (the row also showed the total size of completed
+  downloads). Full-screen list with 返回, per-row
   title and state (已完成 · X MB / 已暂停 42% · a / b / 等待下载 / 失败：原因),
   tap a row to start/resume (returns to the list when finished), tap 删除 once
   to change it to 确认删除 and again to remove the record plus book.pdf,
@@ -522,9 +576,14 @@ KUAL -> 轻阅读 -> "打开书架 / 阅读器"
   screen or horizontal swipes turn pages; the centre opens the PDF menu
   (缩放 适合页面/适合宽度, 裁边, 跳页, 关闭); up/down swipes pan tall fit-width
   pages; the top 72 px header opens quick settings. Downloaded PDFs stay in
-  cache/books/<id>/book.pdf and open offline. Quick settings -> 设置 -> 下载管理
-  lists downloads: tap to start/resume, tap 删除 twice to delete, swipe to
-  page, 返回 to go back.
+  cache/books/<id>/book.pdf and open offline. Offline cache (0.11.0): Quick
+  settings -> 设置 -> 离线缓存 is the merged manager for full-book text cache
+  and PDF downloads. Tap a row to cache/continue: text books fetch missing
+  chapters + images (progress page with chapter/image/failure counts), PDFs
+  use Range resume; the right button shows 缓存 on uncached rows and
+  删除 -> 确认删除 on cached rows. Deletion removes the book's offline content
+  (including downloaded PDF files) but keeps progress.json. The library book
+  menu also has 缓存全本/继续缓存/已缓存全本 and 删除缓存.
   In Settings -> 用户管理 -> 切换账号 the login page opens again (titled
   "切换账号", with a "返回" button); cancel keeps the current account and a
   successful login saves the new one and reloads the shelf.

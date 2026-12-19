@@ -10,6 +10,7 @@
 #include "html.h"
 #include "image.h"
 #include "ime.h"
+#include "offline.h"
 #include "power.h"
 #include "quickpanel.h"
 #include "screen.h"
@@ -406,42 +407,6 @@ static int marker_src(const char *text, size_t start, size_t end, char *out,
     return out[0] ? 0 : -1;
 }
 
-static unsigned long src_hash(const char *s)
-{
-    unsigned long h = 2166136261UL; /* FNV-1a, 32-bit */
-
-    while (*s) {
-        h ^= (unsigned char)*s++;
-        h = (h * 16777619UL) & 0xffffffffUL;
-    }
-    return h;
-}
-
-/* Server path for a src attribute, mirroring chapterImageUrl() in the App:
- * an absolute API path passes through, a path inside the book goes through
- * /api/books/{id}/image?path=. Other hosts cannot be reached (plain HTTP
- * client, one server) and are skipped. */
-static void image_path(const rstate *st, const char *src, char *out, size_t cap)
-{
-    lr_buf enc;
-
-    out[0] = '\0';
-    if (strncmp(src, "http://", 7) == 0 || strncmp(src, "https://", 8) == 0) {
-        return;
-    }
-    if (src[0] == '/') {
-        snprintf(out, cap, "%s", src);
-        return;
-    }
-    while (src[0] == '.' && src[1] == '/') {
-        src += 2;
-    }
-    lr_buf_init(&enc);
-    lr_url_encode(&enc, src);
-    snprintf(out, cap, "/api/books/%d/image?path=%s", st->book->id, enc.p);
-    lr_buf_free(&enc);
-}
-
 static void load_image(rstate *st, rimage *im)
 {
     /* The URL-encoded path can be three times the marker's src. */
@@ -452,12 +417,12 @@ static void load_image(rstate *st, rimage *im)
     size_t len = 0;
 
     im->loaded = -1;
-    image_path(st, im->src, path, sizeof(path));
+    lr_image_server_path(st->book->id, im->src, path, sizeof(path));
     if (!path[0]) {
         lr_log("reader: image %s skipped (external URL)", im->src);
         return;
     }
-    snprintf(name, sizeof(name), "img_%08lx.bin", src_hash(im->src));
+    lr_image_cache_name(im->src, name, sizeof(name));
 
     if (lr_cache_blob_get(st->book->id, name, &data, &len) == 0) {
         if (lr_image_decode((unsigned char *)data, len, st->width,

@@ -31,7 +31,8 @@ Kindle (C11, armel, 无第三方库)
          ├─ power    休眠/唤醒：自动待机、Kindle 电源键手动休眠/唤醒、磁吸保护套休眠与唤醒（备份/恢复画布）
          ├─ pdf      内置轻量 PDF 解析与灰度渲染（经典/流式 xref、对象流、Flate/LZW 等过滤、文字/图片/矢量）
          ├─ pdfview  PDF 阅读界面（左右翻页、适合页面/适合宽度/上下拖动、自动裁边、跳页、进度同步）
-         ├─ download PDF 下载队列（Range 断点续传、.part 文件、下载管理页）
+         ├─ download PDF 流式下载与 Range 断点续传（.part / pdf.json，供离线缓存调用）
+         ├─ offline  离线缓存：文字书全本缓存（章节+插图+目录/封面/书签/笔记）、PDF 下载统一入口、状态汇总与删除
          ├─ hw       背光、Wi-Fi 扫描/连接、电源/霍尔传感器/电源键发现、设备与存储查询（lipc / wpa_cli / sysfs）
          ├─ ime      屏内键盘 + 拼音候选（中/英、符号页）
          ├─ pinyin   拼音音节候选表（pinyin_data.c 由 tools/gen_pinyin.ps1 生成）
@@ -59,9 +60,10 @@ Kindle (C11, armel, 无第三方库)
 - PDF（v0.10.0）：`GET /api/books/{id}/pdf_stream` 支持 Range → `src/download.c` 断点续传下载到 `cache/books/<id>/book.pdf`（`.part` 保留断点）→ `src/pdf.c` 内置轻量 PDF 引擎直接渲染为 8bpp 灰度页（不链接 MuPDF 等第三方库）；`src/pdfview.c` 提供翻页、缩放/裁边/跳页与进度同步
 - 进度：`GET/POST /api/books/{id}/progress`，字段与 App 完全一致
 - 登录：v0.8.3 起首次启动显示全屏登录页（服务器地址 / 用户名 / 密码），成功后写回 `config.ini [server]`，之后自动登录；快速设置 → 设置 → 用户管理可「切换账号」；仍可用 USB 编辑 `config.ini`
-- 快速设置：任意界面点顶部 48px 或从顶部下滑（阅读页整条页眉都可）打开亮色面板（v0.8.2，v0.8.3 修正）：飞行模式（唯一无线开关）、Wi-Fi 管理页（进入即打开，扫描失败在页内提示并可重试）、亮度滑条、同步、设置（服务器地址 / 用户管理 / 自动休眠 / 下载管理 / 关于本机）；浅色面板 + 白色卡片 + 深色边框区分边界；`src/hw.c` 通过 lipc / `wpa_cli` / sysfs 访问硬件，扫描会轮询等待结果，工具缺失时回退或报告原因
+- 快速设置：任意界面点顶部 48px 或从顶部下滑（阅读页整条页眉都可）打开亮色面板（v0.8.2，v0.8.3 修正）：飞行模式（唯一无线开关）、Wi-Fi 管理页（进入即打开，扫描失败在页内提示并可重试）、亮度滑条、同步、设置（服务器地址 / 用户管理 / 自动休眠 / 离线缓存 / 关于本机）；浅色面板 + 白色卡片 + 深色边框区分边界；`src/hw.c` 通过 lipc / `wpa_cli` / sysfs 访问硬件，扫描会轮询等待结果，工具缺失时回退或报告原因
 - 休眠与唤醒（v0.9.0）：`src/power.c` 统一管理。自动休眠默认 5 分钟无触摸（`config.ini [device] auto_sleep`，0 关闭；快速设置 → 设置 →「自动休眠」循环切换 关闭 / 1 / 5 / 10 / 30 分钟并写回配置）；**按一下 Kindle 电源键即手动休眠，再按一下唤醒**（`src/power.c` 从 evdev 发现带 `KEY_POWER` 的电源键设备并读取按下事件，面板不放休眠按钮）；保护套合上（霍尔传感器 `hall_detect` 相对启动时的开盖基线发生变化并去抖）自动休眠；休眠时先画休眠页再清 `preventScreenSaver` 并请求 `powerd` 挂起，唤醒（电源键 / 开盖 / 触摸）后恢复原画布并整屏刷新，同时丢弃唤醒那一拍电源键/触摸事件，计时与自动休眠重新开始
-- PDF 与下载管理（v0.10.0）：`src/pdf.c` 从零解析 PDF（经典 xref 表、1.5 xref 流、对象流、损坏 xref 时对象扫描兜底；Flate 含 PNG/TIFF predictor、LZW、ASCIIHex、ASCII85、RunLength 过滤；页面树/继承页面框/`/Rotate`；矢量路径填充与描边；图片含 DCT/JPEG、原始/Flate 采样、内联图片、`/SMask`；文字支持内嵌 TrueType、Type0 CID TrueType、ToUnicode/WinAnsi/Differences 映射及阅读字体兜底；Form XObject 与 ExtGState 透明度），加密 PDF 明确提示不支持；`src/download.c` + `lr_http_download()` 对 `/api/books/{id}/pdf_stream` 做流式下载与 `Range` 断点续传（服务器忽略 Range 时自动从头重下），文件保存在 `cache/books/<id>/book.pdf`（断点 `book.pdf.part`，元数据 `pdf.json`）；打开书架里的 PDF 会自动下载并进入 `src/pdfview.c` 阅读（左右三分之一/左右滑翻页，中央打开菜单：适合页面 ↔ 适合宽度、裁边开关、跳页、关闭；适合宽度下上下滑拖动；页眉可打开快速设置）；进度以 `chapter_index=0`、`chapter_percent=页百分比` 同步；快速设置 → 设置 →「下载管理」列出全部下载记录，点按开始/续传、点两次「删除」删除、左右滑翻页，显示已完成总大小
+- PDF 与下载管理（v0.10.0）：`src/pdf.c` 从零解析 PDF（经典 xref 表、1.5 xref 流、对象流、损坏 xref 时对象扫描兜底；Flate 含 PNG/TIFF predictor、LZW、ASCIIHex、ASCII85、RunLength 过滤；页面树/继承页面框/`/Rotate`；矢量路径填充与描边；图片含 DCT/JPEG、原始/Flate 采样、内联图片、`/SMask`；文字支持内嵌 TrueType、Type0 CID TrueType、ToUnicode/WinAnsi/Differences 映射及阅读字体兜底；Form XObject 与 ExtGState 透明度），加密 PDF 明确提示不支持；`src/download.c` + `lr_http_download()` 对 `/api/books/{id}/pdf_stream` 做流式下载与 `Range` 断点续传（服务器忽略 Range 时自动从头重下），文件保存在 `cache/books/<id>/book.pdf`（断点 `book.pdf.part`，元数据 `pdf.json`）；打开书架里的 PDF 会自动下载并进入 `src/pdfview.c` 阅读（左右三分之一/左右滑翻页，中央打开菜单：适合页面 ↔ 适合宽度、裁边开关、跳页、关闭；适合宽度下上下滑拖动；页眉可打开快速设置）；进度以 `chapter_index=0`、`chapter_percent=页百分比` 同步；v0.11.0 起 PDF 下载与文字书全本缓存合并到「离线缓存」管理页
+- 离线缓存（v0.11.0）：`src/offline.c` / `offline.h` + `cache.c` 新接口 + 统一管理页。设置页只保留一行「离线缓存」（副标题显示全本缓存与 PDF 下载已占空间），列表合并书架书籍与已缓存但不在书架上的书：未缓存行显示「缓存」，有缓存行显示「删除 → 确认删除」；点条目自动判断格式并开始/继续——文字/EPUB/TXT 书逐章缓存 `ch<i>.html` 并解析章节图片标记，按与阅读页完全相同的 FNV 哈希 `img_<hash>.bin` 下载缺失插图（外部 URL 跳过，单图失败记失败数并标记部分完成可重试），顺带缓存目录、封面、书签、笔记（best-effort），进度写入 `offline.json`，重试/重启只补缺失章节与图片；PDF 书复用 `download.c` 的 Range 断点续传作为同一条目的缓存流程。删除离线缓存会移除该书章节/图片/目录/封面/书签/笔记/离线清单以及已下载 PDF/`.part`/`pdf.json`，但**保留 `progress.json`**（进度与 pending 不丢），不影响其他书与服务端；书库/公共书库三点菜单同步增加「缓存全本/继续缓存/已缓存全本」与「删除缓存」；缓存/下载进度页共用样式（文字书显示章节/图片/失败计数，PDF 显示百分比与大小），中断后保留已缓存部分可再次点按继续
 
 ## 仓库结构
 
@@ -70,12 +72,13 @@ CMakeLists.txt                      构建入口
 cmake/toolchain-kindlepw2.cmake     armel 交叉编译工具链
 src/main.c                          命令行入口（阅读器 / 探针 / 字体 / 自检）
 src/reader.c                        阅读界面：排版、翻页、刷新策略、菜单/设置/书签/划线笔记
-src/quickpanel.c, src/quickpanel.h  快速设置浮层与设置页（服务器 / 用户管理 / 自动休眠 / 关于本机 / 手动休眠）
+src/quickpanel.c, src/quickpanel.h  快速设置浮层与设置页（服务器 / 用户管理 / 自动休眠 / 离线缓存 / 关于本机）
 src/login.c, src/login.h            全屏登录页（首次启动 / 切换账号）
 src/power.c, src/power.h            休眠与唤醒：自动/手动/磁吸保护套休眠、画布备份恢复、空闲计时
 src/pdf.c, src/pdf.h                内置 PDF 解析与灰度渲染（无第三方 PDF 库）
 src/pdfview.c, src/pdfview.h        PDF 阅读界面（翻页 / 缩放 / 裁边 / 跳页 / 进度）
-src/download.c, src/download.h      PDF 流式下载队列与 Range 断点续传（下载管理）
+src/download.c, src/download.h      PDF 流式下载队列与 Range 断点续传（供离线缓存/打开 PDF 使用）
+src/offline.c, src/offline.h        离线缓存：全本缓存（章节+插图+附加数据）、合并状态（文字/PDF）、图片路径/哈希共享、删除入口
 src/hw.c, src/hw.h                  背光、Wi-Fi 扫描/连接、电源与霍尔传感器、设备与存储查询（lipc / wpa_cli / sysfs）
 src/ime.c, src/ime.h                屏内键盘 + 拼音候选（中/英、符号页）
 src/pinyin_data.c, src/pinyin.h     拼音音节候选表（401 音节）
@@ -91,7 +94,7 @@ src/app.c                           书架 / 书库 / 书架管理 / 目录界�
 src/net.c                           自写 HTTP/1.1 客户端（http only）
 src/json.c                          小型 JSON 解析与转义
 src/api.c                           登录 / 书架 / 目录 SSE / 章节 / 进度
-src/cache.c                         离线缓存：章节 / 目录 / 书架 / 进度的落盘与读取
+src/cache.c                         离线缓存落盘：章节 / 目录 / 书架 / 进度 / 图片，按书统计大小与内容删除（保留 progress.json）
 src/html.c                          章节 HTML 子集 → 段落文本
 src/probe.c                         P0 探针（保留，用于换机/换固件）
 src/config.c                        config.ini 读取与局部写回（[reader] / [server] / [device] auto_sleep 等）
@@ -103,6 +106,7 @@ tests/json_test.c                   JSON：CJK 转义、代理对、畸形输入
 tests/html_test.c                   HTML → 段落：标签、实体、脚本、图片、纯文本
 tests/http_test.c                   本机起真实 HTTP 服务：Content-Length / chunked / 204 / EOF / Range 断点下载
 tests/pdf_test.c                    内置 PDF 引擎：形状 / 图片 / Flate / 旋转 / 扫描兜底 / 文本（host 上跑）
+tests/offline_test.c                全本离线缓存：章节+图片落盘/命名、PDF 识别、状态列表、删除保留进度（host 上跑）
 tests/api_test.c                    假服务端：登录 / 书架 / 书库 / 文件夹 / 笔记 / 章节 / 进度 / 401
 tests/cache_test.c                  离线缓存读写往返、损坏文件当未命中（host 上跑）
 package/                            KUAL 安装包素材
@@ -121,7 +125,7 @@ docs/apk-analysis.md                APK / HarmonyOS 工程拆解、功能与 API
 docs/design.md                      备选方案（KOReader），仅作对照
 ```
 
-## 当前进度（P1.0–P1.2 已实现；P2 全部功能 v0.8.3 已实现；v0.9.0 休眠与唤醒；v0.10.0 PDF 与下载管理）
+## 当前进度（P1.0–P1.2 已实现；P2 全部功能 v0.8.3 已实现；v0.9.0 休眠与唤醒；v0.10.0 PDF；v0.11.0 离线缓存合并管理）
 
 > 离线缓存（P1.2）已实现但真机验收暂缓：此前无法在 Kindle 上开关 Wi-Fi；v0.8.2 快速设置已加入飞行模式与 Wi-Fi 开关，可按 docs/install.md 3.4 复测。
 
@@ -274,6 +278,13 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
   `format=pdf` 的书时自动下载并进入 PDF 阅读，新增全屏「下载管理」页并挂到快速设置 → 设置；
   `README`/`install`/`native-design`/`INSTALL.txt` 同步说明（原计划的 MuPDF 改为内置引擎，
   二进制仍只依赖 libc + libm）
+- [x] **v0.11.0 离线缓存（手动获取全本 + 手动删除，合并下载管理）**（2026-12-19）：新设置页仅保留
+  「离线缓存」一行（下载管理与其合并），管理页统一列出书架书与已缓存书：未缓存显示「缓存」，有缓存
+  显示「删除 → 确认删除」；点条目按格式分流：文字/EPUB/TXT 书全本缓存（逐章 HTML + 按阅读页同一
+  FNV 路径/文件名下载插图 + 目录、封面、书签、笔记 best-effort，`offline.json` 记录状态，中断后续传
+  只补缺失），PDF 复用 Range 断点续传；删除清空该书全部缓存（含 PDF 三件套）但保留 `progress.json`；
+  书库三点菜单同步增加 缓存全本/继续缓存/已缓存全本 与 删除缓存；`reader.c` 改用共享的图片路径/哈希
+  辅助函数；新增 `tests/offline_test.c`
 
 ## 怎么开始
 
@@ -295,8 +306,9 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
      **`/mnt/us/lightreader/logs/app.log`** 并显示在屏幕上（`eips` 只能显示 ASCII，
      中文标题会丢，但 id/百分比/错误码都在）；
    - 书架：点书打开；左右滑翻页；点标题在「全部 / 各文件夹」间切换；右上「书库」进个人/公共书库（搜索、排序、新建/管理文件夹、书籍操作），「管理」勾选后移动/移出书架/管理文件夹/切换封面墙，右上「刷新」刷新书架（离线时兼重连）；长按退出。
-   - 快速设置：任意界面点顶部 48px、阅读页点页眉整条弹出亮色面板（白色卡片 + 深色边框）：飞行模式（唯一无线开关）/ Wi-Fi 状态卡片（进入网络列表，扫描失败也在页内提示并可刷新重试；加密网络用屏内键盘输密码）/ 亮度（`-`/`+` 或滑条）/ 同步（重新登录并补推 pending 进度）/ 设置（服务器设置、用户管理 → 切换账号、自动休眠：关闭/1/5/10/30 分钟、下载管理、关于本机：设备信息与存储用量）；点「收起」、面板外、顶部或长按关闭，关闭后可再次从顶部/页眉打开。
-   - PDF 与下载管理（v0.10.0）：书架里打开 `format=pdf` 的书时若尚未下载，会先显示下载进度（支持断点续传，中断后重开继续），完成后直接进入 PDF 阅读。PDF 页面：左右三分之一或左右滑翻页；点中央打开菜单可切换 适合页面 / 适合宽度、开关「裁边」自动去白边、跳页（输入页码）或关闭；适合宽度且页面高于屏幕时上下滑拖动；点页眉（顶部 72px）打开快速设置。快速设置 → 设置 →「下载管理」可查看所有下载记录，点条目开始/续传，点两次「删除」确认删除，左右滑翻页；已完成的 PDF 保存在 `cache/books/<id>/book.pdf`，离线也能打开。
+   - 快速设置：任意界面点顶部 48px、阅读页点页眉整条弹出亮色面板（白色卡片 + 深色边框）：飞行模式（唯一无线开关）/ Wi-Fi 状态卡片（进入网络列表，扫描失败也在页内提示并可刷新重试；加密网络用屏内键盘输密码）/ 亮度（`-`/`+` 或滑条）/ 同步（重新登录并补推 pending 进度）/ 设置（服务器设置、用户管理 → 切换账号、自动休眠：关闭/1/5/10/30 分钟、离线缓存、关于本机：设备信息与存储用量）；点「收起」、面板外、顶部或长按关闭，关闭后可再次从顶部/页眉打开。
+   - PDF（v0.10.0）：书架里打开 `format=pdf` 的书时若尚未下载，会先显示下载进度（支持断点续传，中断后重开继续），完成后直接进入 PDF 阅读。PDF 页面：左右三分之一或左右滑翻页；点中央打开菜单可切换 适合页面 / 适合宽度、开关「裁边」自动去白边、跳页（输入页码）或关闭；适合宽度且页面高于屏幕时上下滑拖动；点页眉（顶部 72px）打开快速设置；已完成的 PDF 保存在 `cache/books/<id>/book.pdf`，离线也能打开。
+   - 离线缓存（v0.11.0）：快速设置 → 设置 →「离线缓存」进入合并后的管理页（PDF 下载和文字书全本缓存都在这里）。未缓存的书右侧显示「缓存」，点条目开始缓存/下载；部分缓存显示章节进度，可点条目继续；已缓存全本显示大小。有缓存的书右侧显示「删除」，点一次变为「确认删除」，再点一次删除该书的离线内容（保留阅读进度）；未缓存行不显示删除。文字书缓存全本会逐章保存 HTML 并下载章节插图（单张图片失败会显示「部分完成」，再次点按补缺），PDF 走 Range 断点续传；书库/公共书库三点菜单也可直接「缓存全本/继续缓存」和「删除缓存」。
    - 休眠与唤醒（v0.9.0）：默认 5 分钟无触摸自动休眠（可在 快速设置 → 设置 → 自动休眠 修改或关闭，`config.ini [device] auto_sleep`）；**按一下 Kindle 电源键手动休眠，再按一下唤醒**（快速设置面板没有休眠按钮）；合上磁吸保护套自动休眠；按电源键、触摸（未真正挂起时）或打开保护套唤醒，唤醒后回到休眠前的画面（面板若开着也原样恢复）并继续操作。
 3. 书架点书直接进入上次进度页（按 App 的 `chapter_index + chapter_percent` 还原）。
    插图在章节里独占一页；封面与插图首次联网时下载并缓存，之后离线可看。
@@ -330,7 +342,7 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
 | P1.1 | 登录、书架、目录、章节 HTML、进度与直达进度页 | 🟡 v0.4.1 修复待复验 |
 | P1.2 | 章节/目录/书架/进度缓存、离线阅读 | 🟡 已实现，待真机复验（暂缓） |
 | P2 | 书库/搜索、封面图片、主题排版、书签、文件夹管理、书架管理、划线与笔记、屏内键盘、字体选择、快速设置、登录页/切换账号、休眠/唤醒 | ✅ v0.9.0 实现，待真机验收 |
-| P3 | PDF、下载管理、阅读统计、笔记同步、可选开机直达 | 🟡 v0.10.0 已实现 PDF（内置引擎）与下载管理，待真机验收 |
+| P3 | PDF、下载管理、离线缓存全本与删除、阅读统计、笔记同步、可选开机直达 | 🟡 v0.11.0 已实现 PDF（内置引擎）与合并的离线缓存管理，待真机验收 |
 | P4 | 开机直达（可选，含恢复脚本） | 1 周 |
 
 详细设计见 [docs/native-design.md](docs/native-design.md)。

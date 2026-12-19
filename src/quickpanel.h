@@ -23,9 +23,10 @@ typedef struct {
     int (*apply_account)(void *ctx, char *msg, size_t cap);
     /* Optional quit check so SIGTERM also closes the open overlay. */
     int (*stopped)(void);
-    /* Open the PDF download manager from Settings -> 下载管理. It runs on the
-     * same screen while the panel stays logically open; NULL shows a notice. */
-    int (*open_downloads)(void *ctx);
+    /* Open the merged offline cache manager (full-book cache + PDF downloads)
+     * from Settings -> 离线缓存. It runs on the same screen while the panel
+     * stays logically open; NULL shows a notice. */
+    int (*open_offline)(void *ctx);
 } lr_quick_hooks;
 
 void lr_quickpanel_init(lr_screen *scr, lr_config *cfg,
