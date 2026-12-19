@@ -43,7 +43,7 @@ static void put(lr_buf *b, const char *s)
     lr_buf_adds(b, s);
 }
 
-static void build_pdf(lr_buf *b, int flate)
+static void build_pdf_pad(lr_buf *b, int flate, size_t pad)
 {
     static const unsigned char zcontent[] = {
         0x78, 0x9c, 0x33, 0x50, 0x48, 0x57, 0x30, 0x34, 0x00, 0x21, 0x53, 0x03,
@@ -57,6 +57,16 @@ static void build_pdf(lr_buf *b, int flate)
     int i;
 
     put(b, "%PDF-1.4\n");
+    while (pad > 0) {
+        static char spaces[4096];
+        size_t chunk = pad > sizeof(spaces) ? sizeof(spaces) : pad;
+
+        if (!spaces[0]) {
+            memset(spaces, ' ', sizeof(spaces));
+        }
+        lr_buf_add(b, spaces, chunk);
+        pad -= chunk;
+    }
     offs[1] = (long)b->len;
     put(b, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
     offs[2] = (long)b->len;
@@ -111,6 +121,11 @@ static void build_pdf(lr_buf *b, int flate)
                  xref);
         put(b, obj);
     }
+}
+
+static void build_pdf(lr_buf *b, int flate)
+{
+    build_pdf_pad(b, flate, 0);
 }
 
 static unsigned char px(const unsigned char *buf, int w, int x, int y)
@@ -245,9 +260,9 @@ int main(int argc, char **argv)
         }
     }
 
-    /* ---- file-backed open (mmap path) -------------------------------- */
+    /* ---- file-backed open (mmap path) with a multi-megabyte file ----- */
     lr_buf_init(&b);
-    build_pdf(&b, 0);
+    build_pdf_pad(&b, 0, 8u * 1024u * 1024u);
     {
         const char *tmp = "pdf_test_tmp_file.pdf";
         FILE *f = fopen(tmp, "wb");

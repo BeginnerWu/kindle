@@ -1,6 +1,6 @@
 # 轻阅读 Kindle 原生版 · 技术设计
 
-版本：v0.11.1（2026-12-19；真机反馈修复：顶部快速设置/下滑、圆角底边、5% 步进整屏进度、离线管理页按需重绘、PDF `mmap` 按需读取）
+版本：v0.11.2（2026-12-19；第二轮真机反馈：PDF 解析 token 不再按剩余文件长度分配、修正 `fill_rect` 负 y 裁剪与面板底边、按钮/副文本字号与居中）
 路线：**从零写原生阅读器（C/C++）**
 设备假设：**Kindle Paperwhite 3（KPW3，第 7 代，2015）**，固件 **5.16.2.1.1**
 服务端：**不能改**，只适配现有 HTTP API
@@ -451,6 +451,23 @@ v0.11.1（2026-12-19 真机反馈修复）：
   只有读取到的对象页进入内存；`mmap` 失败时回退 `lr_read_file()`。`decode_image_obj()` 在
   图像流/JPEG 解码失败时写 `lr_log`。`tests/pdf_test.c` 增加临时文件 + `lr_pdf_open_file()`
   的渲染与缺失文件回归。
+
+v0.11.2（2026-12-19 真机反馈第二轮）：
+- PDF OOM 真正根因：`pdf.c` 的 `parse_name_bytes()` / `parse_literal_string()` /
+  `parse_hex_string()` 用 `pp->n - pp->pos`（文件整体剩余长度）作为分配容量；对 115 MB
+  扫描件，解析目录对象里的第一个短名称 `/Metadata` 就申请约 115 MB arena 块，第二个名称
+  即 OOM 退出。现改为 `pstrbuf` 动态增长，结束时只复制实际 token 长度到 arena；`pdf_test`
+  增加 8 MB 填充 + `lr_pdf_open_file()` 回归覆盖。
+- 圆角：`lr_canvas_fill_rect()` 在 `y < 0` 时原来只把 y 置 0 而不缩减 h，导致 `panel_base()`
+  的 `fill_rrect(0, -40, w, ph + 40, 28)` 的竖向矩形从 y=0 画到 ph+40，在圆角底边中间多出
+  40px 直条。现在裁剪负 y 时同步 `h += y`，`panel_base()` 改为 `y = -28` 使顶部贴齐屏幕、
+  底部保持 28px 圆角（并以 `ui.c` 修复保证不越界）。
+- 字体与居中：`app` 新增 `small_font`（`font_size * 3 / 5`）与 `shelf_small_font`
+  （`shelf_px * 2 / 3`），随 `refresh_shelf_font()` 一起重建；离线缓存管理页「返回」与
+  「删除/缓存」按字体 ascent/descent 垂直居中，按钮改用 `shelf_font`（小一号），状态行、
+  页脚和右上角统计改用 `small_font`；书架列表/封面墙作者与进度行改用 `shelf_small_font`，
+  行高与网格高度按新字号重新计算（标题仍为 `shelf_font`）；`quickpanel.c` 返回按钮的箭头
+  与文字按组合中心对称摆放。
 
 HTTP 是自写的 socket 客户端（`src/net.c`），只支持 `http://`：Kindle 固件里没有可链接的
 TLS 库，`https://` 会在日志与屏幕上明确报错，等 P2 再考虑移植 mbedTLS。
@@ -1204,6 +1221,7 @@ result: ok
 - [x] PDF 下载/续传、内置轻量渲染、缩放/裁边（v0.10.0，待真机验收）
 - [x] 离线缓存全本（文字/EPUB/TXT 章节+插图+封面/书签/笔记）与手动删除，合并 PDF 下载管理（v0.11.0，待真机验收）
 - [x] 真机反馈修复：顶部快速设置/下滑、面板圆角底边、5% 步进整屏进度与离线管理页按需重绘、PDF `mmap` 按需读取（v0.11.1，待真机验收）
+- [x] 第二轮真机反馈：PDF 解析按 token 实际长度分配（修复大扫描件 OOM）、`fill_rect` 裁剪与面板底边、按钮居中与小字号副文本（v0.11.2，待真机验收）
 - [ ] 阅读统计（本地）
 - [~] 服务端笔记同步（在线 CRUD 已有；离线只读，待做离线 outbox）
 - [ ] 可选：开机直达、KPM 打包

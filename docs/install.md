@@ -388,11 +388,16 @@ KUAL →「打开书架 / 阅读器」进入一本书后测试：
 > 修正快速设置/管理面板底部圆角与底边错位；PDF 与文字缓存进度页只显示总大小、按 5% 步进整屏
 > 刷新，离线缓存管理页不再每 500ms 重绘；PDF 改为 `mmap` 按需读取，避免大体积扫描 PDF 打开时
 > 内存不足退出。
+> v0.11.2（2026-12-19）第二轮真机反馈：修复 `lr_canvas_fill_rect()` 负数 y 裁剪未缩减高度造成的
+> 面板底边中间多出 40px 直条（这是圆角看起来不匹配的根因），面板顶部改为贴齐屏幕；PDF 解析名称/
+> 字符串不再按文件剩余长度分配（115 MB 扫描件每遇短名称就分配 115 MB 导致 OOM），改为按 token
+> 实际长度增长；离线缓存管理页返回/删除/缓存按钮精确垂直居中，按钮字体小一号；离线缓存状态行与
+> 书架作者/进度行改用更小字号。
 > 后续修正：Wi-Fi 管理页扫描失败也进入并显示提示（扫描改为轮询重试）；快速设置改为亮色
 > 面板并加强卡片/页面边界；阅读页仅点屏幕中央区域唤醒阅读菜单，页眉整条用于打开快速设置，
 > 收起后可再次打开。
 
-先确认启动日志第一行是 `=== lightreader 0.11.1 ===`。
+先确认启动日志第一行是 `=== lightreader 0.11.2 ===`。
 
 **屏内键盘**（由书库「搜索」、新建/重命名文件夹、写笔记/编辑笔记自动打开）：
 
@@ -476,7 +481,7 @@ KUAL →「打开书架 / 阅读器」进入一本书后测试：
 | 操作 | 期望 | 不符合时 |
 | --- | --- | --- |
 | 打开 PDF（首次下载） | 书架/书库里点一本 `format=pdf` 的书：若 `cache/books/<id>/book.pdf` 不存在，先显示「正在下载 PDF」页（书名、进度条、总大小、按 5% 步进的百分比；每次步进整屏刷新，不显示已下载字节数），完成后自动进入 PDF 阅读。下载中断（退出/断网/取消）后保留 `book.pdf.part`，下次打开或到 离线缓存 点按会发 `Range: bytes=<已有字节>-` 从断点续传；服务器忽略 Range 返回 200 时自动从头重下。离线且未下载时提示「PDF 尚未下载」 | 日志 `app: pdf book <id> "..." not downloaded yet`、`dl: queued book ...`、`net: download <got>B/<total>B /api/books/<id>/pdf_stream`、`dl: book <id> complete <n> bytes`、`app: pdf downloaded book=<id>`；失败显示「PDF 下载失败」并写 `dl: book <id> failed ...`；401 会自动重新登录重试一次 |
-| PDF 打开空白/退出 | PDF 通过只读 `mmap` 按需读取（不再整份读入堆），100 MB+ 扫描件也只加载 xref 与当前页；若某页图片解码失败，日志会出现 `pdf: image stream decode failed` 或 `pdf: JPEG decode failed (...)` | 若仍打开后直接退出并显示日志，请把 `/mnt/us/lightreader/logs/app.log` 和该 PDF 发我；若部分页面空白先看上述解码失败日志 |
+| PDF 打开空白/退出 | PDF 通过只读 `mmap` 按需读取（不再整份读入堆），解析名称/字面字符串/十六进制字符串时按 token 实际长度增长（不再按文件剩余长度分配，修复 115 MB 扫描件打开 OOM 退出 `lightreader: out of memory allocating 1149...`）；若某页图片解码失败，日志会出现 `pdf: image stream decode failed` 或 `pdf: JPEG decode failed (...)` | 若部分页面空白先看上述解码失败日志；仍退出时请把 `/mnt/us/lightreader/logs/app.log` 和该 PDF 发我 |
 | PDF 阅读 | 新页面按灯全刷显示灰度页：顶部标题栏（书名、`页码 / 总页数 · 缩放模式`）；点左侧 2/5 或右滑=上一页，点右侧 2/5 或左滑=下一页；点中央区域弹出「PDF 菜单」：`缩放：适合页面/适合宽度`、`裁边：已开启/已关闭`、`跳页`（屏内键盘输入页码）、`关闭`；点菜单外或长按关闭菜单。`适合宽度`且页面高于可视区时，上下滑拖动页面。点顶部 72px 标题栏打开快速设置 | 日志 `pdfview: open book=<id> path=...`、`pdf: opened N page(s), X bytes`、`pdfview: close book=... page=.../N`；若页面空白或字形缺失，确认 `cache/books/<id>/book.pdf` 已完整（大小与服务器一致）并把该 PDF 的样式/截图与日志发我；加密 PDF 会提示「PDF 已加密，暂不支持」 |
 | PDF 缩放 / 裁边 | 适合页面=整页等比居中；适合宽度=按屏宽放大（可上下滑）；裁边=先检测页面非纸色内容包围盒（留 8 像素边）再放大到满屏，去掉扫描/排版白边。切换后整页立即重绘 | 若裁边后内容被切掉，关闭裁边即可；整页全白时裁边等同适合页面 |
 | PDF 进度 | 翻页/退出时保存本地进度并同步到服务器：`chapter_index=0`，`chapter_percent`/`progress_percent` 为页百分比（一位小数），`chapter_title` 形如「第 3 / 20 页」；退出时强制推送；离线/限流写本地 pending，下次联网打开书时补推；再次打开同一本回到上次页码附近（按百分比四舍五入） | 日志 `pdfview: progress saved page=<p>/<n> (xx.x%)`、`pdfview: progress deferred ...`、`pdfview: progress save failed: ...`；手机端进度应与 PDF 页码比例一致 |

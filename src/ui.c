@@ -37,7 +37,11 @@ void lr_canvas_fill_rect(lr_canvas *c, int x, int y, int w, int h,
         return;
     }
     if (y < 0) {
+        h += y;
         y = 0;
+    }
+    if (h <= 0 || y >= c->h) {
+        return;
     }
     if (y + h > c->h) {
         h = c->h - y;

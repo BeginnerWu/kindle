@@ -946,11 +946,52 @@ static int scan_number(const unsigned char *d, size_t n, size_t *pos,
     return 0;
 }
 
+/* Growable byte buffer for string tokens. Previously these tokens were
+ * allocated with the remaining file length as capacity, which turned a tiny
+ * name such as /Type into a ~100 MB allocation on a large scanned PDF. */
+typedef struct {
+    unsigned char *p;
+    size_t len;
+    size_t cap;
+} pstrbuf;
+
+static void psb_put(pstrbuf *b, unsigned char c)
+{
+    if (b->len + 2 > b->cap) {
+        size_t ncap = b->cap ? b->cap * 2 : 32;
+
+        while (ncap < b->len + 2) {
+            ncap *= 2;
+        }
+        b->p = lr_xrealloc(b->p, ncap);
+        b->cap = ncap;
+    }
+    b->p[b->len++] = c;
+}
+
+static char *psb_finish(lr_pdf *p, pstrbuf *b, size_t *outlen)
+{
+    char *out = pdf_alloc(p, b->len + 1);
+
+    if (out) {
+        if (b->len) {
+            memcpy(out, b->p, b->len);
+        }
+        out[b->len] = '\0';
+    }
+    if (outlen) {
+        *outlen = b->len;
+    }
+    free(b->p);
+    b->p = NULL;
+    b->len = 0;
+    b->cap = 0;
+    return out;
+}
+
 static char *parse_name_bytes(pparse *pp, size_t *outlen)
 {
-    size_t cap = pp->n - pp->pos + 1;
-    char *out = pdf_alloc(pp->p, cap);
-    size_t n = 0;
+    pstrbuf b = {NULL, 0, 0};
 
     pp->pos++; /* '/' */
     while (pp->pos < pp->n) {
@@ -968,18 +1009,10 @@ static char *parse_name_bytes(pparse *pp, size_t *outlen)
                 pp->pos += 2;
             }
         }
-        if (out && n + 1 < cap) {
-            out[n++] = (char)c;
-        }
+        psb_put(&b, c);
         pp->pos++;
     }
-    if (out) {
-        out[n] = '\0';
-    }
-    if (outlen) {
-        *outlen = n;
-    }
-    return out;
+    return psb_finish(pp->p, &b, outlen);
 }
 
 static pdf_obj *parse_name(pparse *pp)
@@ -998,7 +1031,7 @@ static pdf_obj *parse_name(pparse *pp)
 static pdf_obj *parse_literal_string(pparse *pp)
 {
     pdf_obj *o = pdf_new(pp->p, PT_STR);
-    char *out = pdf_alloc(pp->p, pp->n - pp->pos + 1);
+    pstrbuf b = {NULL, 0, 0};
     size_t n = 0;
     int depth = 1;
     int line_start = 1;
@@ -1018,15 +1051,15 @@ static pdf_obj *parse_literal_string(pparse *pp)
             }
             e = pp->d[pp->pos++];
             if (e == 'n') {
-                out[n++] = '\n';
+                psb_put(&b, '\n');
             } else if (e == 'r') {
-                out[n++] = '\r';
+                psb_put(&b, '\r');
             } else if (e == 't') {
-                out[n++] = '\t';
+                psb_put(&b, '\t');
             } else if (e == 'b') {
-                out[n++] = '\b';
+                psb_put(&b, '\b');
             } else if (e == 'f') {
-                out[n++] = '\f';
+                psb_put(&b, '\f');
             } else if (e == '\r') {
                 if (pp->pos < pp->n && pp->d[pp->pos] == '\n') {
                     pp->pos++;
@@ -1042,19 +1075,19 @@ static pdf_obj *parse_literal_string(pparse *pp)
                      k++) {
                     v = v * 8 + (pp->d[pp->pos++] - '0');
                 }
-                out[n++] = (char)(v & 0xff);
+                psb_put(&b, (unsigned char)(v & 0xff));
             } else {
-                out[n++] = (char)e;
+                psb_put(&b, e);
             }
             line_start = 0;
         } else if (c == '(') {
             depth++;
-            out[n++] = '(';
+            psb_put(&b, '(');
             line_start = 0;
         } else if (c == ')') {
             depth--;
             if (depth > 0) {
-                out[n++] = ')';
+                psb_put(&b, ')');
             }
             line_start = 0;
         } else if (c == '\r') {
@@ -1062,31 +1095,28 @@ static pdf_obj *parse_literal_string(pparse *pp)
                 pp->pos++;
             }
             if (!line_start) {
-                out[n++] = '\n';
+                psb_put(&b, '\n');
             }
             line_start = 1;
         } else if (c == '\n') {
             if (!line_start) {
-                out[n++] = '\n';
+                psb_put(&b, '\n');
             }
             line_start = 1;
         } else {
-            out[n++] = (char)c;
+            psb_put(&b, c);
             line_start = 0;
         }
     }
-    o->s = out;
+    o->s = psb_finish(pp->p, &b, &n);
     o->slen = n;
-    if (out && n < pp->n) {
-        out[n] = '\0';
-    }
     return o;
 }
 
 static pdf_obj *parse_hex_string(pparse *pp)
 {
     pdf_obj *o = pdf_new(pp->p, PT_STR);
-    char *out = pdf_alloc(pp->p, (pp->n - pp->pos) / 2 + 2);
+    pstrbuf b = {NULL, 0, 0};
     size_t n = 0;
     int hi = -1;
 
@@ -1112,19 +1142,16 @@ static pdf_obj *parse_hex_string(pparse *pp)
             if (hi < 0) {
                 hi = h;
             } else {
-                out[n++] = (char)((hi << 4) | h);
+                psb_put(&b, (unsigned char)((hi << 4) | h));
                 hi = -1;
             }
         }
     }
     if (hi >= 0) {
-        out[n++] = (char)(hi << 4);
+        psb_put(&b, (unsigned char)(hi << 4));
     }
-    o->s = out;
+    o->s = psb_finish(pp->p, &b, &n);
     o->slen = n;
-    if (out && n < pp->n) {
-        out[n] = '\0';
-    }
     return o;
 }
 

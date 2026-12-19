@@ -66,6 +66,10 @@ typedef struct {
     lr_screen scr;
     lr_font *shelf_font; /* smaller face for shelf titles (2-line wrap) */
     int shelf_px;
+    lr_font *small_font;       /* secondary text on app pages */
+    int small_px;
+    lr_font *shelf_small_font; /* author/progress under shelf titles */
+    int shelf_small_px;
     lr_net net;
     lr_book *books;
     int nbooks;
@@ -175,25 +179,86 @@ static int shelf_px_for(int font_px)
     return px;
 }
 
+static int small_px_for(int font_px)
+{
+    int px = font_px * 3 / 5;
+
+    if (px < 20) {
+        px = 20;
+    }
+    if (px > 36) {
+        px = 36;
+    }
+    return px;
+}
+
+static int shelf_small_px_for(int shelf_px)
+{
+    int px = shelf_px * 2 / 3;
+
+    if (px < 18) {
+        px = 18;
+    }
+    if (px > 36) {
+        px = 36;
+    }
+    return px;
+}
+
 static lr_font *shelf_font_of(const app *a)
 {
     return a->shelf_font ? a->shelf_font : a->scr.font;
 }
 
+static lr_font *small_font_of(const app *a)
+{
+    return a->small_font ? a->small_font : a->scr.font;
+}
+
+static lr_font *shelf_small_font_of(const app *a)
+{
+    return a->shelf_small_font ? a->shelf_small_font : shelf_font_of(a);
+}
+
 /* The reader can change the face and reading size while a book is open;
- * reopen the shelf's smaller face so the lists keep matching config.ini. */
+ * reopen the shelf's smaller faces so the lists keep matching config.ini. */
 static void refresh_shelf_font(app *a)
 {
     int px = shelf_px_for(a->cfg->font_size);
+    int sm = small_px_for(a->cfg->font_size);
+    int ssm = shelf_small_px_for(px);
     lr_font *nf = lr_font_open(a->scr.font_path, px);
+    lr_font *nsmall = lr_font_open(a->scr.font_path, sm);
+    lr_font *nssmall = lr_font_open(a->scr.font_path, ssm);
 
-    if (!nf) {
+    if (nf) {
+        lr_font_close(a->shelf_font);
+        a->shelf_font = nf;
+        a->shelf_px = px;
+    } else {
         lr_log("app: shelf font at %d px failed; keeping previous", px);
-        return;
     }
-    lr_font_close(a->shelf_font);
-    a->shelf_font = nf;
-    a->shelf_px = px;
+    if (nsmall) {
+        lr_font_close(a->small_font);
+        a->small_font = nsmall;
+        a->small_px = sm;
+    }
+    if (nssmall) {
+        lr_font_close(a->shelf_small_font);
+        a->shelf_small_font = nssmall;
+        a->shelf_small_px = ssm;
+    }
+}
+
+static int shelf_small_line_h(const app *a)
+{
+    lr_font *f = shelf_small_font_of(a);
+    int px = a->shelf_small_font
+                 ? a->shelf_small_px
+                 : (a->shelf_font ? a->shelf_px : a->scr.font_px);
+    int lh = lr_font_ascent(f) + lr_font_descent(f) + px / 3;
+
+    return lh < px ? px : lh;
 }
 
 static int shelf_line_h(const app *a)
@@ -301,7 +366,9 @@ static int shelf_row_h(const app *a)
     int cw;
     int ch;
     int sh = shelf_line_h(a);
-    int text_h = 4 * sh + sh / 4; /* 2 title lines + author + progress */
+    int slh = shelf_small_line_h(a);
+    /* Up to 2 title lines plus smaller author and progress lines. */
+    int text_h = 2 * sh + 2 * slh + slh / 2;
 
     shelf_cover_size(a, &cw, &ch);
     (void)cw;
@@ -831,8 +898,8 @@ static void grid_geometry(app *a, int *top, int *ftop, int *rows, int *cw,
         gap = 8;
     }
     *cell_w = (width - (cols - 1) * gap) / cols;
-    *cell_h = *ch + a->scr.line_h / 3 + 3 * shelf_line_h(a) +
-              shelf_line_h(a) / 4;
+    *cell_h = *ch + a->scr.line_h / 3 + 2 * shelf_line_h(a) +
+              shelf_small_line_h(a) + shelf_small_line_h(a) / 3;
     *rows = (*ftop - *top) / *cell_h;
     if (*rows < 1) {
         *rows = 1;
@@ -899,9 +966,11 @@ static void paint_shelf_grid(app *a, int page)
     lr_canvas *c = &a->scr.cv;
     lr_font *f = a->scr.font;
     lr_font *sf = shelf_font_of(a);
+    lr_font *ssf = shelf_small_font_of(a);
     int sh = shelf_line_h(a);
-    int sasc = lr_font_ascent(sf);
-    int sdesc = lr_font_descent(sf);
+    int slh = shelf_small_line_h(a);
+    int ssasc = lr_font_ascent(ssf);
+    int ssdesc = lr_font_descent(ssf);
     int mh = a->cfg->margin_h;
     int width = a->scr.fb.w - 2 * mh;
     int ascent = lr_font_ascent(f);
@@ -966,11 +1035,11 @@ static void paint_shelf_grid(app *a, int page)
 
         t = b->title[0] ? b->title : "(no title)";
         nlines = shelf_title_lines(sf, cell_w, t, 2);
-        ty = cy + ch + ((cell_h - ch) - (nlines + 1) * sh) / 2;
+        ty = cy + ch + ((cell_h - ch) - (nlines * sh + slh)) / 2;
         lr_canvas_set_ink(c, th->ink);
         shelf_draw_title(c, sf, cx, cx + cell_w / 2, 1, ty, sh, cell_w, t,
                          2);
-        base = ty + nlines * sh + (sh - sasc - sdesc) / 2 + sasc;
+        base = ty + nlines * sh + (slh - ssasc - ssdesc) / 2 + ssasc;
         lr_canvas_set_ink(c, th->muted);
         if (b->author[0]) {
             snprintf(buf, sizeof(buf), "%.0f%% · %s", b->progress_percent,
@@ -978,7 +1047,7 @@ static void paint_shelf_grid(app *a, int page)
         } else {
             snprintf(buf, sizeof(buf), "%.0f%%", b->progress_percent);
         }
-        lr_draw_fit_center(c, sf, cx + cell_w / 2, base, cell_w - 8, buf);
+        lr_draw_fit_center(c, ssf, cx + cell_w / 2, base, cell_w - 8, buf);
         lr_canvas_set_ink(c, th->ink);
     }
 }
@@ -989,9 +1058,11 @@ static void paint_shelf(app *a, int page, int rows)
     lr_canvas *c = &a->scr.cv;
     lr_font *f = a->scr.font;
     lr_font *sf = shelf_font_of(a);
+    lr_font *ssf = shelf_small_font_of(a);
     int sh = shelf_line_h(a);
-    int sasc = lr_font_ascent(sf);
-    int sdesc = lr_font_descent(sf);
+    int slh = shelf_small_line_h(a);
+    int ssasc = lr_font_ascent(ssf);
+    int ssdesc = lr_font_descent(ssf);
     int mh = a->cfg->margin_h;
     int right = a->scr.fb.w - mh;
     int width = a->scr.fb.w - 2 * mh;
@@ -1063,15 +1134,15 @@ static void paint_shelf(app *a, int page, int rows)
         }
         t = b->title[0] ? b->title : "(no title)";
         nlines = shelf_title_lines(sf, maxw, t, 2);
-        ty = rtop + (row_h - (nlines + 2) * sh) / 2;
+        ty = rtop + (row_h - (nlines * sh + 2 * slh)) / 2;
 
         lr_canvas_set_ink(c, th->ink);
         shelf_draw_title(c, sf, tx, tx + maxw / 2, 0, ty, sh, maxw, t, 2);
 
-        base = ty + nlines * sh + (sh - sasc - sdesc) / 2 + sasc;
+        base = ty + nlines * sh + (slh - ssasc - ssdesc) / 2 + ssasc;
         lr_canvas_set_ink(c, th->muted);
-        lr_draw_fit(c, sf, tx, base, maxw, b->author[0] ? b->author : " ");
-        base += sh;
+        lr_draw_fit(c, ssf, tx, base, maxw, b->author[0] ? b->author : " ");
+        base += slh;
 
         if (b->chapter_title[0]) {
             snprintf(buf, sizeof(buf), "%.0f%% · %s", b->progress_percent,
@@ -1079,7 +1150,7 @@ static void paint_shelf(app *a, int page, int rows)
         } else {
             snprintf(buf, sizeof(buf), "%.0f%%", b->progress_percent);
         }
-        lr_draw_fit(c, sf, tx, base, maxw, buf);
+        lr_draw_fit(c, ssf, tx, base, maxw, buf);
         lr_canvas_set_ink(c, th->ink);
 
         if (i + 1 < rows && k + 1 < total) {
@@ -3810,8 +3881,18 @@ static void off_paint_manager(app *a, const lr_offline_item *items, int n,
     const lr_theme *th = lr_theme_get(a->cfg->theme);
     lr_canvas *c = &scr->cv;
     lr_font *f = scr->font;
+    lr_font *sf = small_font_of(a);
+    lr_font *bf = shelf_font_of(a);
     int w = scr->fb.w;
     int h = scr->fb.h;
+    int asc = lr_font_ascent(f);
+    int desc = lr_font_descent(f);
+    int basc = lr_font_ascent(bf);
+    int bdesc = lr_font_descent(bf);
+    int sasc = lr_font_ascent(sf);
+    int sdesc = lr_font_descent(sf);
+    int header_base = 24 + (64 - asc - desc) / 2 + asc;
+    int header_small_base = 24 + (64 - sasc - sdesc) / 2 + sasc;
     int i;
     char line[260];
     char s1[48];
@@ -3821,9 +3902,9 @@ static void off_paint_manager(app *a, const lr_offline_item *items, int n,
     lr_canvas_fill_rect(c, 32, 24, 140, 64, th->muted);
     lr_canvas_fill_rect(c, 35, 27, 134, 58, th->paper);
     lr_canvas_set_ink(c, th->ink);
-    lr_draw_fit_center(c, f, 102, 72, 120, "返回");
+    lr_draw_fit_center(c, f, 102, header_base, 120, "返回");
     lr_canvas_set_ink(c, th->ink);
-    lr_draw_fit(c, f, 200, 74, w - 500, "离线缓存");
+    lr_draw_fit(c, f, 200, header_base, w - 500, "离线缓存");
     {
         int done = 0;
 
@@ -3836,7 +3917,7 @@ static void off_paint_manager(app *a, const lr_offline_item *items, int n,
         dl_fmt_size((long)lr_offline_total_bytes(), s1, sizeof(s1));
         snprintf(line, sizeof(line), "已缓存 %d 本 · 共占 %s", done, s1);
         lr_canvas_set_ink(c, th->muted);
-        lr_draw_fit_right(c, f, w - 32, 74, 420, line);
+        lr_draw_fit_right(c, sf, w - 32, header_small_base, 520, line);
     }
     lr_canvas_hline(c, 0, 104, w, 2, th->muted);
 
@@ -3867,7 +3948,7 @@ static void off_paint_manager(app *a, const lr_offline_item *items, int n,
         lr_draw_fit(c, f, 56, ry + 58, w - 56 - 250 - 40, it->title);
         off_status_line(it, line, sizeof(line));
         lr_canvas_set_ink(c, th->muted);
-        lr_draw_fit(c, f, 56, ry + 108, w - 56 - 250 - 40, line);
+        lr_draw_fit(c, sf, 56, ry + 104, w - 56 - 250 - 40, line);
         bx = w - 32 - 200;
         by = ry + 37;
         lr_canvas_fill_rect(c, bx, by, 200, 60, th->muted);
@@ -3878,14 +3959,15 @@ static void off_paint_manager(app *a, const lr_offline_item *items, int n,
             label = "缓存";
         }
         lr_canvas_set_ink(c, th->ink);
-        lr_draw_fit_center(c, f, bx + 100, by + 43, 180, label);
+        lr_draw_fit_center(c, bf, bx + 100,
+                           by + (60 - basc - bdesc) / 2 + basc, 180, label);
     }
     if (notice && notice[0]) {
         lr_canvas_set_ink(c, th->ink);
-        lr_draw_fit_center(c, f, w / 2, h - 34, w - 80, notice);
+        lr_draw_fit_center(c, sf, w / 2, h - 44, w - 80, notice);
     } else {
         lr_canvas_set_ink(c, th->muted);
-        lr_draw_fit_center(c, f, w / 2, h - 34, w - 80,
+        lr_draw_fit_center(c, sf, w / 2, h - 44, w - 80,
                            "点条目缓存/继续 · 点两次删除 · 左右滑翻页 · 长按返回");
     }
     lr_screen_present(scr, 1);
@@ -4459,6 +4541,10 @@ int lr_app_run(lr_config *cfg)
                a.shelf_px);
         a.shelf_px = cfg->font_size;
     }
+    a.small_px = small_px_for(cfg->font_size);
+    a.small_font = lr_font_open(a.scr.font_path, a.small_px);
+    a.shelf_small_px = shelf_small_px_for(a.shelf_px);
+    a.shelf_small_font = lr_font_open(a.scr.font_path, a.shelf_small_px);
 
     if (!a.scr.touch_open) {
         lr_screen_message(&a.scr, "无法打开触摸屏", cfg->touch_device);
@@ -4642,6 +4728,14 @@ done:
     if (a.shelf_font) {
         lr_font_close(a.shelf_font);
         a.shelf_font = NULL;
+    }
+    if (a.small_font) {
+        lr_font_close(a.small_font);
+        a.small_font = NULL;
+    }
+    if (a.shelf_small_font) {
+        lr_font_close(a.shelf_small_font);
+        a.shelf_small_font = NULL;
     }
     lr_power_shutdown();
     lr_screen_close(&a.scr);

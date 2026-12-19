@@ -500,7 +500,10 @@ static void panel_base(lr_canvas *c, int ph)
 {
     int w = panel_w();
 
-    fill_rrect(c, 0, -40, w, ph + 40, 28, C_PANEL);
+    /* Top corners start exactly at y=0 so the top edge stays flush with the
+     * screen; only the bottom corners are rounded. lr_canvas_fill_rect now
+     * shrinks clipped rectangles, so nothing spills below ph. */
+    fill_rrect(c, 0, -28, w, ph + 28, 28, C_PANEL);
 }
 
 static void draw_handle(lr_canvas *c)
@@ -511,8 +514,8 @@ static void draw_handle(lr_canvas *c)
 static void draw_back_button(lr_canvas *c, int *hit)
 {
     outline_rrect(c, 56, 42, 132, 58, 14, 2, C_EDGE, C_CARD);
-    icon_chevron(c, 84, 71, C_TXT, 1);
-    text_center(c, g.fsmall, 152, 71, "返回", C_TXT);
+    icon_chevron(c, 88, 71, C_TXT, 1);
+    text_center(c, g.fsmall, 136, 71, "返回", C_TXT);
     if (hit) {
         hit[0] = 56;
         hit[1] = 42;
