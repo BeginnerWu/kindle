@@ -40,5 +40,7 @@ int lr_reader_run_book(lr_config *cfg, lr_screen *scr,
 /* 1 when SIGINT/SIGTERM/SIGHUP asked the reader to stop. The caller of
  * lr_reader_run_book must quit too: the process as a whole was told to. */
 int lr_reader_stopped(void);
+/* Ask the reader loop to stop (used by Settings -> 返回 Kindle). */
+void lr_reader_request_stop(void);
 
 #endif /* LR_READER_H */

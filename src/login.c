@@ -214,10 +214,6 @@ int lr_login_show(lr_screen *scr, lr_config *cfg, const char *config_path,
             continue;
         }
         if (ev.kind == LR_GESTURE_LONG) {
-            if (allow_cancel) {
-                result = 0;
-                break;
-            }
             continue;
         }
         if (ev.kind != LR_GESTURE_TAP) {

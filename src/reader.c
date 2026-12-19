@@ -1567,17 +1567,23 @@ static int bm_rows(rstate *st)
     return n;
 }
 
-static void bm_header_rects(rstate *st, irect *add, irect *manage)
+static void bm_header_rects(rstate *st, irect *add, irect *manage,
+                            irect *back)
 {
     lr_font *f = st->scr->font;
     int mh = st->cfg->margin_h;
     int right = st->scr->fb.w - mh;
     int w_add = button_width(f, "添加");
     int w_manage = button_width(f, st->bm_manage ? "完成" : "管理");
+    int w_back = button_width(f, "返回");
     int y = st->cfg->margin_v;
     int h = st->line_h;
 
-    manage->x = right - w_manage;
+    back->x = right - w_back;
+    back->y = y;
+    back->w = w_back;
+    back->h = h;
+    manage->x = back->x - 16 - w_manage;
     manage->y = y;
     manage->w = w_manage;
     manage->h = h;
@@ -1606,6 +1612,7 @@ static void paint_bookmarks(rstate *st)
     unsigned char shade_ink = lr_theme_shade(th, 68);
     irect add;
     irect manage;
+    irect back;
     irect hdr;
     char tbuf[96];
     int i;
@@ -1631,7 +1638,7 @@ static void paint_bookmarks(rstate *st)
     } else {
         snprintf(tbuf, sizeof(tbuf), "%s", "书签");
     }
-    bm_header_rects(st, &add, &manage);
+    bm_header_rects(st, &add, &manage, &back);
     hdr.x = mh;
     hdr.y = st->cfg->margin_v;
     hdr.w = add.x - 16 - mh;
@@ -1643,6 +1650,7 @@ static void paint_bookmarks(rstate *st)
     draw_box_button(st, &add, "添加", th->panel, th->muted);
     draw_box_button(st, &manage, st->bm_manage ? "完成" : "管理", th->panel,
                     th->muted);
+    draw_box_button(st, &back, "返回", th->panel, th->muted);
     lr_canvas_hline(c, mh, st->sep_top, width, 1, th->muted);
 
     if (st->nbms <= 0) {
@@ -3290,17 +3298,23 @@ static void select_tap(rstate *st, const lr_touch_ev *ev)
 
 /* ---- notes list and editor --------------------------------------------- */
 
-static void notes_header_rects(rstate *st, irect *pick, irect *manage)
+static void notes_header_rects(rstate *st, irect *pick, irect *manage,
+                               irect *back)
 {
     lr_font *f = st->scr->font;
     int mh = st->cfg->margin_h;
     int right = st->scr->fb.w - mh;
     int w_pick = button_width(f, "选文字");
     int w_manage = button_width(f, st->note_manage ? "完成" : "管理");
+    int w_back = button_width(f, "返回");
     int y = st->cfg->margin_v;
     int h = st->line_h;
 
-    manage->x = right - w_manage;
+    back->x = right - w_back;
+    back->y = y;
+    back->w = w_back;
+    back->h = h;
+    manage->x = back->x - 16 - w_manage;
     manage->y = y;
     manage->w = w_manage;
     manage->h = h;
@@ -3329,6 +3343,7 @@ static void paint_notes(rstate *st)
     unsigned char shade_ink = lr_theme_shade(th, 68);
     irect pick;
     irect manage;
+    irect back;
     irect hdr;
     char tbuf[96];
     int i;
@@ -3354,7 +3369,7 @@ static void paint_notes(rstate *st)
     } else {
         snprintf(tbuf, sizeof(tbuf), "%s", "笔记");
     }
-    notes_header_rects(st, &pick, &manage);
+    notes_header_rects(st, &pick, &manage, &back);
     hdr.x = mh;
     hdr.y = st->cfg->margin_v;
     hdr.w = pick.x - 16 - mh;
@@ -3366,6 +3381,7 @@ static void paint_notes(rstate *st)
     draw_box_button(st, &pick, "选文字", th->panel, th->muted);
     draw_box_button(st, &manage, st->note_manage ? "完成" : "管理", th->panel,
                     th->muted);
+    draw_box_button(st, &back, "返回", th->panel, th->muted);
     lr_canvas_hline(c, mh, st->sep_top, width, 1, th->muted);
 
     if (st->nnotes <= 0) {
@@ -3442,12 +3458,21 @@ static void notes_tap(rstate *st, const lr_touch_ev *ev)
 {
     irect pick;
     irect manage;
+    irect back;
     int top = bm_top(st);
     int row_h = bm_row_h(st);
     int rows = bm_rows(st);
     int row;
 
-    notes_header_rects(st, &pick, &manage);
+    notes_header_rects(st, &pick, &manage, &back);
+    if (rect_has(&back, ev->x, ev->y)) {
+        st->note_manage = 0;
+        st->note_idx = -1;
+        clear_notice(st);
+        st->mode = RM_PAGE;
+        repaint_view(st, 1);
+        return;
+    }
     if (rect_has(&pick, ev->x, ev->y)) {
         enter_select_mode(st);
         return;
@@ -3935,12 +3960,20 @@ static void bookmarks_tap(rstate *st, const lr_touch_ev *ev)
 {
     irect add;
     irect manage;
+    irect back;
     int top = bm_top(st);
     int row_h = bm_row_h(st);
     int rows = bm_rows(st);
     int row;
 
-    bm_header_rects(st, &add, &manage);
+    bm_header_rects(st, &add, &manage, &back);
+    if (rect_has(&back, ev->x, ev->y)) {
+        st->bm_manage = 0;
+        clear_notice(st);
+        st->mode = RM_PAGE;
+        repaint_view(st, 1);
+        return;
+    }
     if (rect_has(&add, ev->x, ev->y)) {
         add_current_bookmark(st);
         return;
@@ -4127,28 +4160,9 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
             continue;
         }
 
-        /* A long press in an overlay closes it. On the page itself it is
-         * ignored: the menu's 关闭 button returns to the shelf and its TOC
-         * button opens the table of contents. */
+        /* Long press no longer closes overlays: use the on-screen 返回/关闭
+         * buttons instead. */
         if (ev.kind == LR_GESTURE_LONG) {
-            if (st.mode == RM_PAGE) {
-                continue;
-            }
-            if (st.mode == RM_NOTE_EDIT) {
-                st.mode = RM_NOTES;
-                st.note_idx = -1;
-                clear_notice(&st);
-                repaint_view(&st, 1);
-                continue;
-            }
-            if (st.mode == RM_SELECT) {
-                st.sel_active = 0;
-            }
-            st.mode = RM_PAGE;
-            st.bm_manage = 0;
-            st.note_manage = 0;
-            clear_notice(&st);
-            repaint_view(&st, 1);
             continue;
         }
 
@@ -4340,6 +4354,12 @@ out:
     return rc;
 }
 
+static void reader_exit_kindle(void *ctx)
+{
+    (void)ctx;
+    g_stop = 1;
+}
+
 int lr_reader_run(lr_config *cfg)
 {
     lr_screen scr;
@@ -4355,6 +4375,7 @@ int lr_reader_run(lr_config *cfg)
 
         memset(&qh, 0, sizeof(qh));
         qh.stopped = lr_reader_stopped;
+        qh.exit_kindle = reader_exit_kindle;
         lr_quickpanel_init(&scr, cfg, lr_data_path("config.ini"), &qh);
     }
     rc = reader_main(cfg, &scr, NULL, NULL);
@@ -4372,4 +4393,9 @@ int lr_reader_run_book(lr_config *cfg, lr_screen *scr,
 int lr_reader_stopped(void)
 {
     return g_stop != 0;
+}
+
+void lr_reader_request_stop(void)
+{
+    g_stop = 1;
 }

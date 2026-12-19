@@ -470,9 +470,6 @@ static int pv_menu(pv_state *s)
             pv_save_progress(s, 0);
             continue;
         }
-        if (ev.kind == LR_GESTURE_LONG) {
-            break;
-        }
         if (ev.kind != LR_GESTURE_TAP) {
             continue;
         }
@@ -609,7 +606,7 @@ int lr_pdf_run(lr_screen *scr, lr_config *cfg, lr_net *net, int book_id,
             continue;
         }
         if (ev.kind == LR_GESTURE_LONG) {
-            break;
+            continue;
         }
         if (ev.kind == LR_GESTURE_TAP) {
             if (ev.y < PV_TOP) {

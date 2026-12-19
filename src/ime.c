@@ -848,8 +848,7 @@ int lr_ime_edit(lr_screen *scr, const lr_theme *th, const char *title,
             continue;
         }
         if (ev.kind == LR_GESTURE_LONG) {
-            result = 0;
-            break;
+            continue;
         }
         if (ev.kind != LR_GESTURE_TAP) {
             continue;

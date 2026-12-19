@@ -452,8 +452,8 @@ static int toc_row_h(const app *a)
     return a->scr.line_h + a->scr.line_h / 3;
 }
 
-/* Waits for a tap: 0 means give up (long press or a signal), 1 retry. A
- * timeout retries too: a Kindle often starts the app before Wi-Fi is up. */
+/* Waits for a tap: 1 retry (timeouts retry too: a Kindle often starts the
+ * app before Wi-Fi is up). Long press no longer means give up. */
 static int wait_retry(app *a, int seconds)
 {
     lr_touch_ev ev;
@@ -464,10 +464,9 @@ static int wait_retry(app *a, int seconds)
         return 1;
     }
     got = lr_touch_wait(&a->scr.touch, seconds * 1000, &ev);
-    if (got <= 0) {
-        return 1;
-    }
-    return ev.kind == LR_GESTURE_LONG ? 0 : 1;
+    (void)ev;
+    (void)got;
+    return 1;
 }
 
 /* ---- shared widgets (P2) ---------------------------------------------- */
@@ -708,9 +707,6 @@ static int choice_menu(app *a, const char *title,
             }
             if (!got) {
                 continue;
-            }
-            if (ev.kind == LR_GESTURE_LONG) {
-                return -1;
             }
             if (ev.kind == LR_GESTURE_SWIPE_UP && page + 1 < pages) {
                 page++;
@@ -1214,9 +1210,6 @@ static int shelf_screen(app *a)
             if (!got) {
                 continue;
             }
-            if (ev.kind == LR_GESTURE_LONG) {
-                return -1;
-            }
             if (ev.kind == LR_GESTURE_TAP) {
                 library_screen(a);
                 if (g_quit) {
@@ -1339,9 +1332,6 @@ static int shelf_screen(app *a)
                 shelf_show(a, page, g.rows, (++turns % 8) == 0);
             }
             break;
-        case LR_GESTURE_LONG:
-            a->shelf_page = page;
-            return -1;
         default:
             break;
         }
@@ -1852,9 +1842,6 @@ static int manage_screen(app *a)
             if (!got) {
                 continue;
             }
-            if (ev.kind == LR_GESTURE_LONG) {
-                goto done;
-            }
             if (ev.kind == LR_GESTURE_TAP) {
                 int want = page;
 
@@ -1996,9 +1983,6 @@ static int shelf_folders_screen(app *a)
         }
         if (!got) {
             continue;
-        }
-        if (ev.kind == LR_GESTURE_LONG) {
-            break;
         }
         if (ev.kind == LR_GESTURE_SWIPE_LEFT) {
             if (page + 1 < pages) {
@@ -3018,10 +3002,6 @@ static int library_screen(app *a)
         if (!got) {
             continue;
         }
-        if (ev.kind == LR_GESTURE_LONG) {
-            a->lib_page = page;
-            return 0;
-        }
         if (ev.kind == LR_GESTURE_SWIPE_LEFT) {
             dirty = 1;
             if (page + 1 < pages) {
@@ -3341,8 +3321,6 @@ static int toc_screen(app *a, lr_book_session *bs, int current)
                 lr_screen_present(&a->scr, (++turns % 8) == 0);
             }
             break;
-        case LR_GESTURE_LONG:
-            return -1;
         default:
             break;
         }
@@ -4021,10 +3999,6 @@ static int app_offline_screen(app *a)
             if (!got) {
                 continue;
             }
-            if (ev.kind == LR_GESTURE_LONG) {
-                free(items);
-                return 0;
-            }
             if (ev.kind == LR_GESTURE_SWIPE_LEFT) {
                 if (page < maxpage) {
                     page++;
@@ -4152,6 +4126,16 @@ static int app_qp_offline(void *ctx)
         app_offline_screen(a);
     }
     return 0;
+}
+
+/* Settings -> 返回 Kindle: quit the app cleanly so lightreader.sh restarts
+ * the system UI and exits 0 (no log screen). */
+static void app_qp_exit_kindle(void *ctx)
+{
+    (void)ctx;
+    lr_log("app: exit to Kindle requested");
+    g_quit = 1;
+    lr_reader_request_stop();
 }
 
 static int open_book_screen(app *a, lr_book *book)
@@ -4607,6 +4591,7 @@ int lr_app_run(lr_config *cfg)
         qh.apply_account = app_qp_apply_account;
         qh.stopped = app_stopped;
         qh.open_offline = app_qp_offline;
+        qh.exit_kindle = app_qp_exit_kindle;
         lr_quickpanel_init(&a.scr, cfg, lr_data_path("config.ini"), &qh);
     }
 

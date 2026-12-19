@@ -27,6 +27,9 @@ typedef struct {
      * from Settings -> 离线缓存. It runs on the same screen while the panel
      * stays logically open; NULL shows a notice. */
     int (*open_offline)(void *ctx);
+    /* Leave the reader and hand the screen back to the Kindle system UI
+     * (Settings -> 返回 Kindle). */
+    void (*exit_kindle)(void *ctx);
 } lr_quick_hooks;
 
 void lr_quickpanel_init(lr_screen *scr, lr_config *cfg,
