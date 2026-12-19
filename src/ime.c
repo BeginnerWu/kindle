@@ -27,6 +27,7 @@ enum {
     IMEK_PINYIN = 0, /* letter: goes to the pinyin buffer or straight to text */
     IMEK_CHAR,       /* literal text (symbols, digits, punctuation) */
     IMEK_MODE,       /* 中 / 英 */
+    IMEK_CASE,       /* English uppercase / lowercase */
     IMEK_SYM,        /* letters <-> symbols */
     IMEK_SPACE,
     IMEK_BACK,
@@ -64,6 +65,7 @@ typedef struct {
     size_t len;
     char comp[32];
     int pinyin;
+    int upper;
     int sym;
     int cand_page;
     int paints;
@@ -93,9 +95,10 @@ static const ime_key k_letters2[] = {
     {"符", 10, IMEK_SYM}
 };
 static const ime_key k_letters3[] = {
-    {"英", 15, IMEK_MODE}, {"z", 10, IMEK_PINYIN}, {"x", 10, IMEK_PINYIN},
+    {"英", 10, IMEK_MODE}, {"z", 10, IMEK_PINYIN}, {"x", 10, IMEK_PINYIN},
     {"c", 10, IMEK_PINYIN}, {"v", 10, IMEK_PINYIN}, {"b", 10, IMEK_PINYIN},
-    {"n", 10, IMEK_PINYIN}, {"m", 10, IMEK_PINYIN}, {"退格", 15, IMEK_BACK}
+    {"n", 10, IMEK_PINYIN}, {"m", 10, IMEK_PINYIN},
+    {"大写", 10, IMEK_CASE}, {"退格", 10, IMEK_BACK}
 };
 static const ime_key k_digits[] = {
     {"1", 10, IMEK_CHAR}, {"2", 10, IMEK_CHAR}, {"3", 10, IMEK_CHAR},
@@ -309,6 +312,13 @@ static int ime_key_action(ime *im, const ime_key *k)
     case IMEK_PINYIN:
         if (im->pinyin && !im->sym) {
             comp_add(im, (char)k->label[0]);
+        } else if (im->upper) {
+            char up = k->label[0];
+
+            if (up >= 'a' && up <= 'z') {
+                up = (char)(up - 'a' + 'A');
+            }
+            buf_append(im, &up, 1);
         } else {
             buf_append(im, k->label, strlen(k->label));
         }
@@ -319,6 +329,9 @@ static int ime_key_action(ime *im, const ime_key *k)
     case IMEK_MODE:
         im->pinyin = !im->pinyin;
         comp_clear(im);
+        return 0;
+    case IMEK_CASE:
+        im->upper = !im->upper;
         return 0;
     case IMEK_SYM:
         im->sym = !im->sym;
@@ -588,7 +601,9 @@ static void paint_candidates(ime *im)
         lr_draw_fit_center(c, f, W / 2, box_base(f, &bar), bar.w - 40,
                            im->pinyin && !im->sym
                                ? "输入拼音，点选候选字"
-                               : (im->sym ? "符号" : "英文输入"));
+                               : (im->sym ? "符号"
+                                          : (im->upper ? "英文输入（大写）"
+                                                       : "英文输入")));
         lr_canvas_set_ink(c, im->th->ink);
         return;
     }
@@ -657,11 +672,18 @@ static void paint_keys(ime *im)
         for (i = 0; i < rows[r].count; i++) {
             const ime_key *k = &rows[r].keys[i];
             const char *label = k->label;
+            char up[2] = {0, 0};
             ime_rect kr;
             unsigned char border = im->th->muted;
 
             if (k->code == IMEK_MODE) {
                 label = im->pinyin ? "中" : "英";
+            } else if (k->code == IMEK_CASE) {
+                label = im->upper ? "小写" : "大写";
+            } else if (k->code == IMEK_PINYIN && !im->pinyin && im->upper &&
+                       k->label[0] >= 'a' && k->label[0] <= 'z') {
+                up[0] = (char)(k->label[0] - 'a' + 'A');
+                label = up;
             }
             key_rect(im, r, col, k->units, &kr);
             col += k->units;
@@ -797,6 +819,7 @@ int lr_ime_edit(lr_screen *scr, const lr_theme *th, const char *title,
         im.len = n;
     }
     im.pinyin = 1;
+    im.upper = 0;
     im.sym = 0;
     im.f = lr_font_open(scr->font_path, IME_FONT_PX);
     if (im.f) {

@@ -890,7 +890,7 @@ static void paint_settings(lr_canvas *c)
             lr_canvas_hline(c, m + 128, ry + rh, cw - 164, 1, C_SEP);
         }
     }
-    footer_line(c, ph, "点条目进入子页面 · 返回快速设置");
+    footer_line(c, ph, "自动休眠点按切换 · 其余条目进入下一页 · 返回键回快速设置");
 }
 
 /* ---- server settings ----------------------------------------------------- */
@@ -1257,7 +1257,10 @@ static void save_server_or_user(void)
 
 static void qp_close(void);
 
-static void main_tap(int x, int y)
+/* Every tap handler returns 1 when the panel must be repainted and 0 for a
+ * no-op tap (blank area, label without an action, or a value already at its
+ * limit). qp_run() only refreshes the e-ink panel for the former. */
+static int main_tap(int x, int y)
 {
     int w = panel_w();
     int m;
@@ -1277,11 +1280,11 @@ static void main_tap(int x, int y)
     main_geom(&m, &tw, &th, &y1, &y2, &by);
     if (y >= ph) {
         qp_close();
-        return;
+        return 0;
     }
     if (hit_rect(x, y, w - 56 - 116, 42, 116, 58)) {
         qp_close();
-        return;
+        return 0;
     }
     if (hit_rect(x, y, m, y1, tw, th)) {
         /* flight mode is the single radio switch */
@@ -1289,13 +1292,13 @@ static void main_tap(int x, int y)
 
         lr_hw_wifi_set_enabled(turn_off ? 0 : 1);
         refresh_wifi_state();
-        return;
+        return 1;
     }
     if (hit_rect(x, y, m + tw + 24, y1, tw, th)) {
         if (!g.wifi_on) {
             snprintf(g.notice, sizeof(g.notice), "%s",
                      "飞行模式已开启，先关闭飞行模式");
-            return;
+            return 1;
         }
         /* Always open the Wi-Fi page; a failed scan is shown inside it
          * instead of keeping the user on the main panel. */
@@ -1305,11 +1308,11 @@ static void main_tap(int x, int y)
         if (g.scan_failed) {
             snprintf(g.notice, sizeof(g.notice), "%s", "扫描 Wi-Fi 失败");
         }
-        return;
+        return 1;
     }
     if (hit_rect(x, y, m, y2, tw, th)) {
         g.state = QP_SETTINGS;
-        return;
+        return 1;
     }
     if (hit_rect(x, y, m + tw + 24, y2, tw, th)) {
         char msg[160];
@@ -1322,26 +1325,29 @@ static void main_tap(int x, int y)
         }
         snprintf(g.notice, sizeof(g.notice), "%s",
                  msg[0] ? msg : "同步完成");
-        return;
+        return 1;
     }
     brightness_geom(&left, &right, &cy, &minus_x, &plus_x, &btn_y);
     if (hit_rect(x, y, minus_x, btn_y, 64, 64)) {
         if (g.bl > 0) {
             g.bl--;
             lr_hw_backlight_set(g.bl);
+            return 1;
         }
-        return;
+        return 0;
     }
     if (hit_rect(x, y, plus_x, btn_y, 64, 64)) {
         if (g.bl < g.bl_max) {
             g.bl++;
             lr_hw_backlight_set(g.bl);
+            return 1;
         }
-        return;
+        return 0;
     }
     if (y >= btn_y - 8 && y <= btn_y + 72 && x >= left - 32 &&
         x <= right + 32) {
         int vx = x;
+        int old = g.bl;
 
         if (vx < left) {
             vx = left;
@@ -1357,9 +1363,13 @@ static void main_tap(int x, int y)
             if (g.bl > g.bl_max) {
                 g.bl = g.bl_max;
             }
-            lr_hw_backlight_set(g.bl);
+            if (g.bl != old) {
+                lr_hw_backlight_set(g.bl);
+                return 1;
+            }
         }
     }
+    return 0;
 }
 
 static void wifi_connect_to(const lr_wifi_net *n)
@@ -1397,7 +1407,7 @@ static void wifi_connect_to(const lr_wifi_net *n)
     }
 }
 
-static void wifi_tap(int x, int y)
+static int wifi_tap(int x, int y)
 {
     int w = panel_w();
     int m = 56;
@@ -1410,19 +1420,19 @@ static void wifi_tap(int x, int y)
     wifi_geom(&ry, &rh, &refresh_y, &ph);
     if (y >= ph) {
         qp_close();
-        return;
+        return 0;
     }
     if (hit_rect(x, y, 56, 42, 132, 58)) {
         g.state = QP_MAIN;
         refresh_wifi_state();
-        return;
+        return 1;
     }
     if (hit_rect(x, y, m, refresh_y, cw, 76)) {
         load_networks();
         refresh_wifi_state();
         snprintf(g.notice, sizeof(g.notice), "%s",
                  g.scan_failed ? "扫描 Wi-Fi 失败" : "网络列表已刷新");
-        return;
+        return 1;
     }
     if (y >= ry && y < ry + 5 * (rh + 6)) {
         int row = (y - ry) / (rh + 6);
@@ -1430,11 +1440,13 @@ static void wifi_tap(int x, int y)
 
         if (row >= 0 && row < g.nnets && row < 5 && off < rh) {
             wifi_connect_to(&g.nets[row]);
+            return 1;
         }
     }
+    return 0;
 }
 
-static void settings_tap(int x, int y)
+static int settings_tap(int x, int y)
 {
     int w = panel_w();
     int m = 56;
@@ -1447,12 +1459,12 @@ static void settings_tap(int x, int y)
     settings_geom(&top, &rh);
     if (y >= ph) {
         qp_close();
-        return;
+        return 0;
     }
     if (hit_rect(x, y, 56, 42, 132, 58)) {
         g.state = QP_MAIN;
         refresh_wifi_state();
-        return;
+        return 1;
     }
     if (y >= top && y < top + rh * 5 && x >= m && x < m + cw) {
         row = (y - top) / rh;
@@ -1485,10 +1497,12 @@ static void settings_tap(int x, int y)
             load_about();
             g.state = QP_ABOUT;
         }
+        return 1;
     }
+    return 0;
 }
 
-static void server_tap(int x, int y)
+static int server_tap(int x, int y)
 {
     int m;
     int cw;
@@ -1501,39 +1515,41 @@ static void server_tap(int x, int y)
     server_geom(&m, &cw, &cy, &ch, &ph);
     if (y >= ph) {
         qp_close();
-        return;
+        return 0;
     }
     if (hit_rect(x, y, 56, 42, 132, 58)) {
         g.state = QP_SETTINGS;
-        return;
+        return 1;
     }
     if (!hit_rect(x, y, m, cy, cw, ch)) {
-        return;
+        return 0;
     }
     snprintf(url, sizeof(url), "%s", g.cfg->server);
     if (qp_edit_text("服务器地址", url, url, sizeof(url)) != 1) {
-        return;
+        /* The IME painted over the panel; repaint even when cancelled. */
+        return 1;
     }
     trim_str(url);
     if (!url[0]) {
         snprintf(g.notice, sizeof(g.notice), "%s", "服务器地址不能为空");
-        return;
+        return 1;
     }
     if (strncmp(url, "https://", 8) == 0) {
         snprintf(g.notice, sizeof(g.notice), "%s",
                  "当前版本不支持 https://");
-        return;
+        return 1;
     }
     if (lr_net_init(&tmp, url, "", g.cfg->connect_timeout,
                     g.cfg->read_timeout) != 0) {
         snprintf(g.notice, sizeof(g.notice), "%s", "服务器地址无效");
-        return;
+        return 1;
     }
     snprintf(g.cfg->server, sizeof(g.cfg->server), "%s", url);
     save_server_or_user();
+    return 1;
 }
 
-static void user_tap(int x, int y)
+static int user_tap(int x, int y)
 {
     int m;
     int cw;
@@ -1546,14 +1562,14 @@ static void user_tap(int x, int y)
     user_geom(&m, &cw, &cy, &ch, &by, &bh, &ph);
     if (y >= ph) {
         qp_close();
-        return;
+        return 0;
     }
     if (hit_rect(x, y, 56, 42, 132, 58)) {
         g.state = QP_SETTINGS;
-        return;
+        return 1;
     }
     if (!hit_rect(x, y, m, by, cw, bh)) {
-        return;
+        return 0;
     }
     {
         lr_config tmp = *g.cfg;
@@ -1568,11 +1584,11 @@ static void user_tap(int x, int y)
         g.busy = 0;
         if (r == -1) {
             g.in_panel = 0;
-            return;
+            return 0;
         }
         if (r == 0) {
             snprintf(g.notice, sizeof(g.notice), "%s", "已取消切换账号");
-            return;
+            return 1;
         }
         *g.cfg = tmp;
         msg[0] = '\0';
@@ -1588,53 +1604,64 @@ static void user_tap(int x, int y)
                      g.cfg->user);
         }
     }
+    return 1;
 }
 
-static void about_tap(int x, int y)
+static int about_tap(int x, int y)
 {
     int ph = 990;
 
     if (y >= ph) {
         qp_close();
-        return;
+        return 0;
     }
     if (hit_rect(x, y, 56, 42, 132, 58)) {
         g.state = QP_SETTINGS;
+        return 1;
     }
+    return 0;
 }
 
-static void qp_tap(int x, int y)
+static int qp_tap(int x, int y)
 {
+    char saved[sizeof(g.notice)];
+    int changed = 0;
+
     if (y < QP_TOP_ZONE) {
         qp_close();
-        return;
+        return 0;
     }
+    snprintf(saved, sizeof(saved), "%s", g.notice);
     g.notice[0] = '\0';
     switch (g.state) {
     case QP_MAIN:
-        main_tap(x, y);
+        changed = main_tap(x, y);
         break;
     case QP_WIFI:
-        wifi_tap(x, y);
+        changed = wifi_tap(x, y);
         break;
     case QP_SETTINGS:
-        settings_tap(x, y);
+        changed = settings_tap(x, y);
         break;
     case QP_SERVER:
-        server_tap(x, y);
+        changed = server_tap(x, y);
         break;
     case QP_USER:
-        user_tap(x, y);
+        changed = user_tap(x, y);
         break;
     case QP_ABOUT:
-        about_tap(x, y);
+        changed = about_tap(x, y);
         break;
     default:
         break;
     }
+    if (!changed) {
+        snprintf(g.notice, sizeof(g.notice), "%s", saved);
+    }
+    return changed;
 }
 
-static void qp_drag(const lr_touch_ev *ev)
+static int qp_drag(const lr_touch_ev *ev)
 {
     int left;
     int right;
@@ -1644,15 +1671,16 @@ static void qp_drag(const lr_touch_ev *ev)
     int btn_y;
 
     if (g.state != QP_MAIN) {
-        return;
+        return 0;
     }
     brightness_geom(&left, &right, &cy, &minus_x, &plus_x, &btn_y);
     if (ev->y < btn_y - 16 || ev->y > btn_y + 80) {
-        return;
+        return 0;
     }
     {
         int x0 = ev->x - ev->dx;
         int x1 = ev->x;
+        int old = g.bl;
 
         if (x0 > x1) {
             int t = x0;
@@ -1661,7 +1689,7 @@ static void qp_drag(const lr_touch_ev *ev)
             x1 = t;
         }
         if (x1 < left - 30 || x0 > right + 30) {
-            return;
+            return 0;
         }
         if (x1 < left) {
             x1 = left;
@@ -1677,10 +1705,14 @@ static void qp_drag(const lr_touch_ev *ev)
             if (g.bl > g.bl_max) {
                 g.bl = g.bl_max;
             }
+            if (g.bl == old) {
+                return 0;
+            }
             lr_hw_backlight_set(g.bl);
         }
     }
     g.notice[0] = '\0';
+    return 1;
 }
 
 /* ---- open / close / init ------------------------------------------------- */
@@ -1726,13 +1758,14 @@ static void qp_run(void)
             break;
         }
         if (pev.kind == LR_GESTURE_TAP) {
-            qp_tap(pev.x, pev.y);
+            if (qp_tap(pev.x, pev.y) && g.in_panel) {
+                qp_paint();
+            }
         } else if (pev.kind == LR_GESTURE_SWIPE_LEFT ||
                    pev.kind == LR_GESTURE_SWIPE_RIGHT) {
-            qp_drag(&pev);
-        }
-        if (g.in_panel) {
-            qp_paint();
+            if (qp_drag(&pev) && g.in_panel) {
+                qp_paint();
+            }
         }
     }
     memcpy(scr->cv.px, g.bg, g.bg_len);
