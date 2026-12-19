@@ -8,6 +8,8 @@
 
 #include <linux/input.h>
 
+#include "power.h"
+
 /* Tunables tuned for a 1072 px wide screen, not for a phone. */
 #define TAP_SLOP_PX 24
 #define SWIPE_MIN_PX 90
@@ -52,6 +54,7 @@ static void begin_press(lr_touch *t)
     t->start_x = t->cur_x;
     t->start_y = t->cur_y;
     t->start_ms = now_ms();
+    lr_power_activity();
 }
 
 static void end_press(lr_touch *t, lr_touch_ev *ev)
@@ -98,19 +101,30 @@ int lr_touch_wait_raw(lr_touch *t, int timeout_ms, lr_touch_ev *ev)
 
     for (;;) {
         int left = (int)(deadline - now_ms());
+        int poll_ms;
         int rc;
+        int saw_input = 0;
 
-        if (left <= 0) {
+        if (timeout_ms <= 0 || left <= 0) {
             return 0;
         }
+        /* Slice long waits so the power manager can put an idle device to
+         * sleep (and notice a closed magnetic cover) without waiting for the
+         * caller's full timeout. */
+        poll_ms = left > 250 ? 250 : left;
 
         pfd.fd = t->fd;
         pfd.events = POLLIN;
         pfd.revents = 0;
 
-        rc = poll(&pfd, 1, left);
+        rc = poll(&pfd, 1, poll_ms);
         if (rc == 0) {
-            return 0;
+            if (t->down) {
+                /* A finger resting on the screen still counts as activity. */
+                lr_power_activity();
+            }
+            lr_power_idle_tick();
+            continue;
         }
         if (rc < 0) {
             if (errno == EINTR) {
@@ -127,6 +141,7 @@ int lr_touch_wait_raw(lr_touch *t, int timeout_ms, lr_touch_ev *ev)
             if (got != (ssize_t)sizeof(ie)) {
                 break; /* EAGAIN: drained */
             }
+            saw_input = 1;
 
             if (ie.type == EV_ABS) {
                 if (ie.code == ABS_MT_SLOT) {
@@ -166,12 +181,32 @@ int lr_touch_wait_raw(lr_touch *t, int timeout_ms, lr_touch_ev *ev)
                     t->pending_release = 0;
                     if (t->down) {
                         end_press(t, ev);
+                        lr_power_activity();
                         return 1;
                     }
                 }
             }
         }
+        if (saw_input) {
+            lr_power_activity();
+        }
     }
+}
+
+void lr_touch_drain(lr_touch *t)
+{
+    struct input_event ie;
+
+    if (!t || t->fd < 0) {
+        return;
+    }
+    while (read(t->fd, &ie, sizeof(ie)) == (ssize_t)sizeof(ie)) {
+        /* discard */
+    }
+    t->down = 0;
+    t->pending_begin = 0;
+    t->pending_release = 0;
+    t->slot = 0;
 }
 
 void lr_touch_set_filter(lr_touch *t, lr_touch_filter_fn fn, void *ctx)

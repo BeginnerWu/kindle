@@ -50,4 +50,22 @@ int lr_hw_backlight_set(int level);
 void lr_hw_device_info(lr_device_info *info);
 void lr_hw_storage(lr_storage_info *info);
 
+/* ---- power / sleep ------------------------------------------------------ */
+
+/* powerd state: 0 = active, 1 = screenSaver/suspended, -1 = unknown. */
+int lr_hw_power_state(void);
+/* preventScreenSaver: -1 unknown, otherwise 0/1. While the reader owns the
+ * screen the launcher sets it to 1; sleeping clears it so powerd accepts a
+ * suspend request and waking restores it. */
+int lr_hw_prevent_ss_get(void);
+int lr_hw_prevent_ss_set(int on);
+/* Asks powerd to suspend (lipc powerButton, then powerd_test -p). Returns 0
+ * when a command was accepted; the call may return only after wake-up. */
+int lr_hw_power_suspend(void);
+
+/* Hall / magnetic-cover sensor. -1 when the kernel exposes no such sensor. */
+int lr_hw_hall_get_enable(void);
+int lr_hw_hall_set_enable(int on);
+int lr_hw_hall_detect(void);
+
 #endif /* LR_HW_H */

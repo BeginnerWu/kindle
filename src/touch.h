@@ -56,8 +56,12 @@ void lr_touch_set_filter(lr_touch *t, lr_touch_filter_fn fn, void *ctx);
 /* Raw wait without running the filter; overlay loops use this directly. */
 int lr_touch_wait_raw(lr_touch *t, int timeout_ms, lr_touch_ev *ev);
 
-/* Blocks until a complete gesture or timeout_ms elapses.
+/* Blocks until a complete gesture or timeout_ms elapses. The wait is sliced
+ * so the power manager can check idle/cover state even during long waits.
  * Returns 1 when ev was filled, 0 on timeout, -1 on a read error. */
 int lr_touch_wait(lr_touch *t, int timeout_ms, lr_touch_ev *ev);
+
+/* Drops queued input and any partial press, e.g. right after sleep/wake. */
+void lr_touch_drain(lr_touch *t);
 
 #endif /* LR_TOUCH_H */

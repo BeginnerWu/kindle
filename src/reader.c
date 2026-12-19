@@ -10,6 +10,7 @@
 #include "html.h"
 #include "image.h"
 #include "ime.h"
+#include "power.h"
 #include "quickpanel.h"
 #include "screen.h"
 #include "text.h"
@@ -182,10 +183,18 @@ static int reader_advance(void *ctx, uint32_t cp)
 static void sleep_ms(int ms)
 {
     struct timespec ts;
+    int left = ms;
 
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
-    nanosleep(&ts, NULL);
+    /* Sliced so the no-touch path still lets auto-sleep run. */
+    while (left > 0) {
+        int chunk = left > 250 ? 250 : left;
+
+        ts.tv_sec = chunk / 1000;
+        ts.tv_nsec = (long)(chunk % 1000) * 1000000L;
+        nanosleep(&ts, NULL);
+        lr_power_idle_tick();
+        left -= chunk;
+    }
 }
 
 static long long now_ms(void)
@@ -4375,6 +4384,7 @@ int lr_reader_run(lr_config *cfg)
     if (rc != 0) {
         return rc;
     }
+    lr_power_init(&scr, cfg);
     {
         lr_quick_hooks qh;
 
@@ -4383,6 +4393,7 @@ int lr_reader_run(lr_config *cfg)
         lr_quickpanel_init(&scr, cfg, lr_data_path("config.ini"), &qh);
     }
     rc = reader_main(cfg, &scr, NULL, NULL);
+    lr_power_shutdown();
     lr_screen_close(&scr);
     return rc;
 }

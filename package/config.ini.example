@@ -47,6 +47,9 @@ text_file = sample.txt
 touch_device =
 ; 0 = normal, 1 = rotate 180 (some units report mirrored axes)
 flip_touch = 0
+; seconds of no touch before the reader sleeps automatically; 0 disables.
+; 60 / 300 / 600 / 1800 are the values offered in quick settings -> 设置.
+auto_sleep = 300
 
 [sync]
 ; seconds of idle after a page turn before the progress is pushed

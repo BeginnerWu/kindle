@@ -18,6 +18,7 @@
 #include "ime.h"
 #include "login.h"
 #include "net.h"
+#include "power.h"
 #include "theme.h"
 #include "touch.h"
 #include "ui.h"
@@ -27,6 +28,9 @@
 #endif
 
 #define QP_TOP_ZONE 48
+#define MAIN_PH 1004
+#define SETTINGS_PH 900
+#define SLEEP_BH 84
 
 /* Light e-ink palette: pale sheet, white cards and a clearly darker border
  * so every card and page edge reads on the 16-shade panel. */
@@ -60,7 +64,8 @@ enum {
     IC_SYNC,
     IC_SERVER,
     IC_USER,
-    IC_INFO
+    IC_INFO,
+    IC_SLEEP
 };
 
 typedef struct {
@@ -418,6 +423,14 @@ static void icon_info(lr_canvas *c, int cx, int cy, unsigned char v,
     thick_line(c, cx, cy - 3, cx, cy + 15, 5, v);
 }
 
+/* Crescent moon: a filled disc with an offset background-coloured disc. */
+static void icon_sleep(lr_canvas *c, int cx, int cy, unsigned char v,
+                       unsigned char bg)
+{
+    lr_canvas_fill_circle(c, cx, cy, 25, v);
+    lr_canvas_fill_circle(c, cx + 11, cy - 8, 21, bg);
+}
+
 static void paint_icon(lr_canvas *c, int kind, int cx, int cy,
                        unsigned char fg, unsigned char bg)
 {
@@ -439,6 +452,9 @@ static void paint_icon(lr_canvas *c, int kind, int cx, int cy,
         break;
     case IC_USER:
         icon_user(c, cx, cy, fg);
+        break;
+    case IC_SLEEP:
+        icon_sleep(c, cx, cy, fg, bg);
         break;
     case IC_INFO:
     default:
@@ -573,6 +589,23 @@ static void brightness_geom(int *left, int *right, int *cy, int *minus_x,
     *btn_y = by + 96;
 }
 
+/* Full-width manual sleep button below the brightness card. */
+static void sleep_geom(int *x, int *y, int *w, int *h)
+{
+    int m;
+    int tw;
+    int th;
+    int y1;
+    int y2;
+    int by;
+
+    main_geom(&m, &tw, &th, &y1, &y2, &by);
+    *x = m;
+    *y = by + 196 + 24;
+    *w = panel_w() - 2 * m;
+    *h = SLEEP_BH;
+}
+
 static void paint_brightness(lr_canvas *c, int by)
 {
     int m;
@@ -642,7 +675,11 @@ static void paint_main(lr_canvas *c)
     int y1;
     int y2;
     int by;
-    int ph = 928;
+    int ph = MAIN_PH;
+    int sx;
+    int sy;
+    int sw;
+    int sh;
     char wbuf[160];
 
     main_geom(&m, &tw, &th, &y1, &y2, &by);
@@ -664,7 +701,16 @@ static void paint_main(lr_canvas *c)
                IC_SYNC, 0, -1, 1);
 
     paint_brightness(c, by);
-    footer_line(c, ph, "点面板外或顶部区域收起 · 滑块可点按或拖动");
+
+    sleep_geom(&sx, &sy, &sw, &sh);
+    fill_rrect(c, sx, sy, sw, sh, 20, C_EDGE);
+    fill_rrect(c, sx + 2, sy + 2, sw - 4, sh - 4, 18, C_CARD);
+    paint_icon(c, IC_SLEEP, sx + 58, sy + sh / 2, C_TXT, C_CARD);
+    text_left_fit(c, g.fbig, sx + 104, sy + 22, sw - 380, "休眠", C_TXT);
+    text_right_fit(c, g.fsmall, sx + sw - 40, sy + 32, 300,
+                   "点击立即进入休眠", C_MUTED);
+
+    footer_line(c, ph, "轻触顶部或面板外收起 · 休眠后按电源键唤醒");
 }
 
 /* ---- Wi-Fi list ---------------------------------------------------------- */
@@ -757,7 +803,37 @@ static void paint_wifi(lr_canvas *c)
 static void settings_geom(int *top, int *rh)
 {
     *top = 152;
-    *rh = 176;
+    *rh = 160;
+}
+
+static const int auto_sleep_choices[5] = {0, 60, 300, 600, 1800};
+
+static void auto_sleep_label(int sec, char *buf, size_t cap)
+{
+    if (sec <= 0) {
+        snprintf(buf, cap, "%s", "已关闭");
+    } else if (sec % 60 == 0) {
+        snprintf(buf, cap, "%d 分钟", sec / 60);
+    } else {
+        snprintf(buf, cap, "%d 秒", sec);
+    }
+}
+
+static int next_auto_sleep(int cur)
+{
+    int i;
+
+    for (i = 0; i < 5; i++) {
+        if (auto_sleep_choices[i] == cur) {
+            return auto_sleep_choices[(i + 1) % 5];
+        }
+    }
+    for (i = 0; i < 5; i++) {
+        if (auto_sleep_choices[i] > cur) {
+            return auto_sleep_choices[i];
+        }
+    }
+    return 0;
 }
 
 static void paint_settings(lr_canvas *c)
@@ -767,20 +843,21 @@ static void paint_settings(lr_canvas *c)
     int cw = w - 2 * m;
     int top;
     int rh;
-    int ph = 776;
+    int ph = SETTINGS_PH;
     int i;
     char sub[320];
-    static const char *const titles[3] = {
-        "服务器设置", "用户管理", "关于本机"
+    char slabel[48];
+    static const char *const titles[4] = {
+        "服务器设置", "用户管理", "自动休眠", "关于本机"
     };
-    static const int icons[3] = {IC_SERVER, IC_USER, IC_INFO};
+    static const int icons[4] = {IC_SERVER, IC_USER, IC_SLEEP, IC_INFO};
 
     settings_geom(&top, &rh);
     panel_base(c, ph);
     sub_header(c, "设置");
-    fill_rrect(c, m, top, cw, rh * 3, 20, C_CARD);
-    outline_rrect(c, m, top, cw, rh * 3, 20, 2, C_EDGE, C_CARD);
-    for (i = 0; i < 3; i++) {
+    fill_rrect(c, m, top, cw, rh * 4, 20, C_CARD);
+    outline_rrect(c, m, top, cw, rh * 4, 20, 2, C_EDGE, C_CARD);
+    for (i = 0; i < 4; i++) {
         int ry = top + i * rh;
 
         paint_icon(c, icons[i], m + 66, ry + rh / 2, C_TXT, C_CARD);
@@ -790,15 +867,18 @@ static void paint_settings(lr_canvas *c)
         } else if (i == 1) {
             snprintf(sub, sizeof(sub), "当前用户 · %s",
                      g.cfg->user[0] ? g.cfg->user : "未登录");
+        } else if (i == 2) {
+            auto_sleep_label(g.cfg->auto_sleep, slabel, sizeof(slabel));
+            snprintf(sub, sizeof(sub), "当前：%s（点按切换）", slabel);
         } else {
             snprintf(sub, sizeof(sub), "%s", "设备信息与存储用量");
         }
-        text_left_fit(c, g.fbig, m + 128, ry + 42, cw - 200, titles[i],
+        text_left_fit(c, g.fbig, m + 128, ry + 34, cw - 200, titles[i],
                       C_TXT);
-        text_left_fit(c, g.fsmall, m + 128, ry + 100, cw - 200, sub,
+        text_left_fit(c, g.fsmall, m + 128, ry + 92, cw - 200, sub,
                       C_MUTED);
         icon_chevron(c, m + cw - 42, ry + rh / 2, C_MUTED, 0);
-        if (i < 2) {
+        if (i < 3) {
             lr_canvas_hline(c, m + 128, ry + rh, cw - 164, 1, C_SEP);
         }
     }
@@ -1184,7 +1264,11 @@ static void main_tap(int x, int y)
     int minus_x;
     int plus_x;
     int btn_y;
-    int ph = 928;
+    int ph = MAIN_PH;
+    int sx;
+    int sy;
+    int sw;
+    int sh;
 
     main_geom(&m, &tw, &th, &y1, &y2, &by);
     if (y >= ph) {
@@ -1234,6 +1318,12 @@ static void main_tap(int x, int y)
         }
         snprintf(g.notice, sizeof(g.notice), "%s",
                  msg[0] ? msg : "同步完成");
+        return;
+    }
+    sleep_geom(&sx, &sy, &sw, &sh);
+    if (hit_rect(x, y, sx, sy, sw, sh)) {
+        /* The overlay stays where it is: waking shows the panel again. */
+        lr_power_sleep_manual();
         return;
     }
     brightness_geom(&left, &right, &cy, &minus_x, &plus_x, &btn_y);
@@ -1353,7 +1443,7 @@ static void settings_tap(int x, int y)
     int cw = w - 2 * m;
     int top;
     int rh;
-    int ph = 776;
+    int ph = SETTINGS_PH;
     int row;
 
     settings_geom(&top, &rh);
@@ -1366,13 +1456,27 @@ static void settings_tap(int x, int y)
         refresh_wifi_state();
         return;
     }
-    if (y >= top && y < top + rh * 3 && x >= m && x < m + cw) {
+    if (y >= top && y < top + rh * 4 && x >= m && x < m + cw) {
         row = (y - top) / rh;
         if (row == 0) {
             g.state = QP_SERVER;
         } else if (row == 1) {
             g.state = QP_USER;
         } else if (row == 2) {
+            int old = g.cfg->auto_sleep;
+            int next = next_auto_sleep(old);
+            char label[48];
+
+            g.cfg->auto_sleep = next;
+            if (lr_config_save_device(g.cfg_path, g.cfg) != 0) {
+                g.cfg->auto_sleep = old;
+                snprintf(g.notice, sizeof(g.notice), "%s", "自动休眠保存失败");
+            } else {
+                auto_sleep_label(next, label, sizeof(label));
+                snprintf(g.notice, sizeof(g.notice), "自动休眠：%s", label);
+                lr_log("power: auto_sleep=%d saved", next);
+            }
+        } else if (row == 3) {
             load_about();
             g.state = QP_ABOUT;
         }

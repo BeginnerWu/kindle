@@ -662,3 +662,143 @@ void lr_hw_storage(lr_storage_info *info)
     info->used = total > freeb ? total - freeb : 0;
     info->cache = dir_size(cache, 0);
 }
+
+/* ---- power / sleep ------------------------------------------------------ */
+
+int lr_hw_power_state(void)
+{
+    char buf[128];
+
+    if (run_cmd("lipc-get-prop com.lab126.powerd state 2>/dev/null", buf,
+                sizeof(buf)) != 0 ||
+        !buf[0]) {
+        return -1;
+    }
+    if (strstr(buf, "active") || strstr(buf, "Active")) {
+        return 0;
+    }
+    if (strstr(buf, "creen") || strstr(buf, "uspend") ||
+        strstr(buf, "leep") || strstr(buf, "Saver")) {
+        return 1;
+    }
+    return -1;
+}
+
+int lr_hw_prevent_ss_get(void)
+{
+    int v;
+
+    if (lipc_get_int("lipc-get-prop com.lab126.powerd preventScreenSaver "
+                     "2>/dev/null", &v) != 0) {
+        return -1;
+    }
+    return v != 0 ? 1 : 0;
+}
+
+int lr_hw_prevent_ss_set(int on)
+{
+    char cmd[160];
+
+    snprintf(cmd, sizeof(cmd),
+             "lipc-set-prop com.lab126.powerd preventScreenSaver %d "
+             ">/dev/null 2>&1",
+             on ? 1 : 0);
+    return run_cmd(cmd, NULL, 0);
+}
+
+int lr_hw_power_suspend(void)
+{
+    if (run_cmd("lipc-set-prop com.lab126.powerd powerButton 1 "
+                ">/dev/null 2>&1",
+                NULL, 0) == 0) {
+        return 0;
+    }
+    if (run_cmd("lipc-set-prop -i com.lab126.powerd powerButton 1 "
+                ">/dev/null 2>&1",
+                NULL, 0) == 0) {
+        return 0;
+    }
+    if (run_cmd("powerd_test -p >/dev/null 2>&1", NULL, 0) == 0) {
+        return 0;
+    }
+    return -1;
+}
+
+static const char *hall_dir(void)
+{
+    static const char *const dirs[] = {
+        "/sys/devices/system/wario_hall/wario_hall0",
+        "/sys/bus/platform/devices/eink_hall",
+        "/sys/bus/platform/drivers/hall_sensor/rex_hall",
+        "/sys/devices/platform/eink_hall",
+        NULL
+    };
+    char path[256];
+    int i;
+
+    for (i = 0; dirs[i]; i++) {
+        if (access(dirs[i], F_OK) == 0) {
+            return dirs[i];
+        }
+        snprintf(path, sizeof(path), "%s/hall_detect", dirs[i]);
+        if (access(path, F_OK) == 0) {
+            return dirs[i];
+        }
+    }
+    return NULL;
+}
+
+int lr_hw_hall_get_enable(void)
+{
+    const char *dir = hall_dir();
+    char path[256];
+    char buf[64];
+    int v;
+
+    if (!dir) {
+        return -1;
+    }
+    snprintf(path, sizeof(path), "%s/hall_enable", dir);
+    if (read_file_line(path, buf, sizeof(buf)) != 0 ||
+        sscanf(buf, "%d", &v) != 1) {
+        return -1;
+    }
+    return v != 0 ? 1 : 0;
+}
+
+int lr_hw_hall_set_enable(int on)
+{
+    const char *dir = hall_dir();
+    char path[256];
+    FILE *f;
+
+    if (!dir) {
+        return -1;
+    }
+    snprintf(path, sizeof(path), "%s/hall_enable", dir);
+    f = fopen(path, "w");
+    if (!f) {
+        return -1;
+    }
+    fprintf(f, "%d\n", on ? 1 : 0);
+    fclose(f);
+    return 0;
+}
+
+int lr_hw_hall_detect(void)
+{
+    const char *dir = hall_dir();
+    char path[256];
+    char buf[64];
+    int v;
+
+    if (!dir) {
+        return -1;
+    }
+    snprintf(path, sizeof(path), "%s/hall_detect", dir);
+    if (read_file_line(path, buf, sizeof(buf)) != 0 ||
+        sscanf(buf, "%d", &v) != 1) {
+        return -1;
+    }
+    return v;
+}

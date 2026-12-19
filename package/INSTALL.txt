@@ -1,23 +1,61 @@
-lightreader 0.8.3 - login page, switch account, quick settings, Wi-Fi/brightness (KUAL)
+lightreader 0.9.0 - sleep/wake (auto, manual, magnetic cover), login page, quick settings (KUAL)
 =====================================================================================================================
 
 Target: Kindle Paperwhite 3 (KPW3, 7th gen), armel, firmware 5.16.2.1.1
 Requires: jailbreak + KUAL. Nothing here touches the system partition.
 
-0.8.3 reads from the LightReading server (login screen, shelf, SSE table of
+0.9.0 reads from the LightReading server (login screen, shelf, SSE table of
 contents, chapter HTML, progress sync, bookmarks, covers and illustrations,
 personal and public library, shelf folders, notes/highlights, quick settings
-with flight mode/Wi-Fi/brightness/sync, saved auto-login and account
+with flight mode/Wi-Fi/brightness/sync/sleep, saved auto-login and account
 switching) and caches the shelf, TOC, chapters, progress, bookmarks, notes and
 image bytes under /mnt/us/lightreader/cache/ so already-fetched books can be
-read with no network. 0.8.2 added the global quick settings panel; 0.8.1
-removed all footers and made Close return to the shelf; 0.8.0 added the
-progress header and the typography redesign; 0.7.0 completed P2 (keyboard,
-library, shelf management, notes); 0.6.1 fixed page-turn refreshes; 0.6.0
-added covers, illustrations, the reader status bar and shelf folders; 0.5.0
-added the reading menu, themes, typography and bookmarks; 0.4.1 fixed progress
-units/throttle; 0.3.0 connected the network path; 0.2.0 was the local text
-kernel.
+read with no network. 0.9.0 added auto sleep, manual sleep, magnetic-cover
+sleep and wake-up; 0.8.3 added the login page and account switching; 0.8.2
+added the global quick settings panel; 0.8.1 removed all footers and made
+Close return to the shelf; 0.8.0 added the progress header and the typography
+redesign; 0.7.0 completed P2 (keyboard, library, shelf management, notes);
+0.6.1 fixed page-turn refreshes; 0.6.0 added covers, illustrations, the reader
+status bar and shelf folders; 0.5.0 added the reading menu, themes, typography
+and bookmarks; 0.4.1 fixed progress units/throttle; 0.3.0 connected the
+network path; 0.2.0 was the local text kernel.
+
+New in 0.9.0:
+- Sleep manager (src/power.c/h): any touch input resets the idle timer. The
+  timer runs on every screen, including the shelf, quick settings and the
+  login page; all touch waits are sliced into <=250 ms poll chunks so long
+  waits (30 s messages, reader wait, etc.) still sleep on time.
+- Auto sleep: [device] auto_sleep seconds with no touch (default 300 = 5 min,
+  0 disables, clamped to 86400). Quick settings -> 设置 -> 自动休眠 cycles
+  through 已关闭 / 1 分钟 / 5 分钟 / 10 分钟 / 30 分钟 and saves the value back
+  to config.ini [device] keeping comments, touch_device, flip_touch and every
+  other section.
+- Manual sleep: a full-width 休眠 button (crescent icon) at the bottom of the
+  quick settings main panel.
+- Magnetic cover: the reader enables the hall sensor (wario_hall0/hall_enable
+  on PW3) and remembers hall_detect at startup as the "cover open" baseline
+  (KUAL can only be launched with the cover open). A stable change (3 samples,
+  ~0.75 s) means the cover was closed -> sleep; returning to the baseline
+  while asleep means opened -> wake. Polarity-agnostic; if the sensor is
+  missing or unreadable the feature disables itself without affecting the
+  other sleep paths.
+- Sleep/wake flow: back up the whole canvas, paint a sleep page ("轻阅读" /
+  large "已休眠" / "按电源键或打开保护套唤醒" / time) and do a full refresh,
+  temporarily clear powerd's preventScreenSaver (the launcher sets it to 1
+  while the reader owns the screen, which would make powerd ignore a suspend
+  request), then ask powerd to suspend (lipc-set-prop com.lab126.powerd
+  powerButton 1, falling back to `lipc-set-prop -i` and `powerd_test -p`).
+  Wake-up is detected from a wall-clock jump (real kernel suspend), powerd
+  state leaving and returning to active, touch (soft sleep when suspend did
+  not take) or the cover returning to the open baseline. On wake the canvas
+  is restored, the screen fully refreshed, preventScreenSaver restored, the
+  wake touch drained (lr_touch_drain), and the idle timer and hall baseline
+  reset. preventScreenSaver and hall_enable are restored again on exit.
+- Log lines for diagnosis: `power: init auto_sleep=... ss=... hall=...(enable=... open=...)`,
+  `power: sleep (manual|auto idle|magnetic cover) auto=...`,
+  `power: cover closed (hall=... open=...)`, `power: awake after ... ms`.
+- Note: the hall sensor is read and woken in software from the app loop; the
+  actual suspend and power-button wake remain powerd's job.
 
 New in 0.8.3:
 - Full-screen login page (src/login.c). On startup, if config.ini is missing
@@ -342,7 +380,13 @@ is empty, the launcher skips the app and draws the local sample.txt instead.
     font =
     text_file = sample.txt
 
-You do not have to edit font_size over USB: use the Typography page in the
+    [device]
+    ; seconds without touch before auto sleep; 0 disables
+    auto_sleep = 300
+
+[device] auto_sleep can also be changed on the device (quick settings ->
+设置 -> 自动休眠); [device] touch_device / flip_touch are preserved when it is
+saved. You do not have to edit font_size over USB: use the Typography page in the
 reading menu (menu -> 排版设置). The value is written back to config.ini,
 comments included, so it survives a restart. The same page also adjusts the
 font face, line height, left/right and top/bottom margins, alignment and
@@ -382,10 +426,17 @@ KUAL -> 轻阅读 -> "打开书架 / 阅读器"
   or tap the TOC header to go back to the shelf.
   Tap anywhere on the reading page's header band (above the body text) or the
   global top 48 px strip to open the light quick settings sheet (see New in
-  0.8.2 above): flight mode, Wi-Fi list, brightness, Sync, and Settings
-  (server URL, user management -> 切换账号, about device). "收起", tapping
-  below the sheet, tapping the top strip again or a long press closes it and
-  restores the page underneath; it can be reopened from the top afterwards.
+  0.8.2 above): flight mode, Wi-Fi list, brightness, Sync, 休眠 (sleep now),
+  and Settings (server URL, user management -> 切换账号, 自动休眠 auto-sleep
+  timeout, about device). "收起", tapping below the sheet, tapping the top
+  strip again or a long press closes it and restores the page underneath; it
+  can be reopened from the top afterwards.
+  Sleep/wake (0.9.0): 5 minutes without touch sleeps automatically (change or
+  disable in Settings -> 自动休眠); the 休眠 button sleeps immediately; closing
+  the magnetic cover sleeps too. Press the power button (or open the cover)
+  to wake; the previous screen comes back fully refreshed and the wake
+  gesture is swallowed so it does not tap a button. Tapping the screen also
+  wakes when the suspend request did not really power down the device.
   In Settings -> 用户管理 -> 切换账号 the login page opens again (titled
   "切换账号", with a "返回" button); cancel keeps the current account and a
   successful login saves the new one and reloads the shelf.

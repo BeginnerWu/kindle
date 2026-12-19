@@ -318,6 +318,80 @@ int main(void)
     }
 
     expect(lr_read_file(tmp, NULL) == NULL, "no .tmp after reader saves");
+
+    /* ---- 9. device keys: auto_sleep default, validation and saving ---- */
+    {
+        const char *ini = "; keep device comment\n"
+                          "[server]\n"
+                          "url = http://d.test\n"
+                          "\n"
+                          "[device]\n"
+                          "touch_device = /dev/input/event3\n"
+                          "flip_touch = 1\n"
+                          "\n"
+                          "[sync]\n"
+                          "progress_debounce = 3\n";
+
+        expect(lr_write_file(path, ini, strlen(ini)) == 0, "seed device ini");
+        expect(lr_config_load(&cfg, path) == 0, "load device ini");
+        expect(cfg.auto_sleep == 300, "default auto_sleep is 300");
+        expect(strcmp(cfg.touch_device, "/dev/input/event3") == 0,
+               "touch_device loaded");
+        expect(cfg.flip_touch == 1, "flip_touch loaded");
+
+        cfg.auto_sleep = 600;
+        expect(lr_config_save_device(path, &cfg) == 0, "save device settings");
+        text = lr_read_file(path, NULL);
+        expect(text != NULL, "read saved device ini");
+        if (text) {
+            expect(strstr(text, "auto_sleep = 600") != NULL,
+                   "auto_sleep written");
+            expect(count_occurrences(text, "auto_sleep") == 1,
+                   "one auto_sleep key");
+            expect(strstr(text, "touch_device = /dev/input/event3") != NULL,
+                   "touch_device kept");
+            expect(strstr(text, "flip_touch = 1") != NULL, "flip kept");
+            expect(strstr(text, "url = http://d.test") != NULL,
+                   "server kept by device save");
+            expect(strstr(text, "; keep device comment") != NULL,
+                   "comment kept by device save");
+            expect(strstr(text, "progress_debounce = 3") != NULL,
+                   "sync kept by device save");
+            free(text);
+        }
+        expect(lr_config_load(&cfg, path) == 0, "reload device ini");
+        expect(cfg.auto_sleep == 600, "auto_sleep reloaded");
+
+        /* Negative values clamp to 0 (disabled) and huge ones to one day. */
+        {
+            const char *neg = "[device]\nauto_sleep = -5\n";
+            const char *big = "[device]\nauto_sleep = 999999\n";
+
+            expect(lr_write_file(path, neg, strlen(neg)) == 0,
+                   "seed negative auto_sleep");
+            expect(lr_config_load(&cfg, path) == 0,
+                   "load negative auto_sleep");
+            expect(cfg.auto_sleep == 0, "negative auto_sleep becomes 0");
+            expect(lr_write_file(path, big, strlen(big)) == 0,
+                   "seed huge auto_sleep");
+            expect(lr_config_load(&cfg, path) == 0, "load huge auto_sleep");
+            expect(cfg.auto_sleep == 86400,
+                   "huge auto_sleep clamps to 86400");
+        }
+
+        /* A missing file gets a [device] section with the saved values. */
+        remove(path);
+        lr_config_defaults(&cfg);
+        cfg.auto_sleep = 0;
+        expect(lr_config_save_device(path, &cfg) == 0,
+               "create device-only config");
+        expect(lr_config_load(&cfg, path) == 0, "reload created ini");
+        expect(cfg.auto_sleep == 0, "auto_sleep 0 round-trips");
+        expect(strcmp(cfg.touch_device, "/dev/input/event1") == 0,
+               "default touch_device written");
+    }
+
+    expect(lr_read_file(tmp, NULL) == NULL, "no .tmp after device saves");
     remove(path);
 
     if (g_fail) {

@@ -1,6 +1,6 @@
 # 轻阅读 Kindle 原生版 · 技术设计
 
-版本：v0.8.3（2026-12-18；2026-12-19 修正快速设置亮色样式、Wi-Fi 扫描与阅读菜单触发区）
+版本：v0.9.0（2026-12-19；休眠与唤醒：自动/手动/磁吸保护套休眠、电源键/开盖/触摸唤醒）
 路线：**从零写原生阅读器（C/C++）**
 设备假设：**Kindle Paperwhite 3（KPW3，第 7 代，2015）**，固件 **5.16.2.1.1**
 服务端：**不能改**，只适配现有 HTTP API
@@ -23,6 +23,12 @@ P1.1（v0.3.0，v0.4.1 修复，v0.8.1 调整导航，v0.8.2 快速设置，v0.8
 点页眉（正文上方整条，含顶部 48px）打开快速设置。菜单「目录」进目录页，目录页点顶部/长按回书架；
 长按阅读页与上下滑均不处理。阅读页右翻到章末自动进下一章、左翻到章首自动退上一章。进度进入时按
 `chapter_index + chapter_percent` 还原。
+
+v0.9.0（2026-12-19）补齐休眠与唤醒（`src/power.c`、`src/hw.c`）：默认 5 分钟无触摸自动休眠
+（`[device] auto_sleep`，可在快速设置 → 设置 →「自动休眠」切换并写回），快速设置主面板底部
+「休眠」按钮手动休眠，磁吸保护套合上（霍尔传感器相对启动基线变化并去抖）自动休眠；休眠时备份
+当前画布、画休眠页并整屏刷新，临时清 `preventScreenSaver` 后经 `powerd` 挂起；电源键 / 打开保护套 /
+（未真正挂起时）触摸唤醒后恢复原画布、整屏刷新并丢弃唤醒触摸。
 
 v0.4.1 修正了两处进度同步问题：
 - `chapter_percent` 与 App 一样是 **0..100 的百分数**（一位小数，
@@ -278,6 +284,36 @@ v0.8.3（2026-12-18 全屏登录页与切换账号）：
   （`y < st.body_top`）时调用对外暴露的 `lr_quickpanel_open()` 直接打开快速设置，且浮层关闭后
   可反复从顶部/页眉再次打开。
 
+v0.9.0（2026-12-19 休眠与唤醒）：
+- `src/power.c` / `src/power.h`：全局电源管理（`lr_power_init` / `lr_power_shutdown` /
+  `lr_power_activity` / `lr_power_idle_tick` / `lr_power_sleep_manual`）。`lr_power_init` 在
+  `lr_app_run` / `lr_reader_run` 打开屏幕后调用，备份启动时的 `preventScreenSaver`、`hall_enable`
+  与 `hall_detect`（保护套必为打开，记为开盖基线）；`lr_power_shutdown` 恢复原状态并释放画布备份。
+- 空闲计时：`lr_touch_wait_raw` 把等待切成 ≤250ms 的 poll 分片，超时后驱动 `lr_power_idle_tick`；
+  任何输入事件、按下/松开与按住（超时分支）调用 `lr_power_activity` 重置计时。无触摸的回退路径
+  （`lr_screen_wait_touch` 与 `reader.c` 的 `sleep_ms`）同样按 250ms 分片调用 tick，因此长等待
+  （30 秒提示、8 秒无触摸提示等）期间也能按时自动休眠。
+- 磁吸保护套：每片 tick 采样 `hall_detect`，与启动基线不同且连续 3 次（约 0.75 秒）稳定即视为合盖；
+  休眠期间合盖状态下令读数回到基线并稳定同样可唤醒，因此不依赖传感器高/低电平极性。
+- 休眠流程：把整幅画布（W×H ≈ 1.55 MB）备份到独立缓冲，绘制休眠页（「轻阅读」/ 大字「已休眠」/
+  「按电源键或打开保护套唤醒」/ 时间）并 `lr_screen_present(s, 1)` 全刷；若 `preventScreenSaver`
+  原为 1 则临时清 0，请求 `powerd` 挂起（`lipc-set-prop com.lab126.powerd powerButton 1`，回退
+  `lipc-set-prop -i` 与 `powerd_test -p`）。循环按三种信号判定唤醒：真实挂起造成墙钟跳变
+  （`gettimeofday` 间隔 ≥2.5 秒）、`powerd state` 先离开 `active` 再回到 `active`、触摸手势
+  （软休眠）或开盖回到基线。醒来后恢复 `preventScreenSaver`、画布并全刷、`lr_touch_drain()` 丢弃
+  唤醒触摸，空闲计时清零并重读霍尔基线。`in_sleep` / `asleep` 防重入，休眠期间由同一进程同步阻塞。
+- `src/hw.c` / `src/hw.h` 新增：`lr_hw_power_state`、`lr_hw_prevent_ss_get/set`、
+  `lr_hw_power_suspend`、`lr_hw_hall_get_enable/set_enable/detect`；霍尔路径优先
+  `/sys/devices/system/wario_hall/wario_hall0`（PW3），并提供其他平台设备的回退路径。
+- `src/quickpanel.c`：主面板底部新增全宽「休眠」按钮（月亮图标）；设置页增加第 3 行「自动休眠」
+  （循环 `已关闭 / 1 分钟 / 5 分钟 / 10 分钟 / 30 分钟`），点按即更新 `cfg->auto_sleep` 并调用
+  `lr_config_save_device()` 写回 `[device] auto_sleep`（保留注释、`touch_device`、`flip_touch`
+  与其他段）；主面板高度 `MAIN_PH 1004`，设置页 `SETTINGS_PH 900`。
+- `src/config.c` / `src/config.h`：`lr_config.auto_sleep` 默认 300 秒，加载时限制 0..86400；
+  新增 `lr_config_save_device(path, cfg)`。`package/config.ini.example` 增加 `auto_sleep = 300`。
+- `src/touch.c` / `src/touch.h` 新增 `lr_touch_drain()`；`src/app.c`、`src/reader.c` 接入初始化和
+  退出清理；`src/lr.h` 版本升到 `0.9.0`。
+
 HTTP 是自写的 socket 客户端（`src/net.c`），只支持 `http://`：Kindle 固件里没有可链接的
 TLS 库，`https://` 会在日志与屏幕上明确报错，等 P2 再考虑移植 mbedTLS。
 
@@ -432,7 +468,7 @@ kindle-native/
 │   ├── platform/
 │   │   ├── fb.c / fb.h            -- FBInk 初始化、刷新、脏区
 │   │   ├── input.c / input.h      -- evdev 触摸、按键
-│   │   ├── power.c / power.h      -- 防休眠、电量、Wi-Fi 状态
+│   │   ├── power.c / power.h      -- 休眠/唤醒（自动/手动/磁吸）、画布备份恢复、空闲计时
 │   │   └── time.c
 │   ├── gfx/
 │   │   ├── canvas.c / canvas.h    -- 8bpp 画布、矩形、灰度
@@ -752,6 +788,9 @@ margin_h = 56
 margin_v = 52
 align = justify
 theme = light
+
+[device]
+auto_sleep = 300
 ```
 
 - 只支持 `http://`（`https://` 在登录页和服务器设置页明确拒绝）；`url` 留空时本地 CLI
@@ -762,6 +801,9 @@ theme = light
 - 切换账号：快速设置 → 设置 → 用户管理 →「切换账号」弹出可取消的登录页，成功后保存新账号
   并重建连接、刷新书架；取消不改原账号。
 - 服务器设置：快速设置 → 设置 → 服务器设置可改 `[server] url`，校验后保存并重新登录。
+- 自动休眠：`[device] auto_sleep`（秒，默认 300，0 关闭，上限 86400）；快速设置 → 设置 →
+  「自动休眠」循环切换常用值并调用 `lr_config_save_device()` 局部写回（只改 `[device]` 的
+  `touch_device` / `flip_touch` / `auto_sleep`，保留注释与其他段）。
 - 历史设计里提到的 token 落库（SQLite）与“请通过 USB 配置服务器”提示已被屏内键盘登录页替代。
 
 ### 4.11 PDF
@@ -776,14 +818,20 @@ theme = light
 
 ### 4.12 电源与系统集成
 
-- 启动时：
-  ```
-  lipc-set-prop com.lab126.powerd preventScreenSaver 1
-  ```
-  防止阅读时弹出屏保。
-- 退出时恢复原值。
-- 空闲休眠：MVP 不做主动休眠；依赖系统电源键。唤醒后收到输入事件，重绘当前页。
-- 电量：`lipc-get-prop com.lab126.powerd status` 或 `/sys/class/power_supply/...`。
+- 启动脚本 `lightreader.sh` 先记录 `PREV_SS` 再执行
+  `lipc-set-prop com.lab126.powerd preventScreenSaver 1` 防止阅读时弹出屏保，退出时 trap 恢复。
+- 应用内 `src/power.c` 也记录启动时的 `preventScreenSaver` 值（通常为 1）：休眠前临时清 0，
+  否则 `powerd` 会忽略挂起请求；唤醒与退出时恢复原值。退出后脚本再恢复 `PREV_SS`，两者兼容。
+- 自动休眠（v0.9.0）：默认 5 分钟无触摸（`[device] auto_sleep`，0 关闭，可在快速设置 → 设置 →
+  「自动休眠」切换）。空闲计时由触摸等待分片（≤250ms）驱动，任意触摸输入重置。
+- 手动休眠（v0.9.0）：快速设置主面板底部「休眠」按钮。
+- 磁吸保护套（v0.9.0）：启用 `/sys/devices/system/wario_hall/wario_hall0/hall_enable`，以启动时的
+  `hall_detect` 为开盖基线；稳定偏离基线约 0.75 秒（3 次采样）视为合盖休眠，休眠中回到基线视为
+  开盖唤醒。无传感器或读失败时自动禁用，不影响其他休眠方式。
+- 挂起与唤醒：先备份画布、显示休眠页并整屏刷新，再清 `preventScreenSaver` 并调用
+  `lipc-set-prop com.lab126.powerd powerButton 1`（回退 `powerd_test -p`）。唤醒判定综合墙钟跳变、
+  `powerd state` 变化、触摸（未真正挂起时）与开盖；唤醒后恢复画布并整屏刷新，丢弃唤醒触摸。
+- 电量：`lipc-get-prop com.lab126.powerd status` 或 `/sys/class/power_supply/...`（尚未接入 UI）。
 - 时间：`time()` + 本地时区。
 - Wi-Fi：由系统管理；同步前检查 `lipc-get-prop com.lab126.wifid enable`。
 - 不要停止 `cvm`/`framework`：MVP 与原生系统共存，风险最低。
@@ -1022,7 +1070,7 @@ result: ok
 | 512 MB 内存 | PDF/大章节 OOM | 限制缓存；逐页渲染；监控 RSS |
 | 单核 CPU | 翻页慢 | 预排版当前章；避免重复布局；A2 刷新 |
 | 触摸坐标/旋转 | 点击错位 | 用 FBInk state + 校准配置；打印原始坐标 |
-| 屏保/休眠 | 阅读中被系统打断 | `preventScreenSaver`；监听唤醒重绘 |
+| 屏保/休眠 | 阅读中被系统打断 | 启动器与 `src/power.c` 管理 `preventScreenSaver`；v0.9.0 已实现主动休眠与唤醒重绘（待真机验收） |
 | 无键盘 | 登录/搜索难 | MVP 用配置文件；P2 再做键盘 |
 | 服务端不可改 | 无法 OPDS/原文件 | 适配章节 HTML + pdf_stream；缓存章节 |
 | 版权/许可 | 分发受限 | FBInk GPLv3、MuPDF AGPLv3；自用或开源 |

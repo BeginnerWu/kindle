@@ -57,6 +57,9 @@ void lr_config_defaults(lr_config *c)
 
     copy_str(c->touch_device, sizeof(c->touch_device), "/dev/input/event1");
     copy_str(c->text_file, sizeof(c->text_file), "sample.txt");
+    /* Five minutes of no input is long enough to be reading a page and short
+     * enough that an abandoned device does not stay awake all evening. */
+    c->auto_sleep = 300;
 }
 
 int lr_config_load(lr_config *c, const char *path)
@@ -162,6 +165,8 @@ int lr_config_load(lr_config *c, const char *path)
                 copy_str(c->touch_device, sizeof(c->touch_device), val);
             } else if (strcmp(key, "flip_touch") == 0) {
                 c->flip_touch = atoi(val);
+            } else if (strcmp(key, "auto_sleep") == 0) {
+                c->auto_sleep = atoi(val);
             }
         } else if (strcmp(section, "sync") == 0) {
             if (strcmp(key, "progress_debounce") == 0) {
@@ -192,6 +197,12 @@ int lr_config_load(lr_config *c, const char *path)
     }
     if (c->touch_device[0] == '\0') {
         copy_str(c->touch_device, sizeof(c->touch_device), "/dev/input/event1");
+    }
+    if (c->auto_sleep < 0) {
+        c->auto_sleep = 0;
+    }
+    if (c->auto_sleep > 86400) {
+        c->auto_sleep = 86400;
     }
     if (c->text_file[0] == '\0') {
         copy_str(c->text_file, sizeof(c->text_file), "sample.txt");
@@ -520,4 +531,38 @@ int lr_config_save_server(const char *path, const lr_config *c)
     keys[2] = "password";
     vals[2] = pass;
     return save_section_keys(path, "server", keys, vals, 3);
+}
+
+int lr_config_save_device(const char *path, const lr_config *c)
+{
+    const char *keys[3];
+    const char *vals[3];
+    char touch[sizeof(c->touch_device)];
+    char flip[32];
+    char sleep_s[32];
+    int sec;
+
+    if (!c) {
+        return -1;
+    }
+    ini_value(c->touch_device, touch, sizeof(touch));
+    if (!touch[0]) {
+        snprintf(touch, sizeof(touch), "%s", "/dev/input/event1");
+    }
+    snprintf(flip, sizeof(flip), "%d", c->flip_touch ? 1 : 0);
+    sec = c->auto_sleep;
+    if (sec < 0) {
+        sec = 0;
+    }
+    if (sec > 86400) {
+        sec = 86400;
+    }
+    snprintf(sleep_s, sizeof(sleep_s), "%d", sec);
+    keys[0] = "touch_device";
+    vals[0] = touch;
+    keys[1] = "flip_touch";
+    vals[1] = flip;
+    keys[2] = "auto_sleep";
+    vals[2] = sleep_s;
+    return save_section_keys(path, "device", keys, vals, 3);
 }

@@ -30,6 +30,7 @@ typedef struct {
     /* [device] */
     char touch_device[64];
     int flip_touch;
+    int auto_sleep; /* seconds of inactivity before sleeping; 0 = off */
 
     /* [sync] — unused until P1.1 */
     int progress_debounce;
@@ -54,5 +55,9 @@ int lr_config_save_reader(const char *path, const lr_config *c);
 /* Rewrites url / username / password under [server], keeping every other
  * key, comment and section intact. */
 int lr_config_save_server(const char *path, const lr_config *c);
+
+/* Rewrites the touch / device / sleep keys under [device], keeping every
+ * other key, comment and section intact. */
+int lr_config_save_device(const char *path, const lr_config *c);
 
 #endif /* LR_CONFIG_H */

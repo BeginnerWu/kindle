@@ -30,6 +30,7 @@ add_executable(lightreader
     src/pinyin_data.c
     src/ime.c
     src/hw.c
+    src/power.c
     src/quickpanel.c
     src/login.c
     src/app.c

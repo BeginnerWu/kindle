@@ -20,6 +20,7 @@
 #include "image.h"
 #include "ime.h"
 #include "login.h"
+#include "power.h"
 #include "quickpanel.h"
 #include "reader.h"
 #include "screen.h"
@@ -3581,6 +3582,7 @@ int lr_app_run(lr_config *cfg)
         return rc;
     }
     install_signals();
+    lr_power_init(&a.scr, cfg);
 
     if (a.scr.no_cjk) {
         lr_screen_message(&a.scr, "No Chinese font",
@@ -3780,6 +3782,7 @@ done:
         lr_font_close(a.shelf_font);
         a.shelf_font = NULL;
     }
+    lr_power_shutdown();
     lr_screen_close(&a.scr);
     return rc;
 }

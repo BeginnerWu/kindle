@@ -2,6 +2,8 @@
 
 #include <time.h>
 
+#include "power.h"
+
 int lr_screen_open(lr_screen *s, lr_config *cfg)
 {
     memset(s, 0, sizeof(*s));
@@ -110,6 +112,7 @@ void lr_screen_message(lr_screen *s, const char *l1, const char *l2)
 void lr_screen_wait_touch(lr_screen *s, int timeout_ms)
 {
     struct timespec ts;
+    int left = timeout_ms;
 
     if (s->touch_open) {
         lr_touch_ev ev;
@@ -117,7 +120,13 @@ void lr_screen_wait_touch(lr_screen *s, int timeout_ms)
         lr_touch_wait(&s->touch, timeout_ms, &ev);
         return;
     }
-    ts.tv_sec = timeout_ms / 1000;
-    ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
-    nanosleep(&ts, NULL);
+    while (left > 0) {
+        int chunk = left > 250 ? 250 : left;
+
+        ts.tv_sec = chunk / 1000;
+        ts.tv_nsec = (long)(chunk % 1000) * 1000000L;
+        nanosleep(&ts, NULL);
+        lr_power_idle_tick();
+        left -= chunk;
+    }
 }
