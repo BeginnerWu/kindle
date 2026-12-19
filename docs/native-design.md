@@ -1,6 +1,6 @@
 # 轻阅读 Kindle 原生版 · 技术设计
 
-版本：v0.11.0（2026-12-19；离线缓存全本与手动删除；下载管理与离线缓存合并为「离线缓存」统一入口）
+版本：v0.11.1（2026-12-19；真机反馈修复：顶部快速设置/下滑、圆角底边、5% 步进整屏进度、离线管理页按需重绘、PDF `mmap` 按需读取）
 路线：**从零写原生阅读器（C/C++）**
 设备假设：**Kindle Paperwhite 3（KPW3，第 7 代，2015）**，固件 **5.16.2.1.1**
 服务端：**不能改**，只适配现有 HTTP API
@@ -432,6 +432,25 @@ v0.11.0（2026-12-19 离线缓存全本与删除，合并下载管理）：
 - 测试：新增 `tests/offline_test.c`（本机假服务端：2 章 + 2 图 + 外链跳过 + 封面/书签/笔记，
   验证 `LR_OFFLINE_OK`、文件与 `img_<hash>.bin` 命名、统一列表/状态、`offline.json`、PDF 格式识别
   `LR_OFFLINE_IS_PDF`、删除后 `progress.json` 保留且章节/图片消失）。
+
+v0.11.1（2026-12-19 真机反馈修复）：
+- 快速设置入口：`qp_filter()` 对 `SWIPE_DOWN` 改为按按压起点 `ev->y - ev->dy` 判断
+  （起始点落在顶部 140px 内即打开，不再要求结束点仍在 48px 内）；`shelf_screen`、
+  `library_screen`、`manage_tap` 与 `shelf_folders_screen` 的顶部标题栏/工具栏空白区域点按
+  调用 `lr_quickpanel_open()`（书库顶栏按钮与书架文件夹切换保持原行为；仅无书架文件夹时
+  点书架标题进入快速设置）。
+- 圆角：`quickpanel.c` 的 `fill_rrect()` 以半开区间 `[x,x+w)` 计算四角，圆心由
+  `x+w-1-r` / `y+h-1-r` 修正为 `x+w-r` / `y+h-r`，右侧与底边不再少 1 像素，底边中间与两侧圆角齐平。
+- 进度刷新：`dl_paint_progress()` 只显示「总大小 X」与按 5% 取整的百分比/进度条；
+  `dl_progress_cb()` / `off_progress_cb()` 仅在 5% 桶（或失败数/已知状态）变化时整屏刷新
+  （`lr_screen_present(scr, 1)`），不再按秒/字节局部刷新。
+- 离线缓存管理页：`app_offline_screen()` 在 500ms 无事件时只继续等待，不重绘不释放列表；
+  页码、确认删除态、notice 或缓存完成后才回到外层重画。
+- PDF 大文件：`lr_pdf_open_file()` 用 `open` + `fstat` + `mmap(PROT_READ, MAP_PRIVATE)` +
+  `madvise(MADV_RANDOM)` 建立文件映射（`owns_data = 2`，`lr_pdf_close()` 用 `munmap`），
+  只有读取到的对象页进入内存；`mmap` 失败时回退 `lr_read_file()`。`decode_image_obj()` 在
+  图像流/JPEG 解码失败时写 `lr_log`。`tests/pdf_test.c` 增加临时文件 + `lr_pdf_open_file()`
+  的渲染与缺失文件回归。
 
 HTTP 是自写的 socket 客户端（`src/net.c`），只支持 `http://`：Kindle 固件里没有可链接的
 TLS 库，`https://` 会在日志与屏幕上明确报错，等 P2 再考虑移植 mbedTLS。
@@ -939,9 +958,11 @@ v0.10.0 起按以下方式实现（原 MuPDF 方案未采用，原因见上文�
   （`app_offline_screen()`），PDF 条目同样可开始/续传与「删除 → 确认删除」。
 - 渲染：内置 `src/pdf.c`（`lr_pdf_open_file` → `lr_pdf_page_count` / `lr_pdf_page_info` →
   `lr_pdf_render_page`），按调用方给出的 `scale` 与 `(ox, oy)` 直接绘制到 8bpp 画布；文本/图片/
-  矢量全部转为灰度并在主题 `ink`–`paper` 之间映射（深色主题自然反相）。文件整份读入内存（50 MB
-  文件约 50 MB 峰值），渲染过程中临时位图/字形按页 malloc/free，解码后的内容流缓存在文档 arena
-  直到关闭；无需 Lua/JS/注释等交互层，AcroForm 只渲染外观（不处理表单填写）。
+  矢量全部转为灰度并在主题 `ink`–`paper` 之间映射（深色主题自然反相）。v0.11.1 起
+  `lr_pdf_open_file()` 使用只读 `mmap` + `MADV_RANDOM` 按需分页读取文件（`lr_pdf_open_mem()`
+  仍复制一份内存数据供测试/内存调用），100 MB+ 扫描 PDF 不再需要整份堆缓冲；渲染过程中临时
+  位图/字形按页 malloc/free，解码后的内容流缓存在文档 arena 直到关闭；无需 Lua/JS/注释等
+  交互层，AcroForm 只渲染外观（不处理表单填写）。
 - 缩放 / 裁边：适合页面（整页居中）、适合宽度（按屏宽放大，上下滑拖动）；裁边先渲染一次求内容
   包围盒再按包围盒二次渲染；PDF 菜单内切换，另支持跳页（屏内键盘输入页码或页码数字）。
 - 进度：`chapter_index = 0`，`chapter_percent = progress_percent` 为页百分比（一位小数，
@@ -1182,6 +1203,7 @@ result: ok
 
 - [x] PDF 下载/续传、内置轻量渲染、缩放/裁边（v0.10.0，待真机验收）
 - [x] 离线缓存全本（文字/EPUB/TXT 章节+插图+封面/书签/笔记）与手动删除，合并 PDF 下载管理（v0.11.0，待真机验收）
+- [x] 真机反馈修复：顶部快速设置/下滑、面板圆角底边、5% 步进整屏进度与离线管理页按需重绘、PDF `mmap` 按需读取（v0.11.1，待真机验收）
 - [ ] 阅读统计（本地）
 - [~] 服务端笔记同步（在线 CRUD 已有；离线只读，待做离线 outbox）
 - [ ] 可选：开机直达、KPM 打包

@@ -28,6 +28,9 @@
 #endif
 
 #define QP_TOP_ZONE 48
+/* A pull-down may start anywhere in the app header band, not only inside the
+ * 48 px top strip: the gesture is recognised by where the finger went down. */
+#define QP_SWIPE_ZONE 140
 #define MAIN_PH 928
 #define SETTINGS_PH 900
 
@@ -120,9 +123,9 @@ static void fill_rrect(lr_canvas *c, int x, int y, int w, int h, int r,
     lr_canvas_fill_rect(c, x + r, y, w - 2 * r, h, v);
     lr_canvas_fill_rect(c, x, y + r, w, h - 2 * r, v);
     lr_canvas_fill_circle(c, x + r, y + r, r, v);
-    lr_canvas_fill_circle(c, x + w - 1 - r, y + r, r, v);
-    lr_canvas_fill_circle(c, x + r, y + h - 1 - r, r, v);
-    lr_canvas_fill_circle(c, x + w - 1 - r, y + h - 1 - r, r, v);
+    lr_canvas_fill_circle(c, x + w - r, y + r, r, v);
+    lr_canvas_fill_circle(c, x + r, y + h - r, r, v);
+    lr_canvas_fill_circle(c, x + w - r, y + h - r, r, v);
 }
 
 static void outline_rrect(lr_canvas *c, int x, int y, int w, int h, int r,
@@ -1745,12 +1748,17 @@ static void qp_begin(void)
 
 static int qp_filter(void *ctx, lr_touch_ev *ev)
 {
+    int start_y;
+
     (void)ctx;
     if (g.busy || !g.scr || g.in_panel) {
         return 0;
     }
-    if ((ev->kind == LR_GESTURE_TAP || ev->kind == LR_GESTURE_SWIPE_DOWN) &&
-        ev->y >= 0 && ev->y < QP_TOP_ZONE) {
+    start_y = ev->y - ev->dy;
+    if ((ev->kind == LR_GESTURE_TAP && ev->y >= 0 &&
+         ev->y < QP_TOP_ZONE) ||
+        (ev->kind == LR_GESTURE_SWIPE_DOWN && start_y >= 0 &&
+         start_y < QP_SWIPE_ZONE)) {
         qp_begin();
         qp_run();
         return 1;

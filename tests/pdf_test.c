@@ -245,6 +245,38 @@ int main(int argc, char **argv)
         }
     }
 
+    /* ---- file-backed open (mmap path) -------------------------------- */
+    lr_buf_init(&b);
+    build_pdf(&b, 0);
+    {
+        const char *tmp = "pdf_test_tmp_file.pdf";
+        FILE *f = fopen(tmp, "wb");
+
+        expect(f != NULL, "create temp PDF");
+        if (f) {
+            size_t wrote = fwrite(b.p, 1, b.len, f);
+
+            fclose(f);
+            expect(wrote == b.len, "write temp PDF");
+            p = lr_pdf_open_file(tmp, err, sizeof(err));
+            expect(p != NULL, "open file-backed PDF");
+            if (p) {
+                memset(img, 0x55, sizeof(img));
+                lr_canvas_init(&cv, img, 200, 100);
+                expect(lr_pdf_render_page(p, 0, &cv, 255, 0, 1.0f, 0.0f,
+                                          0.0f) == 0,
+                       "render file-backed page");
+                expect(px(img, 200, 50, 30) < 30,
+                       "file-backed rect is dark");
+                lr_pdf_close(p);
+            }
+            remove(tmp);
+        }
+        p = lr_pdf_open_file("pdf_test_missing_file.pdf", err, sizeof(err));
+        expect(p == NULL, "missing PDF file is rejected");
+    }
+    lr_buf_free(&b);
+
     if (failures) {
         fprintf(stderr, "pdf_test: %d failure(s)\n", failures);
         return 1;

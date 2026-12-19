@@ -11,6 +11,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "stb_image.h"
 #include "stb_truetype.h"
@@ -81,7 +85,7 @@ typedef struct {
 struct lr_pdf {
     unsigned char *data;
     size_t len;
-    int owns_data;
+    int owns_data; /* 0 borrowed, 1 malloc'd, 2 file mapping */
     pdf_blk *blocks;
 
     xref_ent *xref;
@@ -2315,7 +2319,9 @@ void lr_pdf_close(lr_pdf *p)
     free(p->cache_failed);
     free(p->pages);
     free(p->fallback_data);
-    if (p->owns_data) {
+    if (p->owns_data == 2) {
+        munmap((void *)p->data, p->len);
+    } else if (p->owns_data == 1) {
         free(p->data);
     }
     free(p);
@@ -2338,7 +2344,9 @@ static lr_pdf *pdf_open_common(unsigned char *data, size_t len, int owns,
         if (err) {
             snprintf(err, cap, "不是有效的 PDF 文件");
         }
-        if (owns) {
+        if (owns == 2) {
+            munmap((void *)data, len);
+        } else if (owns == 1) {
             free(data);
         }
         return NULL;
@@ -2450,9 +2458,34 @@ lr_pdf *lr_pdf_open_file(const char *path, char *err, size_t cap)
 {
     char *data;
     size_t len = 0;
+    int fd;
 
     if (err && cap) {
         err[0] = '\0';
+    }
+    /* Map the file instead of reading it into a heap buffer. Scanned PDFs are
+     * routinely over 100 MB while only the xref and the current page are
+     * touched; a private read-only mapping lets the kernel reclaim the pages
+     * and avoids doubling the footprint on a 512 MB device. */
+    fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+        struct stat st;
+        int have_size = fstat(fd, &st) == 0 && st.st_size > 0;
+
+        if (have_size) {
+            size_t mlen = (size_t)st.st_size;
+            void *map = mmap(NULL, mlen, PROT_READ, MAP_PRIVATE, fd, 0);
+
+            if (map != MAP_FAILED) {
+                close(fd);
+#ifdef MADV_RANDOM
+                (void)madvise(map, mlen, MADV_RANDOM);
+#endif
+                return pdf_open_common((unsigned char *)map, mlen, 2,
+                                       err, cap);
+            }
+        }
+        close(fd);
     }
     data = lr_read_file(path, &len);
     if (!data || len == 0) {
@@ -3841,6 +3874,7 @@ static int decode_image_obj(rctx *r, pdf_obj *stm, dec_image *out)
         return -1;
     }
     if (stream_decode(r->p, stm, &data, &len, &is_dct) != 0) {
+        lr_log("pdf: image stream decode failed");
         return -1;
     }
     w = (int)obj_num(r->p, dict_get(stm, "Width"), 0);
@@ -3876,6 +3910,8 @@ static int decode_image_obj(rctx *r, pdf_obj *stm, dec_image *out)
                                                   1);
 
         if (!px || iw <= 0 || ih <= 0) {
+            lr_log("pdf: JPEG decode failed (%dx%d): %s", w, h,
+                   stbi_failure_reason() ? stbi_failure_reason() : "unknown");
             free(px);
             return -1;
         }

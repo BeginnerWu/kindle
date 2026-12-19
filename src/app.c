@@ -1200,11 +1200,13 @@ static int shelf_screen(app *a)
                 } else if (act == 2) {
                     manage_screen(a);
                 } else if (a->nfolders > 0) {
-                    /* Header: cycle all → folder 1 → folder 2 → all. On a
-                     * server without shelf folders this quietly does nothing. */
+                    /* Header: cycle all → folder 1 → folder 2 → all. */
                     a->folder_sel = next_folder(a, a->folder_sel);
                     page = 0;
                 } else {
+                    /* Tapping the header band opens quick settings, just like
+                     * the reading page. */
+                    lr_quickpanel_open();
                     break;
                 }
                 if (g_quit) {
@@ -1676,6 +1678,8 @@ static void manage_tap(app *a, const lr_touch_ev *ev, int page, int rows,
             a->cover_wall = !a->cover_wall;
             return;
         }
+        lr_quickpanel_open();
+        return;
     }
     if (ev->y >= top && ev->y < ftop) {
         int row = (ev->y - top) / row_h;
@@ -1982,6 +1986,8 @@ static int shelf_folders_screen(app *a)
                 } else {
                     app_flash(a, "已新建文件夹", NULL);
                 }
+            } else {
+                lr_quickpanel_open();
             }
             continue;
         }
@@ -3024,6 +3030,8 @@ static int library_screen(app *a)
                     if (lib_load(a, 1) != 0) {
                         app_flash(a, "书库读取失败", a->err);
                     }
+                } else if (hit < 0) {
+                    lr_quickpanel_open();
                 }
                 continue;
             }
@@ -3094,6 +3102,8 @@ static int library_screen(app *a)
                     if (lib_load(a, 1) != 0) {
                         app_flash(a, "书库读取失败", a->err);
                     }
+                } else {
+                    lr_quickpanel_open();
                 }
                 continue;
             }
@@ -3320,8 +3330,8 @@ static void dl_paint_progress(app *a, const lr_dl_item *it, int full)
     int by = h * 44 / 100;
     int bh = 34;
     int pct = dl_percent(it);
+    int shown = pct >= 0 ? (pct / 5) * 5 : -1;
     char line[160];
-    char s1[48];
     char s2[48];
 
     lr_canvas_set_ink(c, th->paper);
@@ -3333,23 +3343,22 @@ static void dl_paint_progress(app *a, const lr_dl_item *it, int full)
     lr_canvas_set_ink(c, th->muted);
     lr_canvas_fill_rect(c, bx, by, bw, bh, th->muted);
     lr_canvas_fill_rect(c, bx + 3, by + 3, bw - 6, bh - 6, th->paper);
-    if (pct >= 0 && pct > 0) {
-        lr_canvas_fill_rect(c, bx + 3, by + 3, (bw - 6) * pct / 100, bh - 6,
+    if (shown > 0) {
+        lr_canvas_fill_rect(c, bx + 3, by + 3, (bw - 6) * shown / 100, bh - 6,
                             th->ink);
     }
-    if (pct >= 0) {
-        snprintf(line, sizeof(line), "%d%%", pct);
+    if (shown >= 0) {
+        snprintf(line, sizeof(line), "%d%%", shown);
     } else {
         snprintf(line, sizeof(line), "%s", "下载中");
     }
     lr_canvas_set_ink(c, th->ink);
     lr_draw_fit_center(c, f, w / 2, by - 24, w - 160, line);
-    dl_fmt_size(it->got, s1, sizeof(s1));
     if (it->total > 0) {
         dl_fmt_size(it->total, s2, sizeof(s2));
-        snprintf(line, sizeof(line), "%s / %s", s1, s2);
+        snprintf(line, sizeof(line), "总大小 %s", s2);
     } else {
-        snprintf(line, sizeof(line), "已下载 %s", s1);
+        snprintf(line, sizeof(line), "%s", "总大小 获取中");
     }
     lr_canvas_set_ink(c, th->muted);
     lr_draw_fit_center(c, f, w / 2, by + bh + 56, w - 120, line);
@@ -3361,15 +3370,16 @@ static void dl_paint_progress(app *a, const lr_dl_item *it, int full)
 typedef struct {
     app *a;
     lr_dl_item item;
-    time_t last;
-    int last_pct;
+    int last_step;
+    int last_known;
 } dl_ui_ctx;
 
 static int dl_progress_cb(void *vctx, const lr_dl_item *item)
 {
     dl_ui_ctx *u = vctx;
     int pct;
-    time_t now;
+    int step;
+    int known;
 
     if (item) {
         u->item.got = item->got;
@@ -3378,11 +3388,22 @@ static int dl_progress_cb(void *vctx, const lr_dl_item *item)
         }
     }
     pct = dl_percent(&u->item);
-    now = time(NULL);
-    if (u->last == 0 || now != u->last || pct != u->last_pct) {
-        dl_paint_progress(u->a, &u->item, 0);
-        u->last = now;
-        u->last_pct = pct;
+    if (pct < 0) {
+        known = 0;
+        step = 0;
+    } else {
+        known = 1;
+        step = pct / 5;
+        if (step > 20) {
+            step = 20;
+        }
+    }
+    /* E-ink progress advances in 5% steps with a full refresh: repainting
+     * partial regions on every byte or second leaves ghost trails. */
+    if (step != u->last_step || known != u->last_known) {
+        dl_paint_progress(u->a, &u->item, 1);
+        u->last_step = step;
+        u->last_known = known;
     }
     return app_stopped() ? 1 : 0;
 }
@@ -3410,7 +3431,8 @@ static int app_download_one_ui(app *a, int book_id)
     memset(&u, 0, sizeof(u));
     u.a = a;
     u.item = it;
-    u.last_pct = -1;
+    u.last_step = -1;
+    u.last_known = -1;
     dl_paint_progress(a, &it, 1);
     for (;;) {
         err[0] = '\0';
@@ -3457,8 +3479,8 @@ static int is_pdf_format(const char *fmt)
 typedef struct {
     app *a;
     lr_offline_progress pr;
-    time_t last;
-    int last_ch;
+    int last_step;
+    int last_known;
     int last_failed;
     int started;
 } off_ui_ctx;
@@ -3486,6 +3508,7 @@ static void off_paint_progress(app *a, const lr_offline_progress *p, int full)
         if (pct > 100) {
             pct = 100;
         }
+        pct = (pct / 5) * 5;
     }
     lr_canvas_set_ink(c, th->paper);
     lr_canvas_clear(c, th->paper);
@@ -3520,19 +3543,31 @@ static void off_paint_progress(app *a, const lr_offline_progress *p, int full)
 static int off_progress_cb(void *vctx, const lr_offline_progress *p)
 {
     off_ui_ctx *u = vctx;
-    time_t now;
+    int pct = 0;
+    int step = 0;
+    int known = 0;
 
     lr_power_activity();
     lr_power_idle_tick();
     u->pr = *p;
-    now = time(NULL);
-    /* Redraw on chapter changes, new image failures or once per second. */
-    if (!u->started || now != u->last || p->chapters_done != u->last_ch ||
+    if (p->chapters_total > 0) {
+        pct = p->chapters_done * 100 / p->chapters_total;
+        if (pct < 0) {
+            pct = 0;
+        }
+        if (pct > 100) {
+            pct = 100;
+        }
+        known = 1;
+        step = pct / 5;
+    }
+    /* Same 5% full-refresh cadence as the PDF download page. */
+    if (!u->started || step != u->last_step || known != u->last_known ||
         p->images_failed != u->last_failed) {
-        off_paint_progress(u->a, p, 0);
+        off_paint_progress(u->a, p, 1);
         u->started = 1;
-        u->last = now;
-        u->last_ch = p->chapters_done;
+        u->last_step = step;
+        u->last_known = known;
         u->last_failed = p->images_failed;
     }
     return app_stopped() ? 1 : 0;
@@ -3607,9 +3642,9 @@ static int app_cache_book_run(app *a, int book_id, const char *title,
     off_paint_progress(a, &u.pr, 1);
     for (;;) {
         err[0] = '\0';
-        u.last_ch = -1;
+        u.last_step = -1;
+        u.last_known = -1;
         u.last_failed = 0;
-        u.last = 0;
         u.started = 0;
         rc = lr_offline_cache_book(&a->net, book_id, title, author, cover,
                                    off_progress_cb, &u, app_stopped, err,
@@ -3864,15 +3899,17 @@ static int app_offline_screen(app *a)
 
     for (;;) {
         lr_offline_item *items = NULL;
-        int n = lr_offline_list(a->books, a->nbooks, &items);
+        int n;
         int rows_per = (a->scr.fb.h - 190) / OFF_ROW_H;
         int maxpage;
-        lr_touch_ev ev;
-        int got;
 
+        if (g_quit || app_stopped()) {
+            return 0;
+        }
         if (rows_per < 1) {
             rows_per = 1;
         }
+        n = lr_offline_list(a->books, a->nbooks, &items);
         maxpage = n > 0 ? (n - 1) / rows_per : 0;
         if (page > maxpage) {
             page = maxpage;
@@ -3881,120 +3918,148 @@ static int app_offline_screen(app *a)
             page = 0;
         }
         off_paint_manager(a, items, n, page, rows_per, confirm_id, notice);
-        if (app_stopped()) {
-            free(items);
-            return 0;
-        }
-        got = lr_touch_wait(&a->scr.touch, 500, &ev);
-        if (got < 0) {
-            free(items);
-            break;
-        }
-        if (!got) {
-            free(items);
-            continue;
-        }
-        if (ev.kind == LR_GESTURE_LONG) {
-            free(items);
-            break;
-        }
-        if (ev.kind == LR_GESTURE_SWIPE_LEFT) {
-            if (page < maxpage) {
-                page++;
-            }
-            confirm_id = -1;
-            notice[0] = '\0';
-        } else if (ev.kind == LR_GESTURE_SWIPE_RIGHT) {
-            if (page > 0) {
-                page--;
-            }
-            confirm_id = -1;
-            notice[0] = '\0';
-        } else if (ev.kind == LR_GESTURE_TAP) {
-            int idx = -1;
-            int row = -1;
-            int start = 0;
 
-            if (ev.y < 100 && ev.x < 220) {
+        /* Wait inside this loop until something actually changes. A 500 ms
+         * timeout must not repaint the manager page: full-screen e-ink
+         * refreshes every half second looked like a flickering screen. */
+        for (;;) {
+            lr_touch_ev ev;
+            int got;
+            int changed = 0;
+
+            if (g_quit || app_stopped()) {
                 free(items);
-                break;
+                return 0;
             }
-            if (ev.y >= 124) {
-                row = (ev.y - 124) / OFF_ROW_H;
-                if (row >= 0 && row < rows_per) {
-                    idx = page * rows_per + row;
-                    if (idx >= n) {
-                        idx = -1;
-                    }
-                }
+            got = lr_touch_wait(&a->scr.touch, 500, &ev);
+            if (got < 0) {
+                free(items);
+                return 0;
             }
-            if (idx >= 0) {
-                lr_offline_item *it = &items[idx];
-                int ry = 124 + row * OFF_ROW_H;
-                int bx = a->scr.fb.w - 32 - 200;
-                int by = ry + 37;
-
-                if (ev.x >= bx && ev.x < bx + 200 && ev.y >= by &&
-                    ev.y < by + 60) {
-                    if (it->has_cache) {
-                        if (confirm_id == it->book_id) {
-                            lr_cache_book_remove_content(it->book_id);
-                            confirm_id = -1;
-                            snprintf(notice, sizeof(notice), "%s", "已删除缓存");
-                        } else {
-                            confirm_id = it->book_id;
-                            notice[0] = '\0';
-                        }
-                    } else {
-                        start = 1;
-                    }
-                } else if (ev.y >= ry && ev.y < ry + OFF_ROW_H - 16) {
-                    start = 1;
-                } else {
-                    confirm_id = -1;
+            if (!got) {
+                continue;
+            }
+            if (ev.kind == LR_GESTURE_LONG) {
+                free(items);
+                return 0;
+            }
+            if (ev.kind == LR_GESTURE_SWIPE_LEFT) {
+                if (page < maxpage) {
+                    page++;
+                    changed = 1;
                 }
-                if (start) {
-                    int id = it->book_id;
-                    int fmt = it->format;
-
+                if (confirm_id != -1 || notice[0]) {
                     confirm_id = -1;
                     notice[0] = '\0';
-                    if (it->state == LR_OFF_CACHE_COMPLETE ||
-                        it->state == LR_OFF_CACHE_PDF_DONE) {
-                        snprintf(notice, sizeof(notice), "%s",
-                                 "已缓存全本，可在书架打开");
-                    } else {
-                        char title[LR_BOOK_TITLE];
-                        char author[LR_BOOK_AUTHOR];
-                        char cover[256];
-                        char msg[240];
-                        int brc;
+                    changed = 1;
+                }
+            } else if (ev.kind == LR_GESTURE_SWIPE_RIGHT) {
+                if (page > 0) {
+                    page--;
+                    changed = 1;
+                }
+                if (confirm_id != -1 || notice[0]) {
+                    confirm_id = -1;
+                    notice[0] = '\0';
+                    changed = 1;
+                }
+            } else if (ev.kind == LR_GESTURE_TAP) {
+                int idx = -1;
+                int row = -1;
+                int start = 0;
 
-                        snprintf(title, sizeof(title), "%s", it->title);
-                        snprintf(author, sizeof(author), "%s", it->author);
-                        snprintf(cover, sizeof(cover), "%s", it->cover);
-                        free(items);
-                        items = NULL;
-                        msg[0] = '\0';
-                        brc = app_cache_book_run(a, id, title, author, cover,
-                                                 fmt, msg, sizeof(msg));
-                        if (msg[0]) {
-                            snprintf(notice, sizeof(notice), "%s", msg);
-                        } else if (brc == 0) {
-                            snprintf(notice, sizeof(notice), "%s", "缓存完成");
-                        }
-                        if (app_stopped()) {
-                            return 0;
+                if (ev.y < 100 && ev.x < 220) {
+                    free(items);
+                    return 0;
+                }
+                if (ev.y >= 124) {
+                    row = (ev.y - 124) / OFF_ROW_H;
+                    if (row >= 0 && row < rows_per) {
+                        idx = page * rows_per + row;
+                        if (idx >= n) {
+                            idx = -1;
                         }
                     }
                 }
-            } else {
-                confirm_id = -1;
+                if (idx >= 0) {
+                    lr_offline_item *it = &items[idx];
+                    int ry = 124 + row * OFF_ROW_H;
+                    int bx = a->scr.fb.w - 32 - 200;
+                    int by = ry + 37;
+
+                    if (ev.x >= bx && ev.x < bx + 200 && ev.y >= by &&
+                        ev.y < by + 60) {
+                        if (it->has_cache) {
+                            if (confirm_id == it->book_id) {
+                                lr_cache_book_remove_content(it->book_id);
+                                confirm_id = -1;
+                                snprintf(notice, sizeof(notice), "%s",
+                                         "已删除缓存");
+                            } else {
+                                confirm_id = it->book_id;
+                                notice[0] = '\0';
+                            }
+                            changed = 1;
+                        } else {
+                            start = 1;
+                        }
+                    } else if (ev.y >= ry &&
+                               ev.y < ry + OFF_ROW_H - 16) {
+                        start = 1;
+                    } else if (confirm_id != -1) {
+                        confirm_id = -1;
+                        changed = 1;
+                    }
+                    if (start) {
+                        int id = it->book_id;
+                        int fmt = it->format;
+
+                        confirm_id = -1;
+                        notice[0] = '\0';
+                        if (it->state == LR_OFF_CACHE_COMPLETE ||
+                            it->state == LR_OFF_CACHE_PDF_DONE) {
+                            snprintf(notice, sizeof(notice), "%s",
+                                     "已缓存全本，可在书架打开");
+                        } else {
+                            char title[LR_BOOK_TITLE];
+                            char author[LR_BOOK_AUTHOR];
+                            char cover[256];
+                            char msg[240];
+                            int brc;
+
+                            snprintf(title, sizeof(title), "%s", it->title);
+                            snprintf(author, sizeof(author), "%s",
+                                     it->author);
+                            snprintf(cover, sizeof(cover), "%s", it->cover);
+                            free(items);
+                            items = NULL;
+                            msg[0] = '\0';
+                            brc = app_cache_book_run(a, id, title, author,
+                                                     cover, fmt, msg,
+                                                     sizeof(msg));
+                            if (msg[0]) {
+                                snprintf(notice, sizeof(notice), "%s", msg);
+                            } else if (brc == 0) {
+                                snprintf(notice, sizeof(notice), "%s",
+                                         "缓存完成");
+                            }
+                            if (app_stopped()) {
+                                return 0;
+                            }
+                        }
+                        changed = 1;
+                    }
+                } else if (confirm_id != -1) {
+                    confirm_id = -1;
+                    changed = 1;
+                }
+            }
+            if (changed) {
+                break;
             }
         }
         free(items);
     }
-    return 0;
 }
 
 static int app_qp_offline(void *ctx)
