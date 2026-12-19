@@ -1,24 +1,88 @@
-lightreader 0.9.0 - sleep/wake (auto, manual, magnetic cover), login page, quick settings (KUAL)
+lightreader 0.10.0 - PDF reader + download manager, sleep/wake, quick settings (KUAL)
 =====================================================================================================================
 
 Target: Kindle Paperwhite 3 (KPW3, 7th gen), armel, firmware 5.16.2.1.1
 Requires: jailbreak + KUAL. Nothing here touches the system partition.
 
-0.9.0 reads from the LightReading server (login screen, shelf, SSE table of
+0.10.0 reads from the LightReading server (login screen, shelf, SSE table of
 contents, chapter HTML, progress sync, bookmarks, covers and illustrations,
-personal and public library, shelf folders, notes/highlights, quick settings
-with flight mode/Wi-Fi/brightness/sync/sleep, saved auto-login and account
-switching) and caches the shelf, TOC, chapters, progress, bookmarks, notes and
-image bytes under /mnt/us/lightreader/cache/ so already-fetched books can be
-read with no network. 0.9.0 added auto sleep, manual sleep, magnetic-cover
-sleep and wake-up; 0.8.3 added the login page and account switching; 0.8.2
-added the global quick settings panel; 0.8.1 removed all footers and made
-Close return to the shelf; 0.8.0 added the progress header and the typography
-redesign; 0.7.0 completed P2 (keyboard, library, shelf management, notes);
-0.6.1 fixed page-turn refreshes; 0.6.0 added covers, illustrations, the reader
-status bar and shelf folders; 0.5.0 added the reading menu, themes, typography
-and bookmarks; 0.4.1 fixed progress units/throttle; 0.3.0 connected the
-network path; 0.2.0 was the local text kernel.
+PDF originals with resumable downloads, personal and public library, shelf
+folders, notes/highlights, quick settings with flight mode/Wi-Fi/brightness/
+sync/sleep, saved auto-login and account switching) and caches the shelf, TOC,
+chapters, progress, bookmarks, notes, image bytes and downloaded PDFs under
+/mnt/us/lightreader/cache/ so already-fetched books can be read with no
+network. 0.10.0 added a built-in PDF reader and the download manager; 0.9.0
+added auto sleep, manual sleep, magnetic-cover sleep and wake-up; 0.8.3 added
+the login page and account switching; 0.8.2 added the global quick settings
+panel; 0.8.1 removed all footers and made Close return to the shelf; 0.8.0
+added the progress header and the typography redesign; 0.7.0 completed P2
+(keyboard, library, shelf management, notes); 0.6.1 fixed page-turn refreshes;
+0.6.0 added covers, illustrations, the reader status bar and shelf folders;
+0.5.0 added the reading menu, themes, typography and bookmarks; 0.4.1 fixed
+progress units/throttle; 0.3.0 connected the network path; 0.2.0 was the local
+text kernel.
+
+New in 0.10.0:
+- Built-in PDF engine (src/pdf.c / pdf.h), no third-party PDF library (MuPDF
+  is NOT linked; the binary still depends only on libc + libm). It parses
+  classic xref tables, PDF 1.5 xref streams, object streams, /Prev chains and
+  hybrid /XRefStm entries, with a brute-force "N G obj" scan and catalog
+  enumeration as recovery for damaged cross-reference tables. Filters:
+  FlateDecode (with PNG predictors 10-15 and TIFF predictor 2), LZWDecode,
+  ASCIIHexDecode, ASCII85Decode, RunLengthDecode, DCTDecode (JPEG handed to
+  stb_image). Encrypted PDFs are rejected with "PDF 已加密，暂不支持".
+- Rendering: 8bpp grayscale pages mapped between the theme ink and paper
+  colours (dark theme inverts the page); vector paths (m/l/c/v/y/re/h and
+  fill/stroke operators, approximate bounding-box clipping); text with
+  embedded TrueType (simple fonts and Type0/CIDFontType2 Identity-H) through
+  stb_truetype, and Type1/CFF fonts or missing faces mapped through ToUnicode /
+  WinAnsi / Differences onto the reader font as fallback; images (DCT/JPEG,
+  raw 1/2/4/8 bpc Gray/RGB/CMYK/Indexed samples, ImageMask, SMask alpha,
+  Decode inversion, inline BI...ID...EI images); Form XObjects and ExtGState
+  alpha. Not supported: JPX/JPEG2000, CCITT/JBIG2 scans, Type3 fonts,
+  Patterns/Shadings, vertical Type0 writing; complex clipping paths are
+  approximated by their bounding box.
+- Streaming download (lr_http_download in src/net.c + src/download.c): reads
+  /api/books/{id}/pdf_stream straight to cache/books/<id>/book.pdf.part with
+  no in-memory body copy, sends Range: bytes=<part size>- when resuming,
+  appends on HTTP 206 and restarts on HTTP 200 (server ignored Range), parses
+  Content-Range for the total size, decodes chunked transfer incrementally,
+  and reports got/total to a callback that can cancel (keeping the bytes).
+  Completed files are renamed to cache/books/<id>/book.pdf; pdf.json stores
+  title/author/total/state/error. Downloads count as activity for auto-sleep
+  but the power button and cover still reach the sleep manager; a 401 logs in
+  again and retries once.
+- Opening a format=pdf book in the shelf (or library) downloads it first when
+  needed (progress page with percentage and MB), then opens the PDF viewer
+  (src/pdfview.c):
+  * tap the left/right 2/5 of the screen or swipe left/right to turn pages;
+  * tap the centre to open the PDF menu: 缩放 (适合页面 / 适合宽度), 裁边
+    (auto-crop white margins: render fit page, find the content bounding box,
+    render again into it), 跳页 (type a page number on the in-screen keyboard),
+    关闭; tap outside or long press closes the menu;
+  * fit-width pages taller than the screen pan with up/down swipes;
+  * the top 72 px header shows the title and "page / total · mode" and opens
+    quick settings; every page does a full refresh;
+  * progress is saved locally as pending and pushed as chapter_index=0,
+    chapter_percent/progress_percent = page percentage (one decimal,
+    page/(n-1)*100) with chapter_title "第 X / N 页"; forced on exit; offline
+    books open straight from the cached PDF.
+- Download manager: quick settings -> 设置 -> 下载管理 (the row also shows the
+  total size of completed downloads). Full-screen list with 返回, per-row
+  title and state (已完成 · X MB / 已暂停 42% · a / b / 等待下载 / 失败：原因),
+  tap a row to start/resume (returns to the list when finished), tap 删除 once
+  to change it to 确认删除 and again to remove the record plus book.pdf,
+  book.pdf.part and pdf.json; swipe left/right to page; long press or 返回
+  goes back to settings. Offline taps say "离线，无法下载".
+- Log lines: `app: open pdf book <id> "title"`, `dl: queued book ...`,
+  `net: download <got>B/<total>B /api/books/<id>/pdf_stream`,
+  `dl: book <id> complete <n> bytes`, `dl: book <id> failed ...`,
+  `pdf: opened <n> page(s), <bytes> bytes`, `pdfview: open book=... path=...`,
+  `pdfview: progress saved page=<p>/<n> (xx.x%)`, `pdfview: close ...`.
+- Tests added on the host: tests/pdf_test.c (shapes, image, Flate content
+  stream, rotation, xref-less scan fallback, fallback text with the bundled
+  font) and Range download/resume/ignored-Range/404 cases in
+  tests/http_test.c.
 
 New in 0.9.0:
 - Sleep manager (src/power.c/h): any touch input resets the idle timer. The
@@ -453,6 +517,14 @@ KUAL -> 轻阅读 -> "打开书架 / 阅读器"
   comes back fully refreshed and the wake press/gesture is swallowed so it
   does not tap a button or immediately sleep again. Tapping the screen also
   wakes when the suspend request did not really power down the device.
+  PDF books (0.10.0): opening a format=pdf book downloads it first when needed
+  (progress page, resumable), then shows the page. Left/right 2/5 of the
+  screen or horizontal swipes turn pages; the centre opens the PDF menu
+  (缩放 适合页面/适合宽度, 裁边, 跳页, 关闭); up/down swipes pan tall fit-width
+  pages; the top 72 px header opens quick settings. Downloaded PDFs stay in
+  cache/books/<id>/book.pdf and open offline. Quick settings -> 设置 -> 下载管理
+  lists downloads: tap to start/resume, tap 删除 twice to delete, swipe to
+  page, 返回 to go back.
   In Settings -> 用户管理 -> 切换账号 the login page opens again (titled
   "切换账号", with a "返回" button); cancel keeps the current account and a
   successful login saves the new one and reloads the shelf.

@@ -56,4 +56,20 @@ int lr_http_do(lr_net *n, const char *method, const char *path,
                const char *body, const char *ctype,
                lr_http *out, char *err, size_t errcap);
 
+/* Progress callback for lr_http_download(). `got` is the number of bytes now
+ * on disk for this file (resume offset included); `total` is the full size
+ * when known, or -1. Return non-zero to cancel the transfer (the bytes
+ * received so far stay on disk so the next call can resume). */
+typedef int (*lr_http_progress_fn)(void *ctx, long got, long total);
+
+/* Streams `path` to dest_path without holding the body in memory. With
+ * resume_from > 0 a Range request is sent: a 206 answer appends at
+ * resume_from, while a 200 answer (server ignored Range) truncates and starts
+ * over. *written receives the final size on disk, *total the expected full
+ * size (or -1). Returns 0 on a complete transfer, 1 when cancelled by cb, -1
+ * on error (err filled). Non-2xx answers are errors. */
+int lr_http_download(lr_net *n, const char *path, long resume_from,
+                     const char *dest_path, long *written, long *total,
+                     lr_http_progress_fn cb, void *ctx, char *err, size_t cap);
+
 #endif /* LR_NET_H */

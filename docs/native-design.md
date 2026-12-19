@@ -1,6 +1,6 @@
 # 轻阅读 Kindle 原生版 · 技术设计
 
-版本：v0.9.0（2026-12-19；休眠与唤醒：自动/手动/磁吸保护套休眠、电源键/开盖/触摸唤醒）
+版本：v0.10.0（2026-12-19；PDF 内置轻量引擎与下载管理：Range 续传、下载队列、翻页/缩放/裁边/跳页）
 路线：**从零写原生阅读器（C/C++）**
 设备假设：**Kindle Paperwhite 3（KPW3，第 7 代，2015）**，固件 **5.16.2.1.1**
 服务端：**不能改**，只适配现有 HTTP API
@@ -30,6 +30,13 @@ v0.9.0（2026-12-19）补齐休眠与唤醒（`src/power.c`、`src/hw.c`）：�
 合上（霍尔传感器相对启动基线变化并去抖）自动休眠；休眠时备份当前画布、画休眠页并整屏刷新，临时清
 `preventScreenSaver` 后经 `powerd` 挂起；电源键 / 打开保护套 /（未真正挂起时）触摸唤醒后恢复原画布、
 整屏刷新并丢弃唤醒那一下电源键/触摸事件。
+
+v0.10.0（2026-12-19）实现 P3 的 PDF 与下载管理（`src/pdf.c`、`src/pdfview.c`、`src/download.c`、
+`lr_http_download()`）：**不链接 MuPDF**，由内置轻量 PDF 引擎把 `/pdf_stream` 原文件解析并渲染成
+8bpp 灰度页（经典 xref / xref 流 / 对象流、Flate/LZW/ASCIIHex/ASCII85/RunLength、页面旋转、矢量
+路径、DCT/原始图片、内嵌 TrueType/CID 字体与兜底字体、Form XObject、ExtGState 透明度）；下载支持
+`Range` 断点续传与 `.part`/`pdf.json` 记录，打开 `format=pdf` 的书自动下载并进入 PDF 阅读；快速设置
+→ 设置新增「下载管理」（开始/续传、两次点按删除、显示已完成大小）。
 
 v0.4.1 修正了两处进度同步问题：
 - `chapter_percent` 与 App 一样是 **0..100 的百分数**（一位小数，
@@ -323,6 +330,51 @@ v0.9.0（2026-12-19 休眠与唤醒）：
 - `src/touch.c` / `src/touch.h` 新增 `lr_touch_drain()`；`src/app.c`、`src/reader.c` 接入初始化和
   退出清理；`src/lr.h` 版本升到 `0.9.0`。
 
+v0.10.0（2026-12-19 PDF 与下载管理）：
+- `src/pdf.c` / `src/pdf.h`：自研轻量 PDF 引擎（无第三方库）。解析经典 xref 表、PDF 1.5 xref 流、
+  对象流 `/ObjStm`、`/Prev` 链与混合 `/XRefStm`；xref 损坏时扫描 `N G obj` 并用对象号枚举目录
+  （`/Type /Catalog`）兜底。过滤器：FlateDecode（含 PNG predictor 10–15 与 TIFF predictor 2）、
+  LZWDecode（EarlyChange）、ASCIIHexDecode、ASCII85Decode、RunLengthDecode、DCTDecode（保留 JPEG
+  交给 stb_image）。页面树继承 `/Resources`、`/MediaBox`/`/CropBox`、`/Rotate`；`/Encrypt` 明确
+  拒绝（「PDF 已加密，暂不支持」）。
+- 渲染：所有绘制写入 8bpp 画布，颜色按主题映射在 `ink`（PDF 黑）与 `paper`（PDF 白）之间，支持
+  深色主题反相；路径（`m/l/c/v/y/re/h` + `f/F/f*/S/s/B/B*/b/b*`）以 4×4 纵向子采样累积覆盖率的
+  扫描线填充与粗线描边，`W/W*` 裁剪按路径包围盒近似；文字支持 `BT/ET/Tf/Tm/Td/TD/T*/TL/Tc/Tw/Tz/
+  Ts/Tr/Tj/TJ/'/"`，内嵌 TrueType（`/FontFile2`，简单字体经 ToUnicode/WinAnsi/Differences 映射，
+  Type0/CIDFontType2 用 CIDToGIDMap 或 Identity-H）由 stb_truetype 直接栅格化，Type1/CFF 或无内嵌
+  字体经 ToUnicode/WinAnsi 映射后用阅读字体兜底；图片支持 DCT（stbi_load_from_memory 转灰度）、
+  原始采样 1/2/4/8bpc 的 Gray/RGB/CMYK/Indexed（调色板串或流）、`/ImageMask`、`/SMask` 透明、
+  `/Decode` 反相、内联图片 `BI…ID…EI`；Form XObject（`/Matrix`、`/BBox` 裁剪、独立 `/Resources`）
+  与 `gs`（`/ca`、`/CA`、`/LW`）部分支持；忽略 Patterns/Shadings/Type3/JPX/CCITT 等少见特性。
+- `src/net.c` 新增 `lr_http_download(net, path, resume_from, dest, &written, &total, cb, ctx, err)`：
+  流式接收写入文件（不占内存）、`Range: bytes=N-`、206 追加 / 200 自动截断重下、解析
+  `Content-Range` 得到总大小、增量解码 chunked、回调上报 `got/total` 并可返回非零取消（保留已写
+  字节）。
+- `src/download.c` / `src/download.h`：文件放在 `cache/books/<id>/book.pdf`（完成）、
+  `book.pdf.part`（断点）、`pdf.json`（标题/作者/总大小/状态/错误）。`lr_dl_queue_add` 入队，
+  `lr_dl_list` 扫描并刷新状态，`lr_dl_remove` 删三件套，`lr_dl_fetch_one` 逐本续传并在回调里
+  `lr_power_activity` + `lr_power_idle_tick`（下载算活动但电源键/合盖仍可触发休眠），完成后原子
+  重命名；`lr_dl_total_size()` 供设置页显示已完成总量。下载进度页由 `app.c` 绘制，401/过期时
+  `connect_server` 重新登录后重试一次。
+- `src/pdfview.c` / `src/pdfview.h`：PDF 阅读界面。左右 2/5 区域或左右滑翻页；中央区域打开
+  「PDF 菜单」（适合页面 ↔ 适合宽度、裁边开关、跳页用屏内键盘输入、关闭）；顶部 72px 标题栏显示
+  书名与 `页码 / 总页数 · 缩放模式` 并打开快速设置；适合宽度且页面高于可视区时上下滑调整
+  `pan_px` 重绘；裁边先按适合页面渲染到临时缓冲求非纸色包围盒（±8px），再按该包围盒二次渲染到
+  满屏；每页整屏刷新（GC16）。进度以 `chapter_index=0`、`chapter_percent`/`progress_percent`
+  为页百分比（一位小数，`page/(n-1)*100`，`chapter_title` 为「第 X / N 页」），本地 `pending`
+  先写再推服务端，节流/重试逻辑与文本阅读一致，退出强制推送；`scroll_top` 记录页码但不用于恢复
+  （按百分比四舍五入还原页码）。
+- `src/app.c`：`open_book_screen` 在目录加载后检查 `toc.format`（缓存 `toc.json` 也保存 format），
+  为 `pdf` 时走 `open_pdf_book`：已有 `book.pdf` 直接打开；未下载且离线则提示；在线则入队并调用
+  统一下载进度 UI，完成后 `lr_pdf_run`；返回书架后更新书目的进度百分比与章节标题。新增
+  `app_downloads_screen()`（全屏列表：返回、每行标题/状态/大小、两段式删除、左右滑翻页、空态
+  提示、点条目开始/续传）并通过 `lr_quick_hooks.open_downloads` 挂入快速设置 → 设置 →「下载管理」。
+- `src/quickpanel.c`：设置页 5 行（服务器设置 / 用户管理 / 自动休眠 / 下载管理 / 关于本机），
+  `rh = 136`、`SETTINGS_PH 900`，下载管理行显示已完成总大小；新增下载箭头图标与 `IC_DOWNLOAD`。
+- 测试：`tests/pdf_test.c`（手写 PDF：形状、图片、Flate 内容流、旋转与渲染坐标、无 xref 扫描兜底、
+  传入内置字体时验证文字渲染）；`tests/http_test.c` 增加 `/pdf`、`/pdfignore`、404 的流式下载、
+  Range 续传与服务器忽略 Range 的回归用例。
+
 HTTP 是自写的 socket 客户端（`src/net.c`），只支持 `http://`：Kindle 固件里没有可链接的
 TLS 库，`https://` 会在日志与屏幕上明确报错，等 P2 再考虑移植 mbedTLS。
 
@@ -333,6 +385,7 @@ TLS 库，`https://` 会在日志与屏幕上明确报错，等 P2 再考虑移�
 | FBInk 负责刷新 | 直接 `/dev/fb0` + `MXCFB_SEND_UPDATE`（`src/fb.c`） | 少一个 GPLv3 依赖；PW3 的 ioctl 结构已确认可用 |
 | FreeType 光栅化 | `stb_truetype.h` 单头文件（`src/font.c`） | 不需要交叉编译第三方库，CJK 在 28–34px 下质量够用 |
 | libjpeg/libpng 解封面 | `stb_image.h` 单头文件（`src/image.c`） | 同样不引入 `.so`；只需 JPEG/PNG/GIF/BMP |
+| MuPDF 渲染 PDF | 自写轻量 PDF 解析/渲染器（`src/pdf.c`，v0.10.0） | 不链接 AGPL 第三方库、不增加交叉编译依赖；覆盖常见文字/扫描 PDF，加密/JPX/CCITT 等明确报错 |
 | 运行期依赖 `.so`（freetype/curl/sqlite） | **单文件静态依赖仅 libc + libm** | `readelf` 只需校验 soft-float，无 `LD_LIBRARY_PATH` 问题 |
 | Gumbo 解析 HTML | 自写 HTML 子集解析（P1.1，`src/html.c`） | 服务端 HTML 由其自身生成，标签集可控 |
 | SQLite 存进度 | 先 JSON/ini 落盘（`/mnt/us/lightreader/state.*`） | 单机单用户，不需要数据库 |
@@ -488,7 +541,9 @@ kindle-native/
 │   │   ├── html.c / html.h        -- Gumbo → block/inline
 │   │   ├── layout.c / layout.h    -- 行盒、分页
 │   │   ├── page.c / page.h        -- 页面缓存、进度映射
-│   │   └── pdf.c / pdf.h          -- MuPDF
+│   │   ├── pdf.c / pdf.h          -- 内置轻量 PDF 解析与灰度渲染（无第三方库）
+│   │   ├── pdfview.c / .h         -- PDF 阅读界面（翻页/缩放/裁边/跳页/进度）
+│   │   └── download.c / .h        -- PDF Range 断点续传下载与队列
 │   ├── net/
 │   │   ├── http.c / http.h        -- libcurl 封装
 │   │   ├── api.c / api.h          -- 轻阅读 API
@@ -817,13 +872,24 @@ auto_sleep = 300
 
 ### 4.11 PDF
 
-- 下载：`GET /api/books/{id}/pdf_stream`，支持 Range；保存 `.part`，完成后重命名。
-- 渲染：MuPDF `fz_open_document` → `fz_load_page` → `fz_run_page` 到 1072×1448 的 pixmap（灰度）。
-- 页面缓存：当前页 ±1；翻页时释放远端页。
-- 缩放：适合宽度 / 适合页面 / 手动缩放；裁边（P1）。
-- 进度：`page / page_count * 100`，映射到 `chapter_index=0`、`chapter_percent`。
-- 内存：MuPDF 上下文 + 页面位图约 10–30 MB；在 512 MB 上可行，但要避免同时缓存多页大图。
-- 许可：MuPDF 是 **AGPLv3**；自用无碍，分发需开源或商业授权。可替换为 PDFium（BSD）但体积更大。
+v0.10.0 起按以下方式实现（原 MuPDF 方案未采用，原因见上文偏差表）：
+
+- 下载：`GET /api/books/{id}/pdf_stream`，流式写入 `cache/books/<id>/book.pdf.part`（不断重试时发
+  `Range: bytes=<已有字节>-`，206 追加，200 自动从头重写），完成后改名 `book.pdf`；`pdf.json`
+  保存书名/作者/总大小/状态。下载管理与开始/续传/删除见 `app_downloads_screen()`。
+- 渲染：内置 `src/pdf.c`（`lr_pdf_open_file` → `lr_pdf_page_count` / `lr_pdf_page_info` →
+  `lr_pdf_render_page`），按调用方给出的 `scale` 与 `(ox, oy)` 直接绘制到 8bpp 画布；文本/图片/
+  矢量全部转为灰度并在主题 `ink`–`paper` 之间映射（深色主题自然反相）。文件整份读入内存（50 MB
+  文件约 50 MB 峰值），渲染过程中临时位图/字形按页 malloc/free，解码后的内容流缓存在文档 arena
+  直到关闭；无需 Lua/JS/注释等交互层，AcroForm 只渲染外观（不处理表单填写）。
+- 缩放 / 裁边：适合页面（整页居中）、适合宽度（按屏宽放大，上下滑拖动）；裁边先渲染一次求内容
+  包围盒再按包围盒二次渲染；PDF 菜单内切换，另支持跳页（屏内键盘输入页码或页码数字）。
+- 进度：`chapter_index = 0`，`chapter_percent = progress_percent` 为页百分比（一位小数，
+  `page/(n-1)*100`），`chapter_title`「第 X / N 页」；按 `chapter_percent` 四舍五入还原页码。
+- 已知限制：加密 PDF、JPX/JPEG2000、CCITT/JBIG2 扫描图、Type3 字体、Pattern/Shading、竖排
+  Type0（Identity-V）文字不渲染或明确报错；CUPS/PS 复杂的剪裁路径只按包围盒近似；可用 stb_image
+  解码的 JPEG 扫描件与常见 Office/LaTeX 文本 PDF 为主要目标。若后续确需完整 PDF 能力，再单独
+  评估引入 MuPDF（AGPLv3）的体积/许可/交叉编译成本。
 
 ### 4.12 电源与系统集成
 
@@ -1054,10 +1120,10 @@ result: ok
 
 ### P3 · PDF 与增强（3–4 周）
 
-- PDF 下载/续传、MuPDF 渲染、缩放/裁边
-- 阅读统计（本地）
-- 服务端笔记同步
-- 可选：开机直达、KPM 打包
+- [x] PDF 下载/续传、内置轻量渲染、缩放/裁边（v0.10.0，待真机验收）
+- [ ] 阅读统计（本地）
+- [~] 服务端笔记同步（在线 CRUD 已有；离线只读，待做离线 outbox）
+- [ ] 可选：开机直达、KPM 打包
 
 **验收**：50 MB PDF 可打开、翻页 < 1.5 s；休眠唤醒正常。
 

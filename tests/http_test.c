@@ -35,6 +35,7 @@ typedef struct {
     char path[256];
     char auth[128];
     char ctype[64];
+    char range[64];
     char body[512];
 } fake_server;
 
@@ -120,6 +121,7 @@ static void read_request(fake_server *s, int fd)
     s->path[0] = '\0';
     s->auth[0] = '\0';
     s->ctype[0] = '\0';
+    s->range[0] = '\0';
     s->body[0] = '\0';
 
     if (sscanf(buf, "%15s %255s", s->method, s->path) != 2) {
@@ -129,6 +131,7 @@ static void read_request(fake_server *s, int fd)
         const char *a = strstr(buf, "Authorization: ");
         const char *c = strstr(buf, "Content-Type: ");
         const char *l = strstr(buf, "Content-Length: ");
+        const char *g = strstr(buf, "Range: ");
 
         if (a && a < buf + head) {
             /* "Bearer <token>" contains a space, so %s would stop early. */
@@ -136,6 +139,9 @@ static void read_request(fake_server *s, int fd)
         }
         if (c && c < buf + head) {
             sscanf(c + 14, "%63s", s->ctype);
+        }
+        if (g && g < buf + head) {
+            sscanf(g + 7, "%63[^\r\n]", s->range);
         }
         if (l && l < buf + head) {
             clen = strtol(l + 16, NULL, 10);
@@ -189,7 +195,36 @@ static void *server_main(void *arg)
         s->served++;
         read_request(s, cfd);
 
-        if (strstr(s->path, "/json")) {
+        if (strstr(s->path, "/pdfignore")) {
+            char b[100];
+            int i;
+
+            for (i = 0; i < 100; i++) {
+                b[i] = (char)i;
+            }
+            reply(cfd, 200, "application/pdf", b, 100, NULL);
+        } else if (strstr(s->path, "/pdf")) {
+            char b[100];
+            long start = -1;
+            int i;
+
+            for (i = 0; i < 100; i++) {
+                b[i] = (char)i;
+            }
+            if (sscanf(s->range, "bytes=%ld-", &start) == 1 && start >= 0 &&
+                start < 100) {
+                char h[160];
+
+                snprintf(h, sizeof(h),
+                         "Accept-Ranges: bytes\r\nContent-Range: bytes %ld-99/100\r\n",
+                         start);
+                reply(cfd, 206, "application/pdf", b + start,
+                      (size_t)(100 - start), h);
+            } else {
+                reply(cfd, 200, "application/pdf", b, 100,
+                      "Accept-Ranges: bytes\r\n");
+            }
+        } else if (strstr(s->path, "/json")) {
             const char *b = "{\"ok\":true,\"title\":\"\xe4\xb8\xad\xe6\x96\x87\"}";
 
             reply(cfd, 200, "application/json", b, strlen(b), NULL);
@@ -320,7 +355,7 @@ int main(void)
 
     test_url_parse();
 
-    if (start_server(&srv, &th, 9) != 0) {
+    if (start_server(&srv, &th, 13) != 0) {
         printf("http_test: cannot start the local server\n");
         return 1;
     }
@@ -419,6 +454,79 @@ int main(void)
         if (ok) {
             lr_http_free(&r);
         }
+    }
+
+    /* Streaming download: full body, Range resume, Range ignored, 404. */
+    {
+        const char *path = "lr_http_test_dl.tmp";
+        long written = -1;
+        long total = -1;
+        unsigned char buf[120];
+        FILE *f;
+        size_t n;
+        int i;
+
+        remove(path);
+        expect(lr_http_download(&net, "/pdf", 0, path, &written, &total, NULL,
+                                NULL, err, sizeof(err)) == 0,
+               "download full");
+        expect(written == 100 && total == 100, "download sizes");
+        f = fopen(path, "rb");
+        n = f ? fread(buf, 1, sizeof(buf), f) : 0;
+        if (f) {
+            fclose(f);
+        }
+        expect(n == 100 && buf[0] == 0 && buf[99] == 99,
+               "download full content");
+
+        /* Pretend a previous run stopped after 40 bytes. */
+        f = fopen(path, "wb");
+        if (f) {
+            for (i = 0; i < 40; i++) {
+                fputc(i, f);
+            }
+            fclose(f);
+        }
+        written = -1;
+        total = -1;
+        expect(lr_http_download(&net, "/pdf", 40, path, &written, &total, NULL,
+                                NULL, err, sizeof(err)) == 0,
+               "download resume");
+        expect(written == 100 && total == 100, "resume sizes");
+        f = fopen(path, "rb");
+        n = f ? fread(buf, 1, sizeof(buf), f) : 0;
+        if (f) {
+            fclose(f);
+        }
+        expect(n == 100 && buf[40] == 40 && buf[99] == 99,
+               "resume content completes the file");
+
+        /* Server ignores Range: answer is 200, so the file restarts. */
+        f = fopen(path, "wb");
+        if (f) {
+            for (i = 0; i < 40; i++) {
+                fputc(0x55, f);
+            }
+            fclose(f);
+        }
+        written = -1;
+        total = -1;
+        expect(lr_http_download(&net, "/pdfignore", 40, path, &written, &total,
+                                NULL, NULL, err, sizeof(err)) == 0,
+               "download after ignored range");
+        expect(written == 100 && total == 100, "ignored range sizes");
+        f = fopen(path, "rb");
+        n = f ? fread(buf, 1, sizeof(buf), f) : 0;
+        if (f) {
+            fclose(f);
+        }
+        expect(n == 100 && buf[0] == 0 && buf[99] == 99,
+               "ignored range restarts from zero");
+
+        expect(lr_http_download(&net, "/missing", 0, path, &written, &total,
+                                NULL, NULL, err, sizeof(err)) != 0,
+               "HTTP 404 fails the download");
+        remove(path);
     }
 
     /* https must fail loudly rather than speak plain text to a TLS port. */

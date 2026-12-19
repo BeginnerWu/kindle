@@ -694,3 +694,510 @@ out:
     }
     return rc;
 }
+
+/* ---- streaming download (Range resume) ---------------------------------- */
+
+typedef struct {
+    FILE *f;
+    long got;
+    long total;
+    lr_http_progress_fn cb;
+    void *ctx;
+} dl_sink;
+
+typedef struct {
+    int state; /* 0 size line, 1 data, 2 data CRLF, 3 trailers, 4 done */
+    long rem;
+    int digits;
+    int ext; /* inside a ;chunk-extension, skip to end of line */
+    char line[64];
+    int linelen;
+    char tail[4];
+    int taillen;
+} dl_chunk_state;
+
+/* Returns 0 ok, 1 cancelled by callback, -1 write error. */
+static int dl_sink_write(dl_sink *s, const char *p, size_t n)
+{
+    if (n == 0) {
+        return 0;
+    }
+    if (fwrite(p, 1, n, s->f) != n) {
+        return -1;
+    }
+    s->got += (long)n;
+    if (s->cb && s->cb(s->ctx, s->got, s->total) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+/* Incremental chunked transfer decoding. Returns 0 ok, 1 cancelled, -1 bad
+ * framing or write error. */
+static int dl_chunk_feed(dl_chunk_state *cs, dl_sink *s, const char *p, size_t n)
+{
+    size_t i = 0;
+
+    while (i < n && cs->state != 4) {
+        if (cs->state == 0) {
+            char c = p[i++];
+
+            if (c == '\n') {
+                long parsed = cs->rem;
+
+                if (!cs->digits) {
+                    return -1;
+                }
+                cs->state = parsed == 0 ? 3 : 1;
+                cs->rem = parsed;
+                cs->taillen = 0;
+                cs->digits = 0;
+                cs->ext = 0;
+                cs->linelen = 0;
+            } else if (c == '\r') {
+                continue;
+            } else if (cs->ext) {
+                continue;
+            } else if (c == ';') {
+                cs->ext = 1;
+            } else if (c == ' ' || c == '\t') {
+                continue;
+            } else if (cs->linelen >= (int)sizeof(cs->line) - 1) {
+                return -1;
+            } else {
+                int v;
+
+                cs->line[cs->linelen++] = c;
+                if (c >= '0' && c <= '9') {
+                    v = c - '0';
+                } else if (c >= 'a' && c <= 'f') {
+                    v = c - 'a' + 10;
+                } else if (c >= 'A' && c <= 'F') {
+                    v = c - 'A' + 10;
+                } else {
+                    return -1;
+                }
+                cs->rem = cs->rem * 16 + v;
+                cs->digits = 1;
+            }
+        } else if (cs->state == 1) {
+            size_t take = n - i;
+
+            if ((long)take > cs->rem) {
+                take = (size_t)cs->rem;
+            }
+            {
+                int wr = dl_sink_write(s, p + i, take);
+
+                if (wr != 0) {
+                    return wr;
+                }
+            }
+            i += take;
+            cs->rem -= (long)take;
+            if (cs->rem == 0) {
+                cs->state = 2;
+            }
+        } else if (cs->state == 2) {
+            char c = p[i++];
+
+            if (c == '\r') {
+                continue;
+            }
+            if (c != '\n') {
+                return -1;
+            }
+            cs->state = 0;
+            cs->rem = 0;
+            cs->digits = 0;
+            cs->linelen = 0;
+        } else if (cs->state == 3) {
+            char c = p[i++];
+
+            if (cs->taillen < 4) {
+                cs->tail[cs->taillen++] = c;
+            } else {
+                memmove(cs->tail, cs->tail + 1, 3);
+                cs->tail[3] = c;
+            }
+            if (cs->taillen == 2 && cs->tail[0] == '\r' && cs->tail[1] == '\n') {
+                cs->state = 4;
+            } else if (cs->taillen == 4 && cs->tail[0] == '\r' &&
+                       cs->tail[1] == '\n' && cs->tail[2] == '\r' &&
+                       cs->tail[3] == '\n') {
+                cs->state = 4;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Copies a header value into out without the trailing CR/LF. */
+static void header_text(const char *raw, size_t head_end, const char *name,
+                        char *out, size_t cap)
+{
+    const char *v = header_value(raw, head_end, name);
+    size_t n = 0;
+
+    if (!out || cap == 0) {
+        return;
+    }
+    out[0] = '\0';
+    if (!v) {
+        return;
+    }
+    while (v + n < raw + head_end && v[n] != '\r' && v[n] != '\n' &&
+           n + 1 < cap) {
+        out[n] = v[n];
+        n++;
+    }
+    out[n] = '\0';
+}
+
+/* Parses "bytes START-END/TOTAL" (TOTAL may be "*"). Returns 0 when the
+ * value looks like a content range; TOTAL is -1 when unknown. */
+static int parse_content_range(const char *s, long *start, long *end,
+                               long *total)
+{
+    const char *p;
+    char *endp;
+    long a;
+    long b;
+    long t = -1;
+
+    if (!s || strncmp(s, "bytes ", 6) != 0) {
+        return -1;
+    }
+    p = s + 6;
+    while (*p == ' ') {
+        p++;
+    }
+    a = strtol(p, &endp, 10);
+    if (endp == p || *endp != '-') {
+        return -1;
+    }
+    p = endp + 1;
+    b = strtol(p, &endp, 10);
+    if (endp == p || *endp != '/') {
+        return -1;
+    }
+    p = endp + 1;
+    if (*p != '*') {
+        t = strtol(p, &endp, 10);
+        if (endp == p) {
+            return -1;
+        }
+    }
+    if (start) {
+        *start = a;
+    }
+    if (end) {
+        *end = b;
+    }
+    if (total) {
+        *total = t;
+    }
+    return 0;
+}
+
+int lr_http_download(lr_net *n, const char *path, long resume_from,
+                     const char *dest_path, long *written, long *total,
+                     lr_http_progress_fn cb, void *ctx, char *err, size_t cap)
+{
+    lr_buf req;
+    lr_buf raw;
+    char *full = NULL;
+    size_t full_len;
+    int fd = -1;
+    int rc = -1;
+    int head_end = -1;
+    int status = 0;
+    int chunked = 0;
+    int clen_found = 0;
+    long content_length = -1;
+    long range_start = -1;
+    long range_end = -1;
+    long range_total = -1;
+    long start_from = 0;
+    long expected_body = -1;
+    long full_total = -1;
+    long body_seen = 0;
+    int file_open = 0;
+    dl_sink sink;
+    dl_chunk_state cstate;
+    char cr[160];
+
+    if (written) {
+        *written = 0;
+    }
+    if (total) {
+        *total = -1;
+    }
+    memset(&sink, 0, sizeof(sink));
+    memset(&cstate, 0, sizeof(cstate));
+    if (!n || !path || !dest_path) {
+        snprintf(err, cap, "bad request");
+        return -1;
+    }
+    if (resume_from < 0) {
+        resume_from = 0;
+    }
+    if (n->u.tls) {
+        snprintf(err, cap,
+                 "https is not supported yet; use http://host:port on the LAN");
+        return -1;
+    }
+
+    fd = connect_to(&n->u, n->connect_timeout, err, cap);
+    if (fd < 0) {
+        return -1;
+    }
+    if (set_timeouts(fd, n->read_timeout) != 0) {
+        snprintf(err, cap, "cannot set socket timeouts");
+        close(fd);
+        return -1;
+    }
+
+    full_len = strlen(n->u.path) + strlen(path) + 2;
+    full = lr_xmalloc(full_len);
+    if (strcmp(n->u.path, "/") == 0) {
+        snprintf(full, full_len, "%s", path);
+    } else {
+        snprintf(full, full_len, "%s%s", n->u.path, path);
+    }
+
+    lr_buf_init(&req);
+    lr_buf_addf(&req, "GET %s HTTP/1.1\r\n", full);
+    if (n->u.port == 80) {
+        lr_buf_addf(&req, "Host: %s\r\n", n->u.host);
+    } else {
+        lr_buf_addf(&req, "Host: %s:%d\r\n", n->u.host, n->u.port);
+    }
+    lr_buf_addf(&req, "User-Agent: %s/%s\r\n", LR_APP_NAME, LR_APP_VERSION);
+    lr_buf_adds(&req, "Accept: application/pdf, application/octet-stream, "
+                      "*/*\r\n");
+    lr_buf_adds(&req, "Connection: close\r\n");
+    if (n->token[0]) {
+        lr_buf_addf(&req, "Authorization: Bearer %s\r\n", n->token);
+    }
+    if (resume_from > 0) {
+        lr_buf_addf(&req, "Range: bytes=%ld-\r\n", resume_from);
+    }
+    lr_buf_adds(&req, "\r\n");
+
+    if (write_all(fd, req.p, req.len) != 0) {
+        snprintf(err, cap, "send failed: %s", strerror(errno));
+        goto out;
+    }
+
+    /* Read until the response head is complete. A little body may arrive in
+     * the same read and is kept in raw for the streaming phase below. */
+    lr_buf_init(&raw);
+    for (;;) {
+        char tmp[16384];
+        ssize_t got;
+        size_t at = 0;
+
+        if (head_end < 0) {
+            if (find_bytes(raw.p, raw.len, "\r\n\r\n", &at)) {
+                head_end = (int)(at + 4);
+            } else if (find_bytes(raw.p, raw.len, "\n\n", &at)) {
+                head_end = (int)(at + 2);
+            } else if (raw.len > 64 * 1024) {
+                snprintf(err, cap, "response header too large");
+                goto out_raw;
+            }
+        }
+        if (head_end >= 0) {
+            break;
+        }
+        got = recv(fd, tmp, sizeof(tmp), 0);
+        if (got > 0) {
+            lr_buf_add(&raw, tmp, (size_t)got);
+        } else if (got == 0) {
+            snprintf(err, cap, "connection closed without a response");
+            goto out_raw;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                snprintf(err, cap, "read timed out after %ds", n->read_timeout);
+            } else {
+                snprintf(err, cap, "read failed: %s", strerror(errno));
+            }
+            goto out_raw;
+        }
+    }
+
+    {
+        char line[80];
+        size_t take = (size_t)head_end < sizeof(line) - 1
+                          ? (size_t)head_end
+                          : sizeof(line) - 1;
+
+        memcpy(line, raw.p, take);
+        line[take] = '\0';
+        if (sscanf(line, "HTTP/%*s %d", &status) != 1) {
+            snprintf(err, cap, "not an HTTP response");
+            goto out_raw;
+        }
+    }
+    content_length = header_long(raw.p, (size_t)head_end, "Content-Length",
+                                 &clen_found);
+    chunked = header_has(raw.p, (size_t)head_end, "Transfer-Encoding",
+                         "chunked");
+    header_text(raw.p, (size_t)head_end, "Content-Range", cr, sizeof(cr));
+
+    if (status != 200 && status != 206) {
+        snprintf(err, cap, "下载失败 (HTTP %d)", status);
+        lr_log("net: download HTTP %d %s", status, full);
+        goto out_raw;
+    }
+    if (status == 206) {
+        if (parse_content_range(cr, &range_start, &range_end,
+                                &range_total) == 0) {
+            start_from = range_start;
+            if (resume_from > 0 && range_start != resume_from) {
+                snprintf(err, cap, "server returned a different range");
+                goto out_raw;
+            }
+            if (range_end >= range_start) {
+                expected_body = range_end - range_start + 1;
+            }
+        } else {
+            start_from = resume_from;
+        }
+        full_total = range_total;
+    } else {
+        start_from = 0; /* full body, even if Range was ignored */
+    }
+    if (!chunked) {
+        if (expected_body < 0 && clen_found && content_length >= 0) {
+            expected_body = content_length;
+        }
+        if (full_total < 0 && expected_body >= 0) {
+            full_total = start_from + expected_body;
+        }
+    } else if (full_total < 0 && status == 200 && !chunked) {
+        full_total = -1;
+    }
+
+    sink.f = fopen(dest_path, start_from > 0 ? "ab" : "wb");
+    if (!sink.f) {
+        snprintf(err, cap, "cannot write %s: %s", dest_path, strerror(errno));
+        goto out_raw;
+    }
+    file_open = 1;
+    sink.got = start_from;
+    sink.total = full_total;
+    sink.cb = cb;
+    sink.ctx = ctx;
+
+    {
+        size_t body_off = (size_t)head_end;
+        const char *p = raw.p + body_off;
+        size_t nleft = raw.len - body_off;
+        int stop = 0;
+
+        while (!stop) {
+            if (nleft > 0) {
+                int wr;
+
+                if (chunked) {
+                    wr = dl_chunk_feed(&cstate, &sink, p, nleft);
+                    body_seen += (long)nleft;
+                    if (cstate.state == 4) {
+                        stop = 1;
+                    }
+                } else {
+                    size_t use = nleft;
+
+                    if (expected_body >= 0 &&
+                        (long)use > expected_body - body_seen) {
+                        use = (size_t)(expected_body - body_seen);
+                    }
+                    wr = dl_sink_write(&sink, p, use);
+                    body_seen += (long)use;
+                    if (expected_body >= 0 && body_seen >= expected_body) {
+                        stop = 1;
+                    }
+                }
+                if (wr < 0) {
+                    snprintf(err, cap, "write failed: %s", strerror(errno));
+                    goto out_raw;
+                }
+                if (wr > 0) {
+                    rc = 1;
+                    goto out_raw;
+                }
+            }
+            if (stop) {
+                break;
+            }
+            {
+                char tmp[16384];
+                ssize_t got = recv(fd, tmp, sizeof(tmp), 0);
+
+                if (got > 0) {
+                    p = tmp;
+                    nleft = (size_t)got;
+                } else if (got == 0) {
+                    if (chunked && cstate.state != 4) {
+                        snprintf(err, cap, "connection closed mid-download");
+                        goto out_raw;
+                    }
+                    if (!chunked && expected_body >= 0 &&
+                        body_seen < expected_body) {
+                        snprintf(err, cap, "download truncated (%ld of %ld)",
+                                 (long)(sink.got), full_total);
+                        goto out_raw;
+                    }
+                    break;
+                } else if (errno == EINTR) {
+                    continue;
+                } else {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        snprintf(err, cap, "read timed out after %ds",
+                                 n->read_timeout);
+                    } else {
+                        snprintf(err, cap, "read failed: %s",
+                                 strerror(errno));
+                    }
+                    goto out_raw;
+                }
+            }
+        }
+    }
+
+    if (fflush(sink.f) != 0) {
+        snprintf(err, cap, "write failed: %s", strerror(errno));
+        goto out_raw;
+    }
+    if (written) {
+        *written = sink.got;
+    }
+    if (total) {
+        *total = full_total;
+    }
+    lr_log("net: download %ldB/%ldB %s", sink.got, full_total, full);
+    rc = 0;
+
+out_raw:
+    if (file_open) {
+        fclose(sink.f);
+        if (rc != 0 && written) {
+            *written = sink.got;
+        }
+        if (rc != 0 && total) {
+            *total = full_total;
+        }
+    }
+    lr_buf_free(&raw);
+out:
+    lr_buf_free(&req);
+    free(full);
+    if (fd >= 0) {
+        close(fd);
+    }
+    return rc;
+}

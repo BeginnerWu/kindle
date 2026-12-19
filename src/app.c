@@ -16,10 +16,12 @@
 
 #include "api.h"
 #include "cache.h"
+#include "download.h"
 #include "hw.h"
 #include "image.h"
 #include "ime.h"
 #include "login.h"
+#include "pdfview.h"
 #include "power.h"
 #include "quickpanel.h"
 #include "reader.h"
@@ -108,6 +110,10 @@ static int manage_screen(app *a);
 static int shelf_folders_screen(app *a);
 static int reload_shelf_quiet(app *a);
 static int connect_server(app *a, int attempts);
+static int app_download_one_ui(app *a, int book_id);
+static int app_downloads_screen(app *a);
+static int app_qp_downloads(void *ctx);
+static int open_pdf_book(app *a, lr_book *book, lr_toc *toc, lr_progress *prog);
 
 static volatile sig_atomic_t g_quit;
 
@@ -3218,6 +3224,494 @@ static int toc_screen(app *a, lr_book_session *bs, int current)
  * alternate the reader and the table of contents until the user backs out.
  * Returns 0 when the caller should show its list again, -1 when the process
  * is quitting. */
+/* ---- P3: PDF downloads and download manager ----------------------------- */
+
+static void dl_fmt_size(long bytes, char *out, size_t cap)
+{
+    if (bytes < 0) {
+        snprintf(out, cap, "%s", "?");
+    } else if (bytes >= 1024L * 1024L) {
+        snprintf(out, cap, "%.1f MB", (double)bytes / (1024.0 * 1024.0));
+    } else if (bytes >= 1024L) {
+        snprintf(out, cap, "%.0f KB", (double)bytes / 1024.0);
+    } else {
+        snprintf(out, cap, "%ld B", bytes);
+    }
+}
+
+static int dl_percent(const lr_dl_item *it)
+{
+    long long pct;
+
+    if (it->total <= 0) {
+        return -1;
+    }
+    pct = (long long)it->got * 100LL / (long long)it->total;
+    if (pct < 0) {
+        pct = 0;
+    }
+    if (pct > 100) {
+        pct = 100;
+    }
+    return (int)pct;
+}
+
+static void dl_paint_progress(app *a, const lr_dl_item *it, int full)
+{
+    lr_screen *scr = &a->scr;
+    const lr_theme *th = lr_theme_get(a->cfg->theme);
+    lr_canvas *c = &scr->cv;
+    lr_font *f = scr->font;
+    int w = scr->fb.w;
+    int h = scr->fb.h;
+    int bx = 80;
+    int bw = w - 160;
+    int by = h * 44 / 100;
+    int bh = 34;
+    int pct = dl_percent(it);
+    char line[160];
+    char s1[48];
+    char s2[48];
+
+    lr_canvas_set_ink(c, th->paper);
+    lr_canvas_clear(c, th->paper);
+    lr_canvas_set_ink(c, th->ink);
+    lr_draw_fit_center(c, f, w / 2, h * 18 / 100, w - 120, "正在下载 PDF");
+    lr_canvas_set_ink(c, th->muted);
+    lr_draw_fit_center(c, f, w / 2, h * 18 / 100 + 72, w - 120, it->title);
+    lr_canvas_set_ink(c, th->muted);
+    lr_canvas_fill_rect(c, bx, by, bw, bh, th->muted);
+    lr_canvas_fill_rect(c, bx + 3, by + 3, bw - 6, bh - 6, th->paper);
+    if (pct >= 0 && pct > 0) {
+        lr_canvas_fill_rect(c, bx + 3, by + 3, (bw - 6) * pct / 100, bh - 6,
+                            th->ink);
+    }
+    if (pct >= 0) {
+        snprintf(line, sizeof(line), "%d%%", pct);
+    } else {
+        snprintf(line, sizeof(line), "%s", "下载中");
+    }
+    lr_canvas_set_ink(c, th->ink);
+    lr_draw_fit_center(c, f, w / 2, by - 24, w - 160, line);
+    dl_fmt_size(it->got, s1, sizeof(s1));
+    if (it->total > 0) {
+        dl_fmt_size(it->total, s2, sizeof(s2));
+        snprintf(line, sizeof(line), "%s / %s", s1, s2);
+    } else {
+        snprintf(line, sizeof(line), "已下载 %s", s1);
+    }
+    lr_canvas_set_ink(c, th->muted);
+    lr_draw_fit_center(c, f, w / 2, by + bh + 56, w - 120, line);
+    lr_draw_fit_center(c, f, w / 2, h - 72, w - 120,
+                       "按电源键可休眠 · 中断后保留断点可续传");
+    lr_screen_present(scr, full);
+}
+
+typedef struct {
+    app *a;
+    lr_dl_item item;
+    time_t last;
+    int last_pct;
+} dl_ui_ctx;
+
+static int dl_progress_cb(void *vctx, const lr_dl_item *item)
+{
+    dl_ui_ctx *u = vctx;
+    int pct;
+    time_t now;
+
+    if (item) {
+        u->item.got = item->got;
+        if (item->total > 0) {
+            u->item.total = item->total;
+        }
+    }
+    pct = dl_percent(&u->item);
+    now = time(NULL);
+    if (u->last == 0 || now != u->last || pct != u->last_pct) {
+        dl_paint_progress(u->a, &u->item, 0);
+        u->last = now;
+        u->last_pct = pct;
+    }
+    return app_stopped() ? 1 : 0;
+}
+
+static int dl_stopped_cb(void *ctx)
+{
+    (void)ctx;
+    return app_stopped();
+}
+
+static int app_download_one_ui(app *a, int book_id)
+{
+    lr_dl_item it;
+    dl_ui_ctx u;
+    char err[200];
+    int rc;
+    int tries = 0;
+
+    if (lr_dl_get(book_id, &it) != 0) {
+        return -1;
+    }
+    if (it.state == LR_DL_DONE) {
+        return 0;
+    }
+    memset(&u, 0, sizeof(u));
+    u.a = a;
+    u.item = it;
+    u.last_pct = -1;
+    dl_paint_progress(a, &it, 1);
+    for (;;) {
+        err[0] = '\0';
+        rc = lr_dl_fetch_one(&a->net, book_id, dl_progress_cb, &u,
+                             dl_stopped_cb, a, err, sizeof(err));
+        if (rc == 0) {
+            lr_log("app: pdf downloaded book=%d bytes=%ld", book_id, u.item.got);
+            return 0;
+        }
+        if (rc == 1) {
+            lr_log("app: pdf download cancelled book=%d", book_id);
+            return 1;
+        }
+        if (tries == 0 && (strstr(err, "HTTP 401") || strstr(err, "过期")) &&
+            connect_server(a, 3) == 0) {
+            tries++;
+            dl_paint_progress(a, &u.item, 1);
+            continue;
+        }
+        lr_log("app: pdf download failed book=%d: %s", book_id, err);
+        lr_screen_message(&a->scr, "PDF 下载失败", err);
+        lr_screen_wait_touch(&a->scr, 3000);
+        return -1;
+    }
+}
+
+static int is_pdf_format(const char *fmt)
+{
+    if (!fmt) {
+        return 0;
+    }
+    while (*fmt == ' ' || *fmt == '\t') {
+        fmt++;
+    }
+    return (fmt[0] == 'p' || fmt[0] == 'P') &&
+           (fmt[1] == 'd' || fmt[1] == 'D') &&
+           (fmt[2] == 'f' || fmt[2] == 'F') &&
+           (fmt[3] == '\0' || fmt[3] == ' ' || fmt[3] == '\t' ||
+            fmt[3] == '\r' || fmt[3] == '\n');
+}
+
+static int open_pdf_book(app *a, lr_book *book, lr_toc *toc, lr_progress *prog)
+{
+    char path[700];
+    int rrc;
+
+    (void)toc;
+    if (lr_dl_pdf_path(book->id, path, sizeof(path)) != 0) {
+        return 0;
+    }
+    if (!lr_dl_has_pdf(book->id, NULL)) {
+        if (a->offline) {
+            lr_screen_message(&a->scr, "PDF 尚未下载", book->title);
+            wait_retry(a, 5);
+            return g_quit ? -1 : 0;
+        }
+        lr_log("app: pdf book %d \"%s\" not downloaded yet", book->id,
+               book->title);
+        lr_dl_queue_add(book->id, book->title, book->author);
+        rrc = app_download_one_ui(a, book->id);
+        if (rrc != 0) {
+            return g_quit ? -1 : 0;
+        }
+        if (!lr_dl_has_pdf(book->id, NULL)) {
+            lr_screen_message(&a->scr, "PDF 下载未完成", book->title);
+            wait_retry(a, 3);
+            return g_quit ? -1 : 0;
+        }
+    }
+    install_signals();
+    if (g_quit) {
+        return -1;
+    }
+    lr_log("app: open pdf book %d \"%s\"", book->id, book->title);
+    rrc = lr_pdf_run(&a->scr, a->cfg, a->offline ? NULL : &a->net, book->id,
+                     book->title, path, a->offline, prog, app_stopped);
+    install_signals();
+    if (g_quit || app_stopped()) {
+        return -1;
+    }
+    if (rrc != 0) {
+        lr_log("app: pdf view for %d ended with %d", book->id, rrc);
+    }
+    book->progress_percent = prog->progress_percent;
+    book->chapter_index = 0;
+    if (prog->chapter_title[0]) {
+        snprintf(book->chapter_title, sizeof(book->chapter_title), "%s",
+                 prog->chapter_title);
+    }
+    refresh_shelf_font(a);
+    return 0;
+}
+
+#define DL_ROW_H 150
+
+static void dl_paint_manager(app *a, lr_dl_item *items, int n, int page,
+                             int rows_per, int confirm_id, const char *notice)
+{
+    lr_screen *scr = &a->scr;
+    const lr_theme *th = lr_theme_get(a->cfg->theme);
+    lr_canvas *c = &scr->cv;
+    lr_font *f = scr->font;
+    int w = scr->fb.w;
+    int h = scr->fb.h;
+    int i;
+    char line[260];
+    char s1[48];
+    char s2[48];
+
+    lr_canvas_set_ink(c, th->paper);
+    lr_canvas_clear(c, th->paper);
+    /* Header: 返回 button + title + page number. */
+    lr_canvas_fill_rect(c, 32, 24, 140, 64, th->muted);
+    lr_canvas_fill_rect(c, 35, 27, 134, 58, th->paper);
+    lr_canvas_set_ink(c, th->ink);
+    lr_draw_fit_center(c, f, 102, 72, 120, "返回");
+    lr_canvas_set_ink(c, th->ink);
+    lr_draw_fit(c, f, 200, 74, w - 500, "下载管理");
+    if (n > rows_per) {
+        int pages = (n + rows_per - 1) / rows_per;
+
+        snprintf(line, sizeof(line), "%d / %d 页", page + 1, pages);
+        lr_canvas_set_ink(c, th->muted);
+        lr_draw_fit_right(c, f, w - 32, 74, 220, line);
+    }
+    lr_canvas_hline(c, 0, 104, w, 2, th->muted);
+
+    if (n <= 0) {
+        lr_canvas_set_ink(c, th->ink);
+        lr_draw_fit_center(c, f, w / 2, h / 2 - 30, w - 160, "暂无下载");
+        lr_canvas_set_ink(c, th->muted);
+        lr_draw_fit_center(c, f, w / 2, h / 2 + 40, w - 160,
+                           "打开 PDF 书籍时会自动下载，断点保存在 cache/");
+    }
+    for (i = 0; i < rows_per; i++) {
+        int idx = page * rows_per + i;
+        lr_dl_item *it;
+        int ry;
+        int bx;
+        int by;
+        int pct;
+
+        if (idx >= n) {
+            break;
+        }
+        it = &items[idx];
+        ry = 124 + i * DL_ROW_H;
+        lr_canvas_fill_rect(c, 32, ry, w - 64, DL_ROW_H - 16, th->muted);
+        lr_canvas_fill_rect(c, 35, ry + 3, w - 70, DL_ROW_H - 22, th->paper);
+        lr_canvas_set_ink(c, th->ink);
+        lr_draw_fit(c, f, 56, ry + 58, w - 56 - 250 - 40, it->title);
+        dl_fmt_size(it->got, s1, sizeof(s1));
+        if (it->state == LR_DL_DONE) {
+            lr_dl_item tmp = *it;
+
+            if (tmp.total <= 0) {
+                tmp.total = tmp.got;
+            }
+            dl_fmt_size(tmp.got, s2, sizeof(s2));
+            snprintf(line, sizeof(line), "已完成 · %s", s2);
+        } else if (it->state == LR_DL_PARTIAL || it->state == LR_DL_QUEUED ||
+                   it->state == LR_DL_FAILED) {
+            pct = dl_percent(it);
+            if (it->total > 0) {
+                dl_fmt_size(it->total, s2, sizeof(s2));
+                if (it->state == LR_DL_FAILED) {
+                    snprintf(line, sizeof(line), "失败：%s（已下载 %s / %s）",
+                             it->err[0] ? it->err : "未知错误", s1, s2);
+                } else if (pct > 0) {
+                    snprintf(line, sizeof(line), "已暂停 %d%% · %s / %s", pct,
+                             s1, s2);
+                } else {
+                    snprintf(line, sizeof(line), "等待下载 · %s", s2);
+                }
+            } else if (it->state == LR_DL_FAILED) {
+                snprintf(line, sizeof(line), "失败：%s",
+                         it->err[0] ? it->err : "未知错误");
+            } else if (it->got > 0) {
+                snprintf(line, sizeof(line), "已暂停 · 已下载 %s", s1);
+            } else {
+                snprintf(line, sizeof(line), "%s", "等待下载 · 点按开始");
+            }
+        } else {
+            snprintf(line, sizeof(line), "%s", "等待下载");
+        }
+        lr_canvas_set_ink(c, th->muted);
+        lr_draw_fit(c, f, 56, ry + 108, w - 56 - 250 - 40, line);
+        /* Delete button (two taps: 删除 -> 确认删除). */
+        bx = w - 32 - 200;
+        by = ry + 37;
+        lr_canvas_fill_rect(c, bx, by, 200, 60, th->muted);
+        lr_canvas_fill_rect(c, bx + 3, by + 3, 194, 54, th->paper);
+        lr_canvas_set_ink(c, th->ink);
+        lr_draw_fit_center(c, f, bx + 100, by + 43, 180,
+                           confirm_id == it->book_id ? "确认删除" : "删除");
+    }
+    if (notice && notice[0]) {
+        lr_canvas_set_ink(c, th->ink);
+        lr_draw_fit_center(c, f, w / 2, h - 34, w - 80, notice);
+    } else {
+        lr_canvas_set_ink(c, th->muted);
+        lr_draw_fit_center(c, f, w / 2, h - 34, w - 80,
+                           "点条目下载/续传 · 点两次删除 · 左右滑翻页 · 长按返回");
+    }
+    lr_screen_present(scr, 1);
+}
+
+static int app_downloads_screen(app *a)
+{
+    int page = 0;
+    int confirm_id = -1;
+    char notice[220] = "";
+
+    for (;;) {
+        lr_dl_item *items = NULL;
+        int n = lr_dl_list(&items);
+        int rows_per = (a->scr.fb.h - 190) / DL_ROW_H;
+        int maxpage;
+        lr_touch_ev ev;
+        int got;
+
+        if (rows_per < 1) {
+            rows_per = 1;
+        }
+        maxpage = n > 0 ? (n - 1) / rows_per : 0;
+        if (page > maxpage) {
+            page = maxpage;
+        }
+        if (page < 0) {
+            page = 0;
+        }
+        dl_paint_manager(a, items, n, page, rows_per, confirm_id, notice);
+        if (app_stopped()) {
+            free(items);
+            return 0;
+        }
+        got = lr_touch_wait(&a->scr.touch, 500, &ev);
+        if (got < 0) {
+            free(items);
+            break;
+        }
+        if (!got) {
+            free(items);
+            continue;
+        }
+        if (ev.kind == LR_GESTURE_LONG) {
+            free(items);
+            break;
+        }
+        if (ev.kind == LR_GESTURE_SWIPE_LEFT) {
+            if (page < maxpage) {
+                page++;
+            }
+            confirm_id = -1;
+            notice[0] = '\0';
+        } else if (ev.kind == LR_GESTURE_SWIPE_RIGHT) {
+            if (page > 0) {
+                page--;
+            }
+            confirm_id = -1;
+            notice[0] = '\0';
+        } else if (ev.kind == LR_GESTURE_TAP) {
+            int idx = -1;
+            int row = -1;
+
+            if (ev.y < 100 && ev.x < 220) {
+                free(items);
+                break;
+            }
+            if (ev.y >= 124) {
+                row = (ev.y - 124) / DL_ROW_H;
+                if (row >= 0 && row < rows_per) {
+                    idx = page * rows_per + row;
+                    if (idx >= n) {
+                        idx = -1;
+                    }
+                }
+            }
+            if (idx >= 0) {
+                lr_dl_item *it = &items[idx];
+                int ry = 124 + row * DL_ROW_H;
+                int bx = a->scr.fb.w - 32 - 200;
+                int by = ry + 37;
+
+                if (ev.x >= bx && ev.x < bx + 200 && ev.y >= by &&
+                    ev.y < by + 60) {
+                    if (confirm_id == it->book_id) {
+                        lr_dl_remove(it->book_id);
+                        confirm_id = -1;
+                        snprintf(notice, sizeof(notice), "%s", "已删除下载");
+                    } else {
+                        confirm_id = it->book_id;
+                        notice[0] = '\0';
+                    }
+                } else if (ev.y >= ry && ev.y < ry + DL_ROW_H - 16) {
+                    int id = it->book_id;
+                    int state = it->state;
+
+                    confirm_id = -1;
+                    notice[0] = '\0';
+                    if (state == LR_DL_DONE) {
+                        snprintf(notice, sizeof(notice), "%s",
+                                 "已完成，可在书架打开");
+                    } else {
+                        if (a->offline) {
+                            if (connect_server(a, 1) == 0) {
+                                a->offline = 0;
+                            }
+                        }
+                        if (a->offline || !a->net.token[0]) {
+                            snprintf(notice, sizeof(notice), "%s",
+                                     "离线，无法下载");
+                        } else {
+                            int brc;
+
+                            free(items);
+                            items = NULL;
+                            brc = app_download_one_ui(a, id);
+                            if (brc == 0) {
+                                snprintf(notice, sizeof(notice), "%s",
+                                         "下载完成");
+                            } else if (brc == 1) {
+                                snprintf(notice, sizeof(notice), "%s",
+                                         "已暂停，可再次点按续传");
+                            } else {
+                                snprintf(notice, sizeof(notice), "%s",
+                                         "下载失败，可再次点按重试");
+                            }
+                        }
+                    }
+                } else {
+                    confirm_id = -1;
+                }
+            } else {
+                confirm_id = -1;
+            }
+        }
+        free(items);
+    }
+    return 0;
+}
+
+static int app_qp_downloads(void *ctx)
+{
+    app *a = ctx;
+
+    if (a) {
+        app_downloads_screen(a);
+    }
+    return 0;
+}
+
 static int open_book_screen(app *a, lr_book *book)
 {
     lr_progress prog;
@@ -3300,6 +3794,12 @@ static int open_book_screen(app *a, lr_book *book)
             wait_retry(a, 10);
             return g_quit ? -1 : 0;
         }
+    }
+    if (is_pdf_format(toc.format)) {
+        int prc = open_pdf_book(a, book, &toc, &prog);
+
+        lr_api_toc_free(&toc);
+        return prc;
     }
     if (toc.count <= 0) {
         lr_screen_message(&a->scr, "目录为空", book->title);
@@ -3660,6 +4160,7 @@ int lr_app_run(lr_config *cfg)
         qh.sync = app_qp_sync;
         qh.apply_account = app_qp_apply_account;
         qh.stopped = app_stopped;
+        qh.open_downloads = app_qp_downloads;
         lr_quickpanel_init(&a.scr, cfg, lr_data_path("config.ini"), &qh);
     }
 

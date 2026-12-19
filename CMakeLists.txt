@@ -31,6 +31,9 @@ add_executable(lightreader
     src/ime.c
     src/hw.c
     src/power.c
+    src/pdf.c
+    src/pdfview.c
+    src/download.c
     src/quickpanel.c
     src/login.c
     src/app.c
@@ -194,6 +197,23 @@ if(LR_BUILD_TESTS)
         -Werror=int-conversion
     )
     add_test(NAME image COMMAND lr_image_test)
+
+    # Built-in PDF engine: parses a hand-built PDF (classic xref, Flate
+    # content stream, image) and checks page count, rotation and pixels.
+    add_executable(lr_pdf_test tests/pdf_test.c src/pdf.c src/image.c src/font.c
+                   src/util.c)
+    target_include_directories(lr_pdf_test PRIVATE src)
+    target_link_libraries(lr_pdf_test PRIVATE m)
+    target_compile_options(lr_pdf_test PRIVATE
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+        -Werror=implicit-function-declaration
+        -Werror=incompatible-pointer-types
+        -Werror=int-conversion
+    )
+    add_test(NAME pdf
+             COMMAND lr_pdf_test ${CMAKE_SOURCE_DIR}/package/fonts/wqy-microhei.ttc)
 
     # The API layer against a canned server: login, shelf, SSE toc, chapter,
     # progress and the 401/404 paths.

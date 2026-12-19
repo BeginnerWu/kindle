@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "download.h"
 #include "hw.h"
 #include "ime.h"
 #include "login.h"
@@ -63,7 +64,8 @@ enum {
     IC_SERVER,
     IC_USER,
     IC_INFO,
-    IC_SLEEP
+    IC_SLEEP,
+    IC_DOWNLOAD
 };
 
 typedef struct {
@@ -429,6 +431,14 @@ static void icon_sleep(lr_canvas *c, int cx, int cy, unsigned char v,
     lr_canvas_fill_circle(c, cx + 11, cy - 8, 21, bg);
 }
 
+static void icon_download(lr_canvas *c, int cx, int cy, unsigned char v)
+{
+    thick_line(c, cx, cy - 26, cx, cy + 8, 6, v);
+    thick_line(c, cx - 14, cy - 4, cx, cy + 10, 6, v);
+    thick_line(c, cx + 14, cy - 4, cx, cy + 10, 6, v);
+    thick_line(c, cx - 22, cy + 24, cx + 22, cy + 24, 6, v);
+}
+
 static void paint_icon(lr_canvas *c, int kind, int cx, int cy,
                        unsigned char fg, unsigned char bg)
 {
@@ -453,6 +463,9 @@ static void paint_icon(lr_canvas *c, int kind, int cx, int cy,
         break;
     case IC_SLEEP:
         icon_sleep(c, cx, cy, fg, bg);
+        break;
+    case IC_DOWNLOAD:
+        icon_download(c, cx, cy, fg);
         break;
     case IC_INFO:
     default:
@@ -771,7 +784,7 @@ static void paint_wifi(lr_canvas *c)
 static void settings_geom(int *top, int *rh)
 {
     *top = 152;
-    *rh = 160;
+    *rh = 136;
 }
 
 static const int auto_sleep_choices[5] = {0, 60, 300, 600, 1800};
@@ -815,17 +828,19 @@ static void paint_settings(lr_canvas *c)
     int i;
     char sub[320];
     char slabel[48];
-    static const char *const titles[4] = {
-        "服务器设置", "用户管理", "自动休眠", "关于本机"
+    char dsize[48];
+    static const char *const titles[5] = {
+        "服务器设置", "用户管理", "自动休眠", "下载管理", "关于本机"
     };
-    static const int icons[4] = {IC_SERVER, IC_USER, IC_SLEEP, IC_INFO};
+    static const int icons[5] = {IC_SERVER, IC_USER, IC_SLEEP, IC_DOWNLOAD,
+                                 IC_INFO};
 
     settings_geom(&top, &rh);
     panel_base(c, ph);
     sub_header(c, "设置");
-    fill_rrect(c, m, top, cw, rh * 4, 20, C_CARD);
-    outline_rrect(c, m, top, cw, rh * 4, 20, 2, C_EDGE, C_CARD);
-    for (i = 0; i < 4; i++) {
+    fill_rrect(c, m, top, cw, rh * 5, 20, C_CARD);
+    outline_rrect(c, m, top, cw, rh * 5, 20, 2, C_EDGE, C_CARD);
+    for (i = 0; i < 5; i++) {
         int ry = top + i * rh;
 
         paint_icon(c, icons[i], m + 66, ry + rh / 2, C_TXT, C_CARD);
@@ -838,15 +853,25 @@ static void paint_settings(lr_canvas *c)
         } else if (i == 2) {
             auto_sleep_label(g.cfg->auto_sleep, slabel, sizeof(slabel));
             snprintf(sub, sizeof(sub), "当前：%s（点按切换）", slabel);
+        } else if (i == 3) {
+            unsigned long long sz = lr_dl_total_size();
+
+            if (sz >= 1024ULL * 1024ULL) {
+                snprintf(dsize, sizeof(dsize), "%.1f MB",
+                         (double)sz / (1024.0 * 1024.0));
+            } else {
+                snprintf(dsize, sizeof(dsize), "%llu KB", sz / 1024ULL);
+            }
+            snprintf(sub, sizeof(sub), "PDF 下载与续传 · 已完成 %s", dsize);
         } else {
             snprintf(sub, sizeof(sub), "%s", "设备信息与存储用量");
         }
-        text_left_fit(c, g.fbig, m + 128, ry + 34, cw - 200, titles[i],
+        text_left_fit(c, g.fbig, m + 128, ry + 22, cw - 200, titles[i],
                       C_TXT);
-        text_left_fit(c, g.fsmall, m + 128, ry + 92, cw - 200, sub,
+        text_left_fit(c, g.fsmall, m + 128, ry + 80, cw - 200, sub,
                       C_MUTED);
         icon_chevron(c, m + cw - 42, ry + rh / 2, C_MUTED, 0);
-        if (i < 3) {
+        if (i < 4) {
             lr_canvas_hline(c, m + 128, ry + rh, cw - 164, 1, C_SEP);
         }
     }
@@ -1414,7 +1439,7 @@ static void settings_tap(int x, int y)
         refresh_wifi_state();
         return;
     }
-    if (y >= top && y < top + rh * 4 && x >= m && x < m + cw) {
+    if (y >= top && y < top + rh * 5 && x >= m && x < m + cw) {
         row = (y - top) / rh;
         if (row == 0) {
             g.state = QP_SERVER;
@@ -1435,6 +1460,13 @@ static void settings_tap(int x, int y)
                 lr_log("power: auto_sleep=%d saved", next);
             }
         } else if (row == 3) {
+            if (g.hooks.open_downloads) {
+                g.notice[0] = '\0';
+                g.hooks.open_downloads(g.hooks.ctx);
+            } else {
+                snprintf(g.notice, sizeof(g.notice), "%s", "下载管理不可用");
+            }
+        } else if (row == 4) {
             load_about();
             g.state = QP_ABOUT;
         }
