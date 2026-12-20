@@ -15,7 +15,6 @@ typedef struct {
     char pass[128];
     int insecure_tls;
     char tls_ca[256]; /* optional extra PEM CA / self-signed certificate */
-    char proxy[256];  /* optional HTTP CONNECT proxy host:port */
     int connect_timeout;
     int read_timeout;
 

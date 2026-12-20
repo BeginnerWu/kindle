@@ -918,7 +918,7 @@ int api_pdf(int book_id, const char *dest);      // Range 续传
   - 其他：`?start=<line>&end=<next_line>`；最后一章 `end=total_lines`。
 - 图片 URL：优先用章节 HTML 里的 `src`；若为相对路径，拼 `/api/books/{id}/image?path=...&token=...`。
 - 封面：`/api/books/{id}/cover?token=...`；缓存为 300×400 灰度。
-- HTTPS：内置 Mozilla CA 校验，可用 `tls_ca` 提供私有 CA/自签证书，或 `insecure_tls = 1` 显式跳过校验。`[server] proxy` 可配置 HTTP CONNECT 代理（用于 Kindle 无 IPv6 内核访问 IPv6-only 服务器；TLS 仍端到端校验目标域名）。
+- HTTPS：内置 Mozilla CA 校验，可用 `tls_ca` 提供私有 CA/自签证书，或 `insecure_tls = 1` 显式跳过校验。
 - 超时：连接 10s，读 30s；失败重试 2 次。
 - 401：清除 token，进入登录引导。
 

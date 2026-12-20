@@ -163,7 +163,7 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
       阅读页右翻到章末自动进下一章，左翻到章首自动退上一章；阅读菜单「目录」进目录页
       （目录页点章节跳转、点顶部回书架），菜单「关闭」直接回书架（v0.8.1 起无返回图标）
 - [x] **P1.1 网络实现**：自写 HTTP/1.1（`getaddrinfo`、自管连接超时、Content-Length、
-      chunked、SSE 行解析）、严格 JSON、URL 编码；HTTPS 通过内置 mbedTLS 与 Mozilla 根证书校验域名证书，支持自定义 `tls_ca` 与显式 `insecure_tls`；Kindle 无 IPv6 内核，访问 IPv6-only 服务器可配置 `[server] proxy`（HTTP CONNECT）
+      chunked、SSE 行解析）、严格 JSON、URL 编码；HTTPS 通过内置 mbedTLS 与 Mozilla 根证书校验域名证书，支持自定义 `tls_ca` 与显式 `insecure_tls`
 - [ ] 上机复验 P1.1（v0.4.1）：真实服务器登录/书架/章节、翻页流畅；手机端读一段后 Kindle
       打开同书直接落到同一页附近；Kindle 读到另一页退出，手机端下拉/重进能看到新进度与百分比
 - [x] **P1.2 离线缓存**（v0.4.0）：书架、目录、章节、进度写入

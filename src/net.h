@@ -27,7 +27,6 @@ typedef struct {
     int read_timeout;
     int insecure_tls;
     char tls_ca[256]; /* optional extra PEM CA / self-signed certificate */
-    char proxy[256];   /* optional HTTP CONNECT proxy host:port */
 } lr_net;
 
 typedef struct {
@@ -48,11 +47,6 @@ int lr_net_init(lr_net *n, const char *server, const char *token,
 
 /* Sets HTTPS certificate policy after lr_net_init(). ca_file may be empty. */
 void lr_net_set_tls(lr_net *n, int insecure, const char *ca_file);
-
-/* Sets an optional HTTP CONNECT proxy (host:port or http://host:port) after
- * lr_net_init(). Empty disables the proxy. TLS is still negotiated end to end
- * with the target server through the proxy tunnel. */
-void lr_net_set_proxy(lr_net *n, const char *proxy);
 
 void lr_http_free(lr_http *r);
 
