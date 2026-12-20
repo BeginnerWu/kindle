@@ -1,7 +1,7 @@
 /*
  * hw.h — thin wrappers around the Kindle's Wi-Fi, front light and device
- * information. The app only depends on this small surface so the simulator
- * can supply deterministic stand-ins (sim/stubs_hw.c).
+ * information. The app only depends on this small surface so it can be
+ * backed by different implementations of the device I/O.
  */
 
 #ifndef LR_HW_H
