@@ -35,6 +35,12 @@
       "priority": 6,
       "action": "sh ./ipv6_probe.sh",
       "status": "enabled"
+    },
+    {
+      "name": "IPv6 内核状态检查（写日志）",
+      "priority": 7,
+      "action": "sh ./ipv6_diag.sh",
+      "status": "enabled"
     }
   ]
 }

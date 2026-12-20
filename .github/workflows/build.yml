@@ -139,6 +139,7 @@ jobs:
              package/extensions/lightreader/lightreader.sh \
              package/extensions/lightreader/probe.sh \
              package/extensions/lightreader/ipv6_probe.sh \
+             package/extensions/lightreader/ipv6_diag.sh \
              package/extensions/lightreader/fonts.sh \
              package/extensions/lightreader/showfile.sh \
              package/sample.txt \
@@ -149,7 +150,7 @@ jobs:
           cp package/fonts/wqy-microhei.ttc "$EXT/assets/fonts/"
           cp package/fonts/README.txt package/fonts/NOTICE.txt "$EXT/assets/fonts/"
           chmod 755 "$EXT/lightreader.sh" "$EXT/showfile.sh" "$EXT/probe.sh" \
-                    "$EXT/ipv6_probe.sh" "$EXT/fonts.sh"
+                    "$EXT/ipv6_probe.sh" "$EXT/ipv6_diag.sh" "$EXT/fonts.sh"
           chmod 755 "$EXT/bin/lightreader" "$EXT/bin/ipv6_probe"
           # Normalise line endings: the launcher must stay LF-only.
           find "$EXT" -name '*.sh' -exec sed -i 's/\r$//' {} +
