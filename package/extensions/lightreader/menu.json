@@ -47,6 +47,12 @@
       "priority": 8,
       "action": "sh ./kernel_backup.sh",
       "status": "enabled"
+    },
+    {
+      "name": "安装 IPv6 内核（需 CONFIRM）",
+      "priority": 9,
+      "action": "sh ./kernel_install.sh",
+      "status": "enabled"
     }
   ]
 }
