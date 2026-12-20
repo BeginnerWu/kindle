@@ -197,6 +197,18 @@ void lr_net_set_tls(lr_net *n, int insecure, const char *ca_file)
     }
 }
 
+void lr_net_set_proxy(lr_net *n, const char *proxy)
+{
+    if (!n) {
+        return;
+    }
+    if (proxy && proxy[0]) {
+        snprintf(n->proxy, sizeof(n->proxy), "%s", proxy);
+    } else {
+        n->proxy[0] = '\0';
+    }
+}
+
 void lr_http_free(lr_http *r)
 {
     if (!r) {
@@ -222,7 +234,8 @@ static int set_timeouts(int fd, int seconds)
     return setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0 ? -1 : 0;
 }
 
-static int connect_to(const lr_url *u, int timeout_s, char *err, size_t cap)
+static int connect_host(const char *host, int port_int, int timeout_s,
+                        int is_proxy, char *err, size_t cap)
 {
     struct addrinfo hints;
     struct addrinfo *res = NULL;
@@ -234,12 +247,13 @@ static int connect_to(const lr_url *u, int timeout_s, char *err, size_t cap)
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
-    snprintf(port, sizeof(port), "%d", u->port);
+    snprintf(port, sizeof(port), "%d", port_int);
 
-    rc = getaddrinfo(u->host, port, &hints, &res);
+    rc = getaddrinfo(host, port, &hints, &res);
     if (rc != 0) {
-        snprintf(err, cap, "cannot resolve %s: %s", u->host,
-                 rc == EAI_SYSTEM ? strerror(errno) : "lookup failed");
+        snprintf(err, cap, is_proxy ? "cannot resolve proxy %s: %s"
+                                    : "cannot resolve %s: %s",
+                 host, rc == EAI_SYSTEM ? strerror(errno) : "lookup failed");
         return -1;
     }
 
@@ -277,13 +291,16 @@ static int connect_to(const lr_url *u, int timeout_s, char *err, size_t cap)
             }
         }
         fcntl(fd, F_SETFL, flags);
-        lr_log("net: connected to %s:%s", u->host, port);
+        lr_log("net: connected to %s%s:%s", is_proxy ? "proxy " : "",
+               host, port);
         break;
     }
     freeaddrinfo(res);
 
     if (fd < 0) {
-        snprintf(err, cap, "cannot connect to %s:%d", u->host, u->port);
+        snprintf(err, cap, is_proxy ? "cannot connect to proxy %s:%d"
+                                    : "cannot connect to %s:%d",
+                 host, port_int);
         return -1;
     }
     if (set_timeouts(fd, timeout_s) != 0) {
@@ -311,6 +328,98 @@ static int write_all(int fd, const char *p, size_t n)
     return 0;
 }
 
+static int parse_proxy(const char *s, char *host, size_t hcap, int *port)
+{
+    lr_url u;
+
+    if (!s || !s[0] || lr_url_parse(s, &u) != 0 || u.tls) {
+        return -1;
+    }
+    if (u.path[0] != '/' || u.path[1] != '\0' || u.port <= 0 ||
+        u.port > 65535) {
+        return -1;
+    }
+    if (strlen(u.host) >= hcap) {
+        return -1;
+    }
+    strcpy(host, u.host);
+    *port = u.port;
+    return 0;
+}
+
+/* Establishes an HTTP CONNECT tunnel to host:port over an already-connected
+ * proxy socket. Reads the reply a byte at a time so no TLS bytes can be
+ * consumed accidentally. */
+static int proxy_tunnel(int fd, const char *host, int port, char *err,
+                        size_t cap)
+{
+    char authority[192];
+    char req[256];
+    char buf[1024];
+    size_t n = 0;
+    int rn;
+    int status = 0;
+    ssize_t r;
+
+    if (strchr(host, ':')) {
+        snprintf(authority, sizeof(authority), "[%s]", host);
+    } else {
+        snprintf(authority, sizeof(authority), "%s", host);
+    }
+    rn = snprintf(req, sizeof(req),
+                  "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n",
+                  authority, port, authority, port);
+    if (rn <= 0 || (size_t)rn >= sizeof(req)) {
+        snprintf(err, cap, "proxy request too long");
+        return -1;
+    }
+    if (write_all(fd, req, (size_t)rn) != 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            snprintf(err, cap, "proxy CONNECT timed out");
+        } else {
+            snprintf(err, cap, "proxy write failed: %s", strerror(errno));
+        }
+        return -1;
+    }
+    while (n + 1 < sizeof(buf)) {
+        r = recv(fd, buf + n, 1, 0);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                snprintf(err, cap, "proxy CONNECT timed out");
+            } else {
+                snprintf(err, cap, "proxy read failed: %s",
+                         strerror(errno));
+            }
+            return -1;
+        }
+        if (r == 0) {
+            snprintf(err, cap, "proxy closed before CONNECT reply");
+            return -1;
+        }
+        n++;
+        buf[n] = '\0';
+        if (n >= 4 && memcmp(buf + n - 4, "\r\n\r\n", 4) == 0) {
+            break;
+        }
+    }
+    if (n < 4 || strstr(buf, "\r\n\r\n") == NULL) {
+        snprintf(err, cap, "proxy CONNECT reply too large");
+        return -1;
+    }
+    if (sscanf(buf, "HTTP/%*s %d", &status) != 1) {
+        snprintf(err, cap, "invalid proxy CONNECT reply");
+        return -1;
+    }
+    if (status < 200 || status >= 300) {
+        snprintf(err, cap, "proxy CONNECT failed: HTTP %d", status);
+        return -1;
+    }
+    return 0;
+}
+
 typedef struct {
     int fd;
     lr_tls *tls;
@@ -324,9 +433,28 @@ static int conn_open(lr_conn *c, const lr_net *n, char *err, size_t cap)
 
     memset(c, 0, sizeof(*c));
     c->fd = -1;
-    fd = connect_to(&n->u, n->connect_timeout, err, cap);
-    if (fd < 0) {
-        return -1;
+    if (n->proxy[0]) {
+        char phost[128];
+        int pport = 0;
+
+        if (parse_proxy(n->proxy, phost, sizeof(phost), &pport) != 0) {
+            snprintf(err, cap, "invalid proxy %s", n->proxy);
+            return -1;
+        }
+        fd = connect_host(phost, pport, n->connect_timeout, 1, err, cap);
+        if (fd < 0) {
+            return -1;
+        }
+        if (proxy_tunnel(fd, n->u.host, n->u.port, err, cap) != 0) {
+            close(fd);
+            return -1;
+        }
+    } else {
+        fd = connect_host(n->u.host, n->u.port, n->connect_timeout, 0, err,
+                          cap);
+        if (fd < 0) {
+            return -1;
+        }
     }
     c->fd = fd;
     if (n->u.tls) {

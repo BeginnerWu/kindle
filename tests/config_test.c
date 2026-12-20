@@ -50,6 +50,7 @@ int main(void)
                           "[server]\n"
                           "url = http://example.test\n"
                           "username = reader\n"
+                          "proxy = http://192.168.1.2:3128\n"
                           "\n"
                           "[reader]\n"
                           "font = \n"
@@ -83,6 +84,8 @@ int main(void)
     expect(lr_config_load(&cfg, path) == 0, "load after save");
     expect(cfg.font_size == 44, "loaded size is 44");
     expect(strcmp(cfg.server, "http://example.test") == 0, "loaded server url");
+    expect(strcmp(cfg.proxy, "http://192.168.1.2:3128") == 0,
+           "loaded proxy");
     expect(cfg.line_height > 1.6f && cfg.line_height < 1.7f,
            "loaded line_height");
 

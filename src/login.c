@@ -298,6 +298,7 @@ int lr_login_show(lr_screen *scr, lr_config *cfg, const char *config_path,
                 continue;
             }
             lr_net_set_tls(&net, cfg->insecure_tls, cfg->tls_ca);
+            lr_net_set_proxy(&net, cfg->proxy);
             login_paint(scr, cfg, ftitle, fui, heading ? heading : "登录",
                         server, user, pass, msg, 1, allow_cancel);
             err[0] = '\0';

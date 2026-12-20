@@ -4481,6 +4481,7 @@ static int app_qp_apply_account(void *ctx, char *msg, size_t cap)
         return -1;
     }
     lr_net_set_tls(&a->net, a->cfg->insecure_tls, a->cfg->tls_ca);
+    lr_net_set_proxy(&a->net, a->cfg->proxy);
     a->err[0] = '\0';
     if (lr_api_login(&a->net, a->cfg->user, a->cfg->pass, a->err,
                      sizeof(a->err)) != 0) {
@@ -4579,6 +4580,7 @@ int lr_app_run(lr_config *cfg)
             }
         }
         lr_net_set_tls(&a.net, cfg->insecure_tls, cfg->tls_ca);
+        lr_net_set_proxy(&a.net, cfg->proxy);
         if (logged && a.net.token[0]) {
             a.skip_login_once = 1;
         }

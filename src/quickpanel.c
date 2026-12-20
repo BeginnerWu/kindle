@@ -1959,6 +1959,7 @@ static int server_tap(int x, int y)
         return 1;
     }
     lr_net_set_tls(&tmp, g.cfg->insecure_tls, g.cfg->tls_ca);
+    lr_net_set_proxy(&tmp, g.cfg->proxy);
     snprintf(g.cfg->server, sizeof(g.cfg->server), "%s", url);
     save_server_or_user();
     return 1;

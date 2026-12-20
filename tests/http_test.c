@@ -319,6 +319,145 @@ static int start_server(fake_server *s, pthread_t *th, int requests)
     return 0;
 }
 
+typedef struct {
+    int fd;
+    int port;
+    int connections;
+} fake_proxy;
+
+/* Minimal HTTP CONNECT proxy: accepts one tunnel to 127.0.0.1:<port> and
+ * relays bytes both ways until the server closes. */
+static void *proxy_main(void *arg)
+{
+    fake_proxy *p = (fake_proxy *)arg;
+    struct pollfd pfd;
+    int cfd;
+    int tfd;
+    char buf[1024];
+    size_t len = 0;
+    char authority[128];
+    char *colon;
+    int tport;
+    struct sockaddr_in addr;
+    int client_open = 1;
+    int target_open = 1;
+
+    pfd.fd = p->fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 5000) <= 0) {
+        return NULL;
+    }
+    cfd = accept(p->fd, NULL, NULL);
+    if (cfd < 0) {
+        return NULL;
+    }
+    p->connections++;
+    while (len + 1 < sizeof(buf)) {
+        ssize_t r = recv(cfd, buf + len, 1, 0);
+
+        if (r <= 0) {
+            close(cfd);
+            return NULL;
+        }
+        len++;
+        buf[len] = '\0';
+        if (len >= 4 && memcmp(buf + len - 4, "\r\n\r\n", 4) == 0) {
+            break;
+        }
+    }
+    authority[0] = '\0';
+    if (sscanf(buf, "CONNECT %127s", authority) != 1) {
+        close(cfd);
+        return NULL;
+    }
+    colon = strrchr(authority, ':');
+    if (!colon) {
+        close(cfd);
+        return NULL;
+    }
+    tport = atoi(colon + 1);
+    tfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (tfd < 0) {
+        close(cfd);
+        return NULL;
+    }
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((unsigned short)tport);
+    if (connect(tfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(tfd);
+        close(cfd);
+        return NULL;
+    }
+    send_all(cfd, "HTTP/1.1 200 Connection established\r\n\r\n", 39);
+    while (client_open || target_open) {
+        struct pollfd fds[2];
+        int rc;
+
+        fds[0].fd = client_open ? cfd : -1;
+        fds[0].events = POLLIN;
+        fds[0].revents = 0;
+        fds[1].fd = target_open ? tfd : -1;
+        fds[1].events = POLLIN;
+        fds[1].revents = 0;
+        rc = poll(fds, 2, 5000);
+        if (rc <= 0) {
+            break;
+        }
+        if (fds[0].revents & (POLLIN | POLLHUP)) {
+            ssize_t r = recv(cfd, buf, sizeof(buf), 0);
+
+            if (r <= 0) {
+                client_open = 0;
+            } else if (target_open) {
+                send_all(tfd, buf, (size_t)r);
+            }
+        }
+        if (fds[1].revents & (POLLIN | POLLHUP)) {
+            ssize_t r = recv(tfd, buf, sizeof(buf), 0);
+
+            if (r <= 0) {
+                target_open = 0;
+            } else if (client_open) {
+                send_all(cfd, buf, (size_t)r);
+            }
+        }
+    }
+    close(tfd);
+    close(cfd);
+    return NULL;
+}
+
+static int start_proxy(fake_proxy *p, pthread_t *th)
+{
+    struct sockaddr_in addr;
+    socklen_t alen = sizeof(addr);
+    int one = 1;
+
+    memset(p, 0, sizeof(*p));
+    p->fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (p->fd < 0) {
+        return -1;
+    }
+    setsockopt(p->fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(p->fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+        listen(p->fd, 4) != 0 ||
+        getsockname(p->fd, (struct sockaddr *)&addr, &alen) != 0) {
+        return -1;
+    }
+    p->port = (int)ntohs(addr.sin_port);
+    if (pthread_create(th, NULL, proxy_main, p) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
 static void test_url_parse(void)
 {
     lr_url u;
@@ -346,8 +485,11 @@ static void test_url_parse(void)
 int main(void)
 {
     fake_server srv;
+    fake_proxy proxy;
     pthread_t th;
+    pthread_t pth;
     char server[64];
+    char proxy_url[64];
     lr_net net;
     lr_http r;
     char err[256];
@@ -355,11 +497,16 @@ int main(void)
 
     test_url_parse();
 
-    if (start_server(&srv, &th, 13) != 0) {
+    if (start_server(&srv, &th, 14) != 0) {
         printf("http_test: cannot start the local server\n");
         return 1;
     }
+    if (start_proxy(&proxy, &pth) != 0) {
+        printf("http_test: cannot start the local proxy\n");
+        return 1;
+    }
     snprintf(server, sizeof(server), "127.0.0.1:%d", srv.port);
+    snprintf(proxy_url, sizeof(proxy_url), "http://127.0.0.1:%d", proxy.port);
 
     expect(lr_net_init(&net, server, "tok123", 2, 5) == 0, "net init");
 
@@ -456,6 +603,24 @@ int main(void)
         }
     }
 
+    /* Request through an HTTP CONNECT proxy: the tunnel carries the same HTTP
+     * bytes, and TLS (when used) still runs end to end with the target host. */
+    {
+        lr_net pnet;
+
+        expect(lr_net_init(&pnet, server, "tok123", 2, 5) == 0,
+               "proxy net init");
+        lr_net_set_proxy(&pnet, proxy_url);
+        ok = lr_http_do(&pnet, "GET", "/json", NULL, NULL, &r, err,
+                        sizeof(err)) == 0;
+        expect(ok && r.status == 200 && strstr(r.body, "\"ok\":true") != NULL,
+               "request travels through CONNECT proxy");
+        expect(proxy.connections == 1, "proxy was used once");
+        if (ok) {
+            lr_http_free(&r);
+        }
+    }
+
     /* Streaming download: full body, Range resume, Range ignored, 404. */
     {
         const char *path = "lr_http_test_dl.tmp";
@@ -545,6 +710,7 @@ int main(void)
     }
 
     pthread_join(th, NULL);
+    pthread_join(pth, NULL);
 
     if (g_fail) {
         printf("http_test: %d failure(s)\n", g_fail);

@@ -142,7 +142,7 @@ notepad "E:\lightreader\config.ini"
 （`config.ini.example` 默认就是这种状态），首次启动会直接显示登录页，用屏内键盘填好三项并登录成功后
 自动把三键写回 `config.ini`，之后启动自动登录、不再询问。仍可提前用 USB 填好这三个键（或只填 `url`，
 到设备上再输入账号密码）。`url` 用局域网 IP（`http://192.168.32.10:58082`），不要写 `lr.local`——
-Kindle 的 DNS 可能解析不了；支持 `http://` 和 `https://`（默认用内置 Mozilla CA 校验证书，私有 CA 可配置 `tls_ca`，明确信任的内网自签服务可配置 `insecure_tls = 1` 跳过校验）。若把 `url` 也留空，
+Kindle 的 DNS 可能解析不了；支持 `http://` 和 `https://`（默认用内置 Mozilla CA 校验证书，私有 CA 可配置 `tls_ca`，明确信任的内网自签服务可配置 `insecure_tls = 1` 跳过校验）。Kindle 内核不带 IPv6，若服务器只有 IPv6 域名，可在同一局域网有 IPv6 的电脑上运行仓库自带的 `python tools/lan_proxy.py 3128`（或路由器上的 HTTP CONNECT 代理），并在 `config.ini` 的 `[server]` 下设置 `proxy = 192.168.x.x:3128`（填电脑的局域网 IPv4，TLS 仍端到端校验原域名）。若把 `url` 也留空，
 则按本地模式打开 `sample.txt`（`lightreader --local` 同效）。
 
 ### 2.3 安全弹出

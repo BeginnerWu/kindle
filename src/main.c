@@ -144,6 +144,7 @@ static int api_selftest(lr_config *cfg)
         return 1;
     }
     lr_net_set_tls(&net, cfg->insecure_tls, cfg->tls_ca);
+    lr_net_set_proxy(&net, cfg->proxy);
     printf("api: server=%s user=%s pass=%lu bytes\n", net.base,
            cfg->user[0] ? cfg->user : "(unset)",
            (unsigned long)strlen(cfg->pass));
