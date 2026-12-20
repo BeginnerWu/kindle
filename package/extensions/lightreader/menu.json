@@ -53,6 +53,12 @@
       "priority": 9,
       "action": "sh ./kernel_install.sh",
       "status": "enabled"
+    },
+    {
+      "name": "IPv6 内核安装前检查（只读）",
+      "priority": 10,
+      "action": "sh ./kernel_preflight.sh",
+      "status": "enabled"
     }
   ]
 }
