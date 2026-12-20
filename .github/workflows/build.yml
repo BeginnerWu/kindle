@@ -57,6 +57,85 @@ jobs:
           # check against the runner's own fonts; output is informational.
           ./build-host/lightreader --fonts | head -n 15 || true
 
+  kernel:
+    needs: host
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install kernel build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential bison flex bc libssl-dev kmod u-boot-tools \
+            zstd file binutils ca-certificates
+
+      - name: Cache Kindle toolchain
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/.toolchain
+          key: koxtoolchain-${{ env.KO_VERSION }}-${{ env.KO_ASSET }}
+
+      - name: Download Kindle toolchain
+        run: |
+          set -eux
+          mkdir -p .toolchain
+
+          find_gcc() {
+            find .toolchain -path "*/x-tools/*/bin/${TOOLCHAIN_PREFIX}-gcc" -print 2>/dev/null | head -n 1
+          }
+
+          GCC=$(find_gcc || true)
+          if [ -z "${GCC:-}" ]; then
+            curl -fL --retry 3 --retry-delay 2 -o toolchain.tar.zst \
+              "https://github.com/koreader/koxtoolchain/releases/download/${KO_VERSION}/${KO_ASSET}"
+            zstd -d -q toolchain.tar.zst -o toolchain.tar
+            tar -xf toolchain.tar -C .toolchain
+            rm -f toolchain.tar toolchain.tar.zst
+            GCC=$(find_gcc || true)
+          fi
+
+          if [ -z "${GCC:-}" ]; then
+            echo "toolchain layout unexpected:" >&2
+            find .toolchain -maxdepth 4 -type d >&2
+            exit 1
+          fi
+          echo "compiler: $GCC"
+          dirname "$GCC" >> "$GITHUB_PATH"
+
+      - name: Check toolchain
+        run: |
+          set -eux
+          command -v "${TOOLCHAIN_PREFIX}-gcc"
+          "${TOOLCHAIN_PREFIX}-gcc" --version | head -n 1
+
+      - name: Build IPv6 kernel and modules
+        run: bash tools/ipv6_kernel/build.sh build-ipv6-kernel/out
+
+      - name: Inspect kernel image
+        run: |
+          set -eux
+          cat build-ipv6-kernel/out/build-info.txt
+          file build-ipv6-kernel/out/uImage
+          mkimage -l build-ipv6-kernel/out/uImage
+          sha256sum build-ipv6-kernel/out/uImage
+          grep -E '^CONFIG_(IPV6|LOCALVERSION|FB_MXC_EINK)' \
+            build-ipv6-kernel/out/config-ipv6
+          find build-ipv6-kernel/out/modules -name '*.ko' | sort
+          echo "module count: $(find build-ipv6-kernel/out/modules -name '*.ko' | wc -l)"
+
+      - name: Upload IPv6 kernel artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: lightreader-ipv6-kernel
+          path: |
+            build-ipv6-kernel/out/uImage
+            build-ipv6-kernel/out/zImage
+            build-ipv6-kernel/out/config-ipv6
+            build-ipv6-kernel/out/build-info.txt
+            build-ipv6-kernel/out/modules
+          if-no-files-found: error
+
   kindle:
     needs: host
     runs-on: ubuntu-24.04

@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# Build a PW3 3.0.35-lab126 kernel with IPv6 enabled from the device's exact
+# /proc/config.gz plus built-in IPv6.  Outputs uImage, modules, and checks.
+#
+# Usage:
+#   tools/ipv6_kernel/build.sh [output-dir]
+#
+# Environment:
+#   IPV6_KERNEL_WORK   working directory (default: build-ipv6-kernel)
+#   CROSS_COMPILE      cross prefix (default: arm-kindlepw2-linux-gnueabi-)
+
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+WORK=${IPV6_KERNEL_WORK:-"$ROOT/build-ipv6-kernel"}
+OUT=${1:-"$WORK/out"}
+SRC="$WORK/linux"
+CROSS_COMPILE=${CROSS_COMPILE:-arm-kindlepw2-linux-gnueabi-}
+KERNEL_REPO="paper42/kindle-linux-3.0.35-lab126"
+KERNEL_COMMIT="72b2d4387d5732f2a323dd4e9c37779017a4695f"
+CONFIG_SRC="$ROOT/tools/ipv6_kernel/wario-5.16.2.1.1.config"
+JOBS=${JOBS:-$(nproc)}
+
+mkdir -p "$WORK" "$OUT"
+
+if [ ! -f "$SRC/Makefile" ]; then
+    echo "== downloading kernel source $KERNEL_REPO@$KERNEL_COMMIT"
+    curl -fL --retry 3 --retry-delay 2 -o "$WORK/kernel.tar.gz" \
+        "https://codeload.github.com/$KERNEL_REPO/tar.gz/$KERNEL_COMMIT"
+    rm -rf "$SRC"
+    tar -xzf "$WORK/kernel.tar.gz" -C "$WORK"
+    mv "$WORK/kindle-linux-3.0.35-lab126-$KERNEL_COMMIT" "$SRC"
+fi
+
+# The Kindle cross toolchain is GCC 14; Linux 3.0 only ships compiler headers
+# through GCC 9 (plus the repo's GCC 11 shim).  All recent GCCs use the same
+# compiler-gccN.h definitions.
+for v in 12 13 14 15 16; do
+    if [ ! -f "$SRC/include/linux/compiler-gcc$v.h" ]; then
+        printf '#include <linux/compiler-gccN.h>\n' \
+            > "$SRC/include/linux/compiler-gcc$v.h"
+    fi
+done
+
+# Start from the exact running-kernel config and enable only core IPv6.
+cp "$CONFIG_SRC" "$SRC/.config"
+python3 - "$SRC/.config" <<'PY'
+import sys
+
+path = sys.argv[1]
+lines = open(path, encoding="utf-8").read().splitlines()
+out = []
+for line in lines:
+    if line.strip() == "# CONFIG_IPV6 is not set":
+        continue
+    if line.startswith("CONFIG_IPV6=") or line.startswith("# CONFIG_IPV6_"):
+        continue
+    out.append(line)
+out.append("CONFIG_IPV6=y")
+open(path, "w", encoding="utf-8").write("\n".join(out) + "\n")
+PY
+
+echo "== oldconfig"
+set +o pipefail
+yes '' | make -C "$SRC" ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" oldconfig \
+    > "$OUT/oldconfig.log" 2>&1
+rc=$?
+set -o pipefail
+if [ "$rc" -ne 0 ]; then
+    tail -n 120 "$OUT/oldconfig.log"
+    exit "$rc"
+fi
+if ! grep -q '^CONFIG_IPV6=y$' "$SRC/.config"; then
+    echo "ERROR: CONFIG_IPV6=y not present after oldconfig"
+    tail -n 80 "$OUT/oldconfig.log"
+    exit 1
+fi
+cp "$SRC/.config" "$OUT/config-ipv6"
+
+echo "== building uImage + modules (jobs=$JOBS)"
+# -fcommon: Linux 3.0 predates GCC 10's -fno-common default.
+make -C "$SRC" -j"$JOBS" ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" \
+    LOCALVERSION= KCFLAGS="-fcommon" uImage modules \
+    2>&1 | tee "$OUT/build.log"
+
+if [ ! -f "$SRC/arch/arm/boot/uImage" ]; then
+    echo "ERROR: uImage was not produced"
+    exit 1
+fi
+
+cp "$SRC/arch/arm/boot/uImage" "$OUT/uImage"
+cp "$SRC/arch/arm/boot/zImage" "$OUT/zImage"
+
+# Verify version string and uImage header expected by the stock PW3 boot chain.
+python3 - "$SRC" "$OUT/uImage" "$OUT/build-info.txt" <<'PY'
+import hashlib
+import re
+import struct
+import sys
+from pathlib import Path
+
+src = Path(sys.argv[1])
+uimage_path = Path(sys.argv[2])
+info_path = Path(sys.argv[3])
+
+uts = (src / "include/generated/utsrelease.h").read_text(encoding="utf-8")
+m = re.search(r'UTS_RELEASE "([^"]+)"', uts)
+release = m.group(1) if m else "?"
+if release != "3.0.35-lab126":
+    print("ERROR: unexpected UTS_RELEASE:", release)
+    sys.exit(1)
+
+b = uimage_path.read_bytes()
+magic, hcrc, timestamp, size, load, entry, dcrc, os_, arch, typ, comp = \
+    struct.unpack(">IIIIIIIBBBB", b[:32])
+name = b[32:64].split(b"\0", 1)[0].decode("ascii", "replace")
+if magic != 0x27051956:
+    print("ERROR: bad uImage magic: %08x" % magic)
+    sys.exit(1)
+if name != "Linux-3.0.35-lab126":
+    print("ERROR: unexpected uImage name:", repr(name))
+    sys.exit(1)
+if load != 0x80008000 or entry != 0x80008000:
+    print("ERROR: unexpected load/entry: %08x/%08x" % (load, entry))
+    sys.exit(1)
+
+info = [
+    "release=%s" % release,
+    "uImage_name=%s" % name,
+    "load=0x%08x" % load,
+    "entry=0x%08x" % entry,
+    "data_size=%d" % size,
+    "file_size=%d" % len(b),
+    "uImage_sha256=%s" % hashlib.sha256(b).hexdigest(),
+]
+info_path.write_text("\n".join(info) + "\n", encoding="utf-8")
+print("\n".join(info))
+PY
+
+# Collect the external modules built with the same config (all =m entries).
+rm -rf "$OUT/modules"
+mkdir -p "$OUT/modules"
+find "$SRC" -name '*.ko' -print0 | while IFS= read -r -d '' ko; do
+    rel=${ko#"$SRC"/}
+    mkdir -p "$OUT/modules/$(dirname "$rel")"
+    cp "$ko" "$OUT/modules/$rel"
+done
+if command -v modinfo >/dev/null 2>&1; then
+    modinfo "$OUT/modules/drivers/video/mxc/mxc_epdc_fb.ko" 2>/dev/null \
+        | tee -a "$OUT/build-info.txt" || true
+fi
+echo "== done: $OUT"
