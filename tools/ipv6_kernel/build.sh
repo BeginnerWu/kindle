@@ -42,6 +42,35 @@ for v in 12 13 14 15 16; do
     fi
 done
 
+# Small source compatibility fixes for modern toolchains (GCC 14 / binutils):
+#  - Amazon's arch_idle_with_workaround() has an untyped K&R parameter.
+#  - Old ARM asm used "#alloc/#execinstr/#object/#function" GAS syntax that
+#    current binutils rejects.
+python3 - "$SRC" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+system_c = root / "arch/arm/mach-mx6/system.c"
+s = system_c.read_text(encoding="utf-8", errors="replace")
+s2 = s.replace("void arch_idle_with_workaround(cpu)",
+               "void arch_idle_with_workaround(int cpu)")
+if s2 != s:
+    system_c.write_text(s2, encoding="utf-8")
+
+for p in list(root.rglob("*.S")) + list(root.rglob("*.s")):
+    s = p.read_text(encoding="utf-8", errors="replace")
+    o = s
+    s = re.sub(r"(\.type\s+\S+\s*,\s*)#object\b", r"\1%object", s)
+    s = re.sub(r"(\.type\s+\S+\s*,\s*)#function\b", r"\1%function", s)
+    s = re.sub(r"(\.section\s+[^,\n]+,\s*)#alloc\s*,\s*#execinstr\b",
+               r'\1"ax"', s)
+    s = re.sub(r"(\.section\s+[^,\n]+,\s*)#alloc\b", r'\1"a"', s)
+    if s != o:
+        p.write_text(s, encoding="utf-8")
+PY
+
 # Start from the exact running-kernel config and enable only core IPv6.
 cp "$CONFIG_SRC" "$SRC/.config"
 python3 - "$SRC/.config" <<'PY'
@@ -80,7 +109,9 @@ cp "$SRC/.config" "$OUT/config-ipv6"
 echo "== building uImage + modules (jobs=$JOBS)"
 # -fcommon: Linux 3.0 predates GCC 10's -fno-common default.
 make -C "$SRC" -j"$JOBS" ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" \
-    LOCALVERSION= KCFLAGS="-fcommon" uImage modules \
+    LOCALVERSION= \
+    KCFLAGS="-fcommon -Wno-error=implicit-int -Wno-error=implicit-function-declaration -Wno-error=incompatible-pointer-types -Wno-error=int-conversion" \
+    uImage modules \
     2>&1 | tee "$OUT/build.log"
 
 if [ ! -f "$SRC/arch/arm/boot/uImage" ]; then
