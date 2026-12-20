@@ -292,7 +292,7 @@ static int wpa_status_value(const char *buf, const char *key, char *out,
     return -1;
 }
 
-void lr_hw_wifi_current(char *ssid, size_t cap, int *connected)
+static int wpa_status_ssid(char *ssid, size_t cap)
 {
     char buf[2048];
     char name[128];
@@ -300,37 +300,60 @@ void lr_hw_wifi_current(char *ssid, size_t cap, int *connected)
     if (ssid && cap) {
         ssid[0] = '\0';
     }
-    if (connected) {
-        *connected = 0;
-    }
     name[0] = '\0';
     if (run_cmd("wpa_cli -i wlan0 status 2>/dev/null", buf, sizeof(buf)) ==
-        0) {
-        if (strstr(buf, "wpa_state=COMPLETED") &&
-            wpa_status_value(buf, "ssid=", name, sizeof(name)) == 0 &&
-            name[0]) {
-            if (connected) {
-                *connected = 1;
-            }
-            if (ssid && cap) {
-                snprintf(ssid, cap, "%s", name);
-            }
-            return;
+            0 &&
+        strstr(buf, "wpa_state=COMPLETED") &&
+        wpa_status_value(buf, "ssid=", name, sizeof(name)) == 0 && name[0]) {
+        if (ssid && cap) {
+            snprintf(ssid, cap, "%s", name);
         }
+        return 1;
     }
+    return 0;
+}
+
+static int lipc_wifi_ssid(char *ssid, size_t cap)
+{
+    char buf[2048];
+
+    if (ssid && cap) {
+        ssid[0] = '\0';
+    }
+    buf[0] = '\0';
     if (run_cmd("lipc-get-prop com.lab126.wifid ssid 2>/dev/null", buf,
                 sizeof(buf)) == 0 && buf[0]) {
         if (ssid && cap) {
             snprintf(ssid, cap, "%s", buf);
         }
-        if (connected) {
-            *connected = 1;
-        }
-    } else if (run_cmd("lipc-get-prop com.lab126.wifid currentEssid "
-                       "2>/dev/null", buf, sizeof(buf)) == 0 && buf[0]) {
+        return 1;
+    }
+    buf[0] = '\0';
+    if (run_cmd("lipc-get-prop com.lab126.wifid currentEssid 2>/dev/null",
+                buf, sizeof(buf)) == 0 && buf[0]) {
         if (ssid && cap) {
             snprintf(ssid, cap, "%s", buf);
         }
+        return 1;
+    }
+    return 0;
+}
+
+void lr_hw_wifi_current(char *ssid, size_t cap, int *connected)
+{
+    if (ssid && cap) {
+        ssid[0] = '\0';
+    }
+    if (connected) {
+        *connected = 0;
+    }
+    if (wpa_status_ssid(ssid, cap)) {
+        if (connected) {
+            *connected = 1;
+        }
+        return;
+    }
+    if (lipc_wifi_ssid(ssid, cap)) {
         if (connected) {
             *connected = 1;
         }
@@ -499,16 +522,94 @@ static void sh_quote(const char *in, char *out, size_t cap)
     out[k] = '\0';
 }
 
+/* wpa_cli reports protocol failures ("FAIL") on stdout but still exits 0,
+ * so check the reply text instead of just the process status. */
+static int wpa_reply_ok(const char *buf)
+{
+    const char *p = buf;
+
+    while (p && *p) {
+        const char *s;
+        const char *e;
+
+        while (*p && isspace((unsigned char)*p)) {
+            p++;
+        }
+        if (!*p) {
+            break;
+        }
+        s = p;
+        while (*p && !isspace((unsigned char)*p)) {
+            p++;
+        }
+        e = p;
+        if (e - s == 2 && s[0] == 'O' && s[1] == 'K') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int run_wpa_ok(const char *cmd)
+{
+    char buf[512];
+
+    if (run_cmd(cmd, buf, sizeof(buf)) != 0) {
+        return -1;
+    }
+    return wpa_reply_ok(buf) ? 0 : -1;
+}
+
+static int parse_wpa_network_id(const char *buf)
+{
+    const char *p = buf;
+
+    while (p && *p) {
+        const char *e = strchr(p, '\n');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        size_t i;
+
+        while (n > 0 && isspace((unsigned char)p[n - 1])) {
+            n--;
+        }
+        i = 0;
+        while (i < n && isspace((unsigned char)p[i])) {
+            i++;
+        }
+        if (i < n) {
+            size_t j;
+            int digits = 1;
+
+            for (j = i; j < n; j++) {
+                if (!isdigit((unsigned char)p[j])) {
+                    digits = 0;
+                    break;
+                }
+            }
+            if (digits) {
+                return atoi(p + i);
+            }
+        }
+        if (!e) {
+            break;
+        }
+        p = e + 1;
+    }
+    return -1;
+}
+
 int lr_hw_wifi_connect(const char *ssid, const char *password, int locked,
                        char *err, size_t cap)
 {
-    char idbuf[64];
+    char idbuf[256];
     char arg[512];
     char inner[256];
     char quoted[1024];
     char cmd[1400];
+    char cur[128];
     int id;
     int rc;
+    int attempt;
 
     if (!ssid || !ssid[0]) {
         snprintf(err, cap, "网络名称为空");
@@ -528,8 +629,12 @@ int lr_hw_wifi_connect(const char *ssid, const char *password, int locked,
     }
     lr_hw_wifi_set_enabled(1);
     if (run_cmd("wpa_cli -i wlan0 add_network 2>/dev/null", idbuf,
-                sizeof(idbuf)) != 0 ||
-        sscanf(idbuf, "%d", &id) != 1 || id < 0) {
+                sizeof(idbuf)) != 0) {
+        snprintf(err, cap, "无法添加网络配置");
+        return -1;
+    }
+    id = parse_wpa_network_id(idbuf);
+    if (id < 0) {
         snprintf(err, cap, "无法添加网络配置");
         return -1;
     }
@@ -539,34 +644,57 @@ int lr_hw_wifi_connect(const char *ssid, const char *password, int locked,
     snprintf(cmd, sizeof(cmd),
              "wpa_cli -i wlan0 set_network %d ssid %s >/dev/null 2>&1", id,
              quoted);
-    rc = run_cmd(cmd, NULL, 0);
+    rc = run_wpa_ok(cmd);
     arg[0] = '\0';
     if (rc == 0 && !locked) {
         snprintf(cmd, sizeof(cmd),
                  "wpa_cli -i wlan0 set_network %d key_mgmt NONE "
                  ">/dev/null 2>&1", id);
-        rc = run_cmd(cmd, NULL, 0);
+        rc = run_wpa_ok(cmd);
     } else if (rc == 0 && locked) {
         snprintf(inner, sizeof(inner), "\"%s\"", password ? password : "");
         sh_quote(inner, arg, sizeof(arg));
         snprintf(cmd, sizeof(cmd),
                  "wpa_cli -i wlan0 set_network %d psk %s >/dev/null 2>&1",
                  id, arg);
-        rc = run_cmd(cmd, NULL, 0);
+        rc = run_wpa_ok(cmd);
     }
     if (rc == 0) {
         snprintf(cmd, sizeof(cmd),
                  "wpa_cli -i wlan0 select_network %d >/dev/null 2>&1", id);
-        rc = run_cmd(cmd, NULL, 0);
+        rc = run_wpa_ok(cmd);
     }
     if (rc == 0) {
+        snprintf(cmd, sizeof(cmd),
+                 "wpa_cli -i wlan0 enable_network %d >/dev/null 2>&1", id);
+        run_cmd(cmd, NULL, 0);
         run_cmd("wpa_cli -i wlan0 save_config >/dev/null 2>&1", NULL, 0);
+        run_cmd("wpa_cli -i wlan0 reassociate >/dev/null 2>&1", NULL, 0);
     }
     if (rc != 0) {
         snprintf(err, cap, "连接失败");
         return -1;
     }
-    return 0;
+    /* select_network only starts the association; wait until the link has
+     * actually completed before reporting success or refreshing the UI. */
+    for (attempt = 0; attempt < 24; attempt++) {
+        usleep(attempt == 0 ? 150000 : 250000);
+        cur[0] = '\0';
+        if (wpa_status_ssid(cur, sizeof(cur)) && strcmp(cur, ssid) == 0) {
+            return 0;
+        }
+        if (attempt == 4) {
+            run_cmd("wpa_cli -i wlan0 reassociate >/dev/null 2>&1", NULL, 0);
+        }
+        if ((attempt & 3) == 3) {
+            cur[0] = '\0';
+            if (lipc_wifi_ssid(cur, sizeof(cur)) && strcmp(cur, ssid) == 0) {
+                return 0;
+            }
+        }
+    }
+    snprintf(err, cap, "连接超时，请检查密码或信号");
+    return -1;
 }
 
 /* ---- device information / storage --------------------------------------- */

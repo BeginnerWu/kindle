@@ -726,8 +726,8 @@ static void paint_main(lr_canvas *c)
     wifi_status_text(wbuf, sizeof(wbuf));
     paint_tile(c, m + tw + 24, y1, tw, th, "Wi-Fi", wbuf, IC_WIFI, 0, -1,
                1);
-    paint_tile(c, m, y2, tw, th, "设置", "Wi-Fi、账号、系统", IC_GEAR, 0,
-               -1, 1);
+    paint_tile(c, m, y2, tw, th, "设置", "服务器、账号、休眠、缓存等",
+               IC_GEAR, 0, -1, 1);
     paint_tile(c, m + tw + 24, y2, tw, th, "同步", "获取最新书架与进度",
                IC_SYNC, 0, -1, 1);
 
@@ -1783,9 +1783,10 @@ static void wifi_connect_to(const lr_wifi_net *n)
     char pass[128];
     char err[160];
     int locked = n->locked;
+    int i;
 
     if (n->current && g.wifi_connected) {
-        snprintf(g.notice, sizeof(g.notice), "已连接 %s", n->ssid);
+        snprintf(g.notice, sizeof(g.notice), "已连接 · %s", n->ssid);
         return;
     }
     pass[0] = '\0';
@@ -1799,15 +1800,19 @@ static void wifi_connect_to(const lr_wifi_net *n)
     snprintf(g.notice, sizeof(g.notice), "%s", "正在连接…");
     qp_paint();
     if (lr_hw_wifi_connect(n->ssid, pass, locked, err, sizeof(err)) == 0) {
-        int i;
-
-        for (i = 0; i < g.nnets; i++) {
-            g.nets[i].current = strcmp(g.nets[i].ssid, n->ssid) == 0;
-        }
-        snprintf(g.notice, sizeof(g.notice), "已连接 %s", n->ssid);
         refresh_wifi_state();
-        load_networks(); /* keep the connection notice, even if rescans fail */
+        for (i = 0; i < g.nnets; i++) {
+            g.nets[i].current =
+                g.wifi_connected && strcmp(g.nets[i].ssid, g.wifi_ssid) == 0;
+        }
+        snprintf(g.notice, sizeof(g.notice), "已连接 · %s",
+                 g.wifi_ssid[0] ? g.wifi_ssid : n->ssid);
     } else {
+        refresh_wifi_state();
+        for (i = 0; i < g.nnets; i++) {
+            g.nets[i].current =
+                g.wifi_connected && strcmp(g.nets[i].ssid, g.wifi_ssid) == 0;
+        }
         snprintf(g.notice, sizeof(g.notice), "连接失败：%s",
                  err[0] ? err : "未知错误");
     }
