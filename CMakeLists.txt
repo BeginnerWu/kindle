@@ -49,7 +49,10 @@ set(MBEDTLS_SOURCES
     third_party/mbedtls/library/x509.c
     third_party/mbedtls/library/x509_crt.c
 )
-add_library(mbedtls STATIC ${MBEDTLS_SOURCES})
+# OBJECT rather than STATIC: the Kindle toolchain image does not ship an
+# `ar`/`ranlib` wrapper, and linking the object files directly also lets
+# --gc-sections drop unused mbedTLS modules from the final binary.
+add_library(mbedtls OBJECT ${MBEDTLS_SOURCES})
 target_include_directories(mbedtls PUBLIC third_party/mbedtls/include
                                   PRIVATE third_party/mbedtls/library)
 target_compile_options(mbedtls PRIVATE -ffunction-sections -fdata-sections)
