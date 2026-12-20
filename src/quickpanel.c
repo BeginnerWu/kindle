@@ -23,6 +23,10 @@
 #include "touch.h"
 #include "ui.h"
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -73,6 +77,12 @@ enum {
 };
 
 typedef struct {
+    unsigned char *buf;
+    size_t len;
+    size_t cap;
+} qp_blob;
+
+typedef struct {
     lr_screen *scr;
     lr_config *cfg;
     char cfg_path[512];
@@ -83,8 +93,17 @@ typedef struct {
     int in_panel;
     int busy; /* set while IME owns the screen */
     int state;
-    unsigned char *bg;
-    size_t bg_len;
+    /* Background snapshot compressed losslessly (row repeat + delta RLE).
+     * One copy is enough: panels decode the original and dim it with a SIMD
+     * byte shift, so snapshotting does not encode the screen twice. Typical
+     * pages pack to tens of KB. */
+    qp_blob bg;
+    int bg_w;
+    int bg_h;
+    /* -1: canvas no longer holds the dimmed backdrop (an overlay painted
+     * over it); 0: snapshot just taken, not dimmed yet; otherwise the
+     * height of the panel currently covering the top of the canvas. */
+    int painted_ph;
     char notice[192];
 
     int wifi_on;
@@ -1111,21 +1130,390 @@ static void paint_about(lr_canvas *c)
 
 /* ---- paint / refresh state ---------------------------------------------- */
 
+/* ---- background snapshot codec -------------------------------------------
+ * Each row is either identical to the previous row (op 0) or a delta against
+ * it encoded with PackBits-style runs (op 1). The stream is lossless; decoding
+ * restores every byte so the page underneath is exactly what it was. */
+
+static void qp_blob_reserve(qp_blob *b, size_t need)
+{
+    size_t cap;
+
+    if (need <= b->cap) {
+        return;
+    }
+    cap = b->cap ? b->cap : 4096;
+    while (cap < need) {
+        cap += cap / 2;
+    }
+    b->buf = lr_xrealloc(b->buf, cap);
+    b->cap = cap;
+}
+
+static void qp_encode(const unsigned char *px, int w, int h, qp_blob *dst)
+{
+    unsigned char *d = lr_xmalloc((size_t)w);
+    int y;
+
+    dst->len = 0;
+    for (y = 0; y < h; y++) {
+        const unsigned char *row = px + (size_t)y * (size_t)w;
+        const unsigned char *prev = y > 0 ? row - w : NULL;
+        int same = 1;
+        int x = 0;
+
+        if (!prev) {
+            memcpy(d, row, (size_t)w);
+        } else {
+#if defined(__SSE2__)
+            __m128i acc = _mm_setzero_si128();
+            const __m128i zero = _mm_setzero_si128();
+
+            for (; x + 16 <= w; x += 16) {
+                __m128i rv = _mm_loadu_si128(
+                    (const __m128i *)(const void *)(row + x));
+                __m128i pv = _mm_loadu_si128(
+                    (const __m128i *)(const void *)(prev + x));
+                __m128i dv = _mm_sub_epi8(rv, pv);
+
+                _mm_storeu_si128((__m128i *)(void *)(d + x), dv);
+                acc = _mm_or_si128(acc, dv);
+            }
+            same = _mm_movemask_epi8(_mm_cmpeq_epi8(acc, zero)) == 0xFFFF;
+#endif
+            for (; x < w; x++) {
+                unsigned v = (unsigned)row[x] - (unsigned)prev[x];
+
+                d[x] = (unsigned char)v;
+                if (v) {
+                    same = 0;
+                }
+            }
+        }
+        if (prev && same) {
+            qp_blob_reserve(dst, dst->len + 1);
+            dst->buf[dst->len++] = 0;
+            continue;
+        }
+        qp_blob_reserve(dst, dst->len + 2 + (size_t)w * 2);
+        dst->buf[dst->len++] = 1;
+        x = 0;
+        while (x < w) {
+            unsigned char v = d[x];
+            int run = 1;
+
+            while (x + run < w && run < 129 && d[x + run] == v) {
+                run++;
+            }
+            if (run >= 3) {
+                dst->buf[dst->len++] = (unsigned char)(0x80 | (run - 2));
+                dst->buf[dst->len++] = v;
+                x += run;
+            } else {
+                int start = x;
+                int len;
+
+                x++;
+                while (x < w && x - start < 128) {
+                    if (x + 2 < w && d[x] == d[x + 1] &&
+                        d[x] == d[x + 2]) {
+                        break;
+                    }
+                    x++;
+                }
+                len = x - start;
+                dst->buf[dst->len++] = (unsigned char)(len - 1);
+                memcpy(dst->buf + dst->len, d + start, (size_t)len);
+                dst->len += (size_t)len;
+            }
+        }
+    }
+    free(d);
+}
+
+static int qp_restore_stream(const qp_blob *b, unsigned char *px, int w,
+                             int h, int rows)
+{
+    const unsigned char *z;
+    const unsigned char *end;
+    int y;
+
+    if (!b->buf || b->len == 0 || g.bg_w != w || g.bg_h != h || rows <= 0) {
+        return -1;
+    }
+    if (rows > h) {
+        rows = h;
+    }
+    z = b->buf;
+    end = z + b->len;
+    for (y = 0; y < rows; y++) {
+        unsigned char *row = px + (size_t)y * (size_t)w;
+        const unsigned char *prev = y > 0 ? row - w : NULL;
+        unsigned char op;
+        int x = 0;
+
+        if (z >= end) {
+            return -1;
+        }
+        op = *z++;
+        if (op == 0) {
+            if (prev) {
+                memcpy(row, prev, (size_t)w);
+            } else {
+                memset(row, 0, (size_t)w);
+            }
+            continue;
+        }
+        if (op != 1) {
+            return -1;
+        }
+        if (!prev) {
+            while (x < w) {
+                unsigned char ctrl;
+                int len;
+
+                if (z >= end) {
+                    return -1;
+                }
+                ctrl = *z++;
+                if (ctrl & 0x80) {
+                    len = (ctrl & 0x7f) + 2;
+                    if (len > w - x || z >= end) {
+                        return -1;
+                    }
+                    memset(row + x, *z++, (size_t)len);
+                } else {
+                    len = ctrl + 1;
+                    if (len > w - x || z + len > end) {
+                        return -1;
+                    }
+                    memcpy(row + x, z, (size_t)len);
+                    z += len;
+                }
+                x += len;
+            }
+        } else {
+            while (x < w) {
+                unsigned char ctrl;
+                int len;
+                int k;
+
+                if (z >= end) {
+                    return -1;
+                }
+                ctrl = *z++;
+                if (ctrl & 0x80) {
+                    int delta;
+
+                    len = (ctrl & 0x7f) + 2;
+                    if (len > w - x || z >= end) {
+                        return -1;
+                    }
+                    delta = *z++;
+                    if (delta == 0) {
+                        memcpy(row + x, prev + x, (size_t)len);
+                    } else {
+                        const unsigned char *delta_px = prev + x;
+                        unsigned char *dst = row + x;
+                        unsigned char dv = (unsigned char)delta;
+
+                        k = 0;
+#if defined(__SSE2__)
+                        {
+                            __m128i vd = _mm_set1_epi8((char)dv);
+
+                            for (; k + 16 <= len; k += 16) {
+                                __m128i pv = _mm_loadu_si128(
+                                    (const __m128i *)(const void *)(delta_px + k));
+                                __m128i rv = _mm_add_epi8(pv, vd);
+
+                                _mm_storeu_si128(
+                                    (__m128i *)(void *)(dst + k), rv);
+                            }
+                        }
+#endif
+                        for (; k < len; k++) {
+                            dst[k] = (unsigned char)(delta_px[k] + dv);
+                        }
+                    }
+                } else {
+                    len = ctrl + 1;
+                    if (len > w - x || z + len > end) {
+                        return -1;
+                    }
+                    {
+                        const unsigned char *delta_px = prev + x;
+                        unsigned char *dst = row + x;
+
+                        k = 0;
+#if defined(__SSE2__)
+                        for (; k + 16 <= len; k += 16) {
+                            __m128i pv = _mm_loadu_si128(
+                                (const __m128i *)(const void *)(delta_px + k));
+                            __m128i dv = _mm_loadu_si128(
+                                (const __m128i *)(const void *)(z + k));
+                            __m128i rv = _mm_add_epi8(pv, dv);
+
+                            _mm_storeu_si128(
+                                (__m128i *)(void *)(dst + k), rv);
+                        }
+#endif
+                        for (; k < len; k++) {
+                            dst[k] = (unsigned char)(delta_px[k] + z[k]);
+                        }
+                    }
+                    z += len;
+                }
+                x += len;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Each 8-bit pixel becomes px >> 1, exactly like the old full-screen dim.
+ * Shifting 16-bit words puts the high byte's low bit in the low byte's top
+ * bit, which the 0x7F mask drops, so every byte shifts independently. */
+static void qp_dim_rows(unsigned char *px, int w, int rows)
+{
+    size_t n = (size_t)w * (size_t)rows;
+    unsigned char *p = px;
+    size_t i = 0;
+
+#if defined(__SSE2__)
+    if (n >= 16) {
+        const __m128i mask = _mm_set1_epi16(0x7f7f);
+
+        for (; i + 16 <= n; i += 16) {
+            __m128i v = _mm_loadu_si128(
+                (const __m128i *)(const void *)(p + i));
+
+            v = _mm_and_si128(_mm_srli_epi16(v, 1), mask);
+            _mm_storeu_si128((__m128i *)(void *)(p + i), v);
+        }
+    }
+#endif
+    for (; i < n; i++) {
+        p[i] >>= 1;
+    }
+}
+
+static int qp_panel_ph(int state)
+{
+    switch (state) {
+    case QP_MAIN:
+        return MAIN_PH;
+    case QP_WIFI:
+        return 940;
+    case QP_SETTINGS:
+        return SETTINGS_PH;
+    case QP_SERVER:
+        return 480;
+    case QP_USER:
+        return 600;
+    case QP_ABOUT:
+        return 990;
+    default:
+        return 0;
+    }
+}
+
+/* The rounded bottom corners are the only panel pixels that are blended
+ * rather than filled opaquely. Keep the dimmed backdrop under those two
+ * 28x28 corner blocks for every panel height so a repaint can put them back
+ * before blending again; otherwise repeated paints would double-blend the
+ * antialiased arc. */
+static const int kQpPanelPhs[6] = { MAIN_PH, 940, SETTINGS_PH, 480, 600, 990 };
+static unsigned char g_qp_corner[6][2][28 * 28];
+
+static int qp_ph_index(int ph)
+{
+    int i;
+
+    for (i = 0; i < 6; i++) {
+        if (kQpPanelPhs[i] == ph) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void qp_save_corners(const unsigned char *px, int w, int h)
+{
+    int i;
+    int r;
+
+    memset(g_qp_corner, 0, sizeof(g_qp_corner));
+    if (w < 56) {
+        return;
+    }
+    for (i = 0; i < 6; i++) {
+        int ph = kQpPanelPhs[i];
+
+        if (ph < 28 || ph > h) {
+            continue;
+        }
+        for (r = 0; r < 28; r++) {
+            const unsigned char *row = px + (size_t)(ph - 28 + r) * (size_t)w;
+            unsigned char *l = g_qp_corner[i][0] + r * 28;
+            unsigned char *rr = g_qp_corner[i][1] + r * 28;
+            int x;
+
+            for (x = 0; x < 28; x++) {
+                l[x] = (unsigned char)(row[x] >> 1);
+                rr[x] = (unsigned char)(row[w - 28 + x] >> 1);
+            }
+        }
+    }
+}
+
+static void qp_restore_corners(unsigned char *px, int w, int h, int ph)
+{
+    int i = qp_ph_index(ph);
+    int r;
+
+    if (i < 0 || w < 56 || ph < 28 || ph > h) {
+        return;
+    }
+    for (r = 0; r < 28; r++) {
+        unsigned char *row = px + (size_t)(ph - 28 + r) * (size_t)w;
+        const unsigned char *l = g_qp_corner[i][0] + r * 28;
+        const unsigned char *rr = g_qp_corner[i][1] + r * 28;
+
+        memcpy(row, l, 28);
+        memcpy(row + w - 28, rr, 28);
+    }
+}
+
+static void qp_snapshot(const unsigned char *px, int w, int h)
+{
+    g.bg_w = w;
+    g.bg_h = h;
+    g.painted_ph = 0;
+    qp_save_corners(px, w, h);
+    qp_encode(px, w, h, &g.bg);
+}
+
 static void qp_paint(void)
 {
     lr_screen *scr = g.scr;
     lr_canvas *c = &scr->cv;
     int w = scr->fb.w;
     int h = scr->fb.h;
-    size_t i;
+    int ph = qp_panel_ph(g.state);
 
-    if (!g.bg || !scr) {
+    if (!g.bg.buf || !g.bg.len || !scr) {
         return;
     }
-    memcpy(c->px, g.bg, g.bg_len);
-    for (i = 0; i < g.bg_len; i++) {
-        c->px[i] = (unsigned char)(c->px[i] / C_DIM_DIV);
+    if (g.painted_ph < 0 || (g.painted_ph > 0 && ph < g.painted_ph)) {
+        if (qp_restore_stream(&g.bg, c->px, w, h, h) != 0) {
+            return;
+        }
+        qp_dim_rows(c->px, w, h);
+    } else if (g.painted_ph == 0) {
+        qp_dim_rows(c->px, w, h);
     }
+    qp_restore_corners(c->px, w, h, ph);
     switch (g.state) {
     case QP_MAIN:
         paint_main(c);
@@ -1148,8 +1536,7 @@ static void qp_paint(void)
     default:
         break;
     }
-    (void)w;
-    (void)h;
+    g.painted_ph = ph;
     lr_screen_present(scr, 1);
 }
 
@@ -1224,6 +1611,7 @@ static int qp_edit_text(const char *title, const char *initial, char *out,
     r = lr_ime_edit(g.scr, lr_theme_get(g.cfg->theme), title, initial, out,
                     cap, qp_stopped);
     g.busy = 0;
+    g.painted_ph = -1;
     return r;
 }
 
@@ -1508,6 +1896,7 @@ static int settings_tap(int x, int y)
             if (g.hooks.open_offline) {
                 g.notice[0] = '\0';
                 g.hooks.open_offline(g.hooks.ctx);
+                g.painted_ph = -1;
             } else {
                 snprintf(g.notice, sizeof(g.notice), "%s", "离线缓存不可用");
             }
@@ -1607,6 +1996,7 @@ static int user_tap(int x, int y)
         r = lr_login_show(g.scr, &tmp, g.cfg_path, "切换账号", 1, NULL, 0,
                           qp_stopped);
         g.busy = 0;
+        g.painted_ph = -1;
         if (r == -1) {
             g.in_panel = 0;
             return 0;
@@ -1754,12 +2144,7 @@ static void qp_run(void)
     if (!scr || !scr->touch_open || g.in_panel) {
         return;
     }
-    if (!g.bg || g.bg_len != scr->fb.w * (size_t)scr->fb.h) {
-        g.bg_len = scr->fb.w * (size_t)scr->fb.h;
-        free(g.bg);
-        g.bg = lr_xmalloc(g.bg_len);
-    }
-    memcpy(g.bg, scr->cv.px, g.bg_len);
+    qp_snapshot(scr->cv.px, scr->fb.w, scr->fb.h);
     g.in_panel = 1;
     qp_paint();
     while (g.in_panel) {
@@ -1793,7 +2178,7 @@ static void qp_run(void)
             }
         }
     }
-    memcpy(scr->cv.px, g.bg, g.bg_len);
+    qp_restore_stream(&g.bg, scr->cv.px, scr->fb.w, scr->fb.h, scr->fb.h);
     lr_screen_present(scr, 1);
 }
 

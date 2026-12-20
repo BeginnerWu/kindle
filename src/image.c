@@ -27,44 +27,63 @@ static unsigned char luma(unsigned r, unsigned g, unsigned b)
 /* Box filter downscale: each destination pixel is the mean of the source
  * rectangle it covers. Area averaging is what keeps a 1000 px illustration
  * from turning into noise at 960 px, and it is O(source) either way. */
+static void scale_bounds(int sn, int dn, int *lo, int *hi)
+{
+    int i;
+
+    for (i = 0; i < dn; i++) {
+        int a = (int)((long long)i * sn / dn);
+        int b = (int)((long long)(i + 1) * sn / dn);
+
+        if (b <= a) {
+            b = a + 1;
+        }
+        lo[i] = a;
+        hi[i] = b;
+    }
+}
+
 static unsigned char *resize_plane(const unsigned char *src, int sw, int sh,
                                    int dw, int dh)
 {
     unsigned char *dst = lr_xmalloc((size_t)dw * (size_t)dh);
+    int *sx0 = lr_xmalloc((size_t)dw * sizeof(int));
+    int *sx1 = lr_xmalloc((size_t)dw * sizeof(int));
+    int *sy0 = lr_xmalloc((size_t)dh * sizeof(int));
+    int *sy1 = lr_xmalloc((size_t)dh * sizeof(int));
     int y;
 
+    scale_bounds(sw, dw, sx0, sx1);
+    scale_bounds(sh, dh, sy0, sy1);
     for (y = 0; y < dh; y++) {
-        int y0 = (int)((long long)y * sh / dh);
-        int y1 = (int)((long long)(y + 1) * sh / dh);
+        int ys = sy0[y];
+        int ye = sy1[y];
+        unsigned char *drow = dst + (size_t)y * (size_t)dw;
         int x;
 
-        if (y1 <= y0) {
-            y1 = y0 + 1;
-        }
         for (x = 0; x < dw; x++) {
-            int x0 = (int)((long long)x * sw / dw);
-            int x1 = (int)((long long)(x + 1) * sw / dw);
+            int xs = sx0[x];
+            int xe = sx1[x];
             unsigned long sum = 0;
-            int cnt = 0;
+            int cnt = (ye - ys) * (xe - xs);
             int yy;
             int xx;
 
-            if (x1 <= x0) {
-                x1 = x0 + 1;
-            }
-            for (yy = y0; yy < y1; yy++) {
+            for (yy = ys; yy < ye; yy++) {
                 const unsigned char *row = src + (size_t)yy * (size_t)sw;
 
-                for (xx = x0; xx < x1; xx++) {
+                for (xx = xs; xx < xe; xx++) {
                     sum += row[xx];
-                    cnt++;
                 }
             }
-            dst[(size_t)y * (size_t)dw + x] =
-                (unsigned char)((sum + (unsigned long)cnt / 2) /
-                                (unsigned long)cnt);
+            drow[x] = (unsigned char)((sum + (unsigned long)cnt / 2) /
+                                      (unsigned long)cnt);
         }
     }
+    free(sx0);
+    free(sx1);
+    free(sy0);
+    free(sy1);
     return dst;
 }
 
@@ -239,70 +258,204 @@ void lr_image_draw_fit(lr_canvas *c, const lr_image *img, int x, int y,
     }
     dx = x + (width - dw) / 2;
 
-    for (row = 0; row < dh; row++) {
-        int dy = y + row;
-        int sy0 = (int)((long long)row * img->h / dh);
-        int sy1 = (int)((long long)(row + 1) * img->h / dh);
-        unsigned char *dst;
+    /* The common thumbnail path draws the decoded bitmap at exactly the size
+     * it was decoded to: copy rows instead of running the box filter with a
+     * 1x1 source footprint and a division per byte. */
+    if (dw == img->w && dh == img->h) {
+        int col0;
+        int col1;
+
+        if (dx < 0) {
+            col0 = -dx;
+        } else {
+            col0 = 0;
+        }
+        if (dx + dw > c->w) {
+            col1 = c->w - dx;
+        } else {
+            col1 = dw;
+        }
+        if (col0 < col1) {
+            for (row = 0; row < dh; row++) {
+                int dy = y + row;
+                const unsigned char *srow;
+                unsigned char *dst;
+
+                if (dy < 0 || dy >= c->h) {
+                    continue;
+                }
+                srow = img->px + (size_t)row * (size_t)img->w;
+                dst = c->px + (size_t)dy * (size_t)c->w + dx;
+                if (!img->alpha) {
+                    memcpy(dst + col0, srow + col0,
+                           (size_t)(col1 - col0));
+                } else {
+                    const unsigned char *arow =
+                        img->alpha + (size_t)row * (size_t)img->w;
+                    int col;
+
+                    for (col = col0; col < col1; col++) {
+                        unsigned a = arow[col];
+
+                        if (a == 0) {
+                            continue;
+                        }
+                        if (a >= 255) {
+                            dst[col] = srow[col];
+                        } else {
+                            dst[col] = (unsigned char)(
+                                ((unsigned)srow[col] * a +
+                                 (unsigned)dst[col] * (255u - a)) / 255u);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    /* Precompute the exact source footprint of every destination column and
+     * row once, so the scaling loops never divide per pixel. When both axes
+     * grow, each footprint is one source pixel: a direct nearest-neighbour
+     * draw is byte-identical to the box filter. */
+    if (dw >= img->w && dh >= img->h) {
+        int *sx = lr_xmalloc((size_t)dw * sizeof(int));
+        int *sy = lr_xmalloc((size_t)dh * sizeof(int));
         int col;
 
-        if (dy < 0 || dy >= c->h) {
-            continue;
-        }
-        if (sy1 <= sy0) {
-            sy1 = sy0 + 1;
-        }
-        dst = c->px + (size_t)dy * (size_t)c->w;
-
         for (col = 0; col < dw; col++) {
-            int sx0 = (int)((long long)col * img->w / dw);
-            int sx1 = (int)((long long)(col + 1) * img->w / dw);
-            unsigned long sum = 0;
-            unsigned long asum = 0;
-            int cnt = 0;
-            int sx;
-            int sy;
-            int px;
+            sx[col] = (int)((long long)col * img->w / dw);
+        }
+        for (row = 0; row < dh; row++) {
+            sy[row] = (int)((long long)row * img->h / dh);
+        }
+        for (row = 0; row < dh; row++) {
+            int dy = y + row;
+            const unsigned char *srow;
+            unsigned char *dst;
 
-            if (sx1 <= sx0) {
-                sx1 = sx0 + 1;
-            }
-            for (sy = sy0; sy < sy1; sy++) {
-                const unsigned char *srow = img->px + (size_t)sy * (size_t)img->w;
-                const unsigned char *arow =
-                    img->alpha ? img->alpha + (size_t)sy * (size_t)img->w : NULL;
-
-                for (sx = sx0; sx < sx1; sx++) {
-                    sum += srow[sx];
-                    if (arow) {
-                        asum += arow[sx];
-                    }
-                    cnt++;
-                }
-            }
-            px = dx + col;
-            if (px < 0 || px >= c->w) {
+            if (dy < 0 || dy >= c->h) {
                 continue;
             }
-            if (img->alpha) {
-                unsigned g = (unsigned)((sum + (unsigned long)cnt / 2) /
-                                        (unsigned long)cnt);
-                unsigned a = (unsigned)((asum + (unsigned long)cnt / 2) /
-                                        (unsigned long)cnt);
+            srow = img->px + (size_t)sy[row] * (size_t)img->w;
+            dst = c->px + (size_t)dy * (size_t)c->w;
+            if (!img->alpha) {
+                for (col = 0; col < dw; col++) {
+                    int px = dx + col;
 
-                if (a == 0) {
-                    continue; /* keep the paper behind a transparent pixel */
-                }
-                if (a >= 255) {
-                    dst[px] = (unsigned char)g;
-                } else {
-                    dst[px] = (unsigned char)((g * a +
-                                               dst[px] * (255u - a)) / 255u);
+                    if (px >= 0 && px < c->w) {
+                        dst[px] = srow[sx[col]];
+                    }
                 }
             } else {
-                dst[px] = (unsigned char)((sum + (unsigned long)cnt / 2) /
-                                          (unsigned long)cnt);
+                const unsigned char *arow =
+                    img->alpha + (size_t)sy[row] * (size_t)img->w;
+
+                for (col = 0; col < dw; col++) {
+                    int px = dx + col;
+                    unsigned g;
+                    unsigned a;
+
+                    if (px < 0 || px >= c->w) {
+                        continue;
+                    }
+                    g = srow[sx[col]];
+                    a = arow[sx[col]];
+                    if (a == 0) {
+                        continue;
+                    }
+                    if (a >= 255) {
+                        dst[px] = (unsigned char)g;
+                    } else {
+                        dst[px] = (unsigned char)((g * a +
+                                                   dst[px] * (255u - a)) /
+                                                  255u);
+                    }
+                }
             }
         }
+        free(sx);
+        free(sy);
+        return;
+    }
+
+    {
+        int *sx0 = lr_xmalloc((size_t)dw * sizeof(int));
+        int *sx1 = lr_xmalloc((size_t)dw * sizeof(int));
+        int *sy0 = lr_xmalloc((size_t)dh * sizeof(int));
+        int *sy1 = lr_xmalloc((size_t)dh * sizeof(int));
+        int col;
+
+        scale_bounds(img->w, dw, sx0, sx1);
+        scale_bounds(img->h, dh, sy0, sy1);
+        for (row = 0; row < dh; row++) {
+            int dy = y + row;
+            unsigned char *dst;
+            int ys;
+            int ye;
+
+            if (dy < 0 || dy >= c->h) {
+                continue;
+            }
+            ys = sy0[row];
+            ye = sy1[row];
+            dst = c->px + (size_t)dy * (size_t)c->w;
+
+            for (col = 0; col < dw; col++) {
+                int px = dx + col;
+                int xs;
+                int xe;
+                unsigned long sum = 0;
+                unsigned long asum = 0;
+                int cnt;
+                int sx;
+                int sy;
+                unsigned g;
+                unsigned a;
+
+                if (px < 0 || px >= c->w) {
+                    continue;
+                }
+                xs = sx0[col];
+                xe = sx1[col];
+                cnt = (ye - ys) * (xe - xs);
+                for (sy = ys; sy < ye; sy++) {
+                    const unsigned char *srow =
+                        img->px + (size_t)sy * (size_t)img->w;
+                    const unsigned char *arow =
+                        img->alpha ? img->alpha + (size_t)sy * (size_t)img->w
+                                   : NULL;
+
+                    for (sx = xs; sx < xe; sx++) {
+                        sum += srow[sx];
+                        if (arow) {
+                            asum += arow[sx];
+                        }
+                    }
+                }
+                g = (unsigned)((sum + (unsigned long)cnt / 2) /
+                               (unsigned long)cnt);
+                if (img->alpha) {
+                    a = (unsigned)((asum + (unsigned long)cnt / 2) /
+                                   (unsigned long)cnt);
+                    if (a == 0) {
+                        continue;
+                    }
+                    if (a >= 255) {
+                        dst[px] = (unsigned char)g;
+                    } else {
+                        dst[px] = (unsigned char)((g * a +
+                                                   dst[px] * (255u - a)) /
+                                                  255u);
+                    }
+                } else {
+                    dst[px] = (unsigned char)g;
+                }
+            }
+        }
+        free(sx0);
+        free(sx1);
+        free(sy0);
+        free(sy1);
     }
 }

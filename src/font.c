@@ -11,9 +11,23 @@
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
 
-#define LR_GLYPH_CACHE 4096
+/* Glyph cache budget. Old code kept a 4096-slot table in every lr_font (40 B
+ * per slot, eight sizes = 1.3 MB) plus an unbounded bitmap per glyph (another
+ * 1.5 MB in a chapter). A bounded shared LRU keeps the hot page of glyphs and
+ * evicts cold sizes; advances are cached separately so layout no longer needs
+ * to rasterise a bitmap just to measure its width. */
+#define LR_GC_BUCKETS 4096
+#define LR_GC_SLOTS 2048
+#define LR_GC_BUDGET (1024 * 1024)
+#define LR_ADV_MAX 8192
 
 typedef struct {
+    uint32_t key; /* cp + 1; 0 = empty */
+    int32_t adv;
+} adv_slot;
+
+typedef struct {
+    uint32_t font_key;
     uint32_t cp;
     unsigned char *bm;
     int w;
@@ -21,8 +35,21 @@ typedef struct {
     int x0;
     int y0;
     int advance;
-    uint32_t used;
-} glyph_slot;
+    size_t bytes;
+    int hnext;
+    int newer;
+    int older;
+} glyph_entry;
+
+typedef struct font_file {
+    struct font_file *next;
+    char *path;
+    void *map;
+    size_t map_len;
+    int offset;
+    int refs;
+    stbtt_fontinfo info;
+} font_file;
 
 struct lr_font {
     stbtt_fontinfo info;
@@ -32,22 +59,250 @@ struct lr_font {
     int descent;
     int line_gap;
 
-    void *map;
-    size_t map_len;
-
-    glyph_slot cache[LR_GLYPH_CACHE];
-    uint32_t tick;
+    font_file *file;
+    uint32_t key;
+    adv_slot *adv;
+    uint32_t adv_cap;
+    uint32_t adv_used;
 };
 
-static uint32_t hash_cp(uint32_t cp)
+static glyph_entry g_gc[LR_GC_SLOTS];
+static int g_gc_bucket[LR_GC_BUCKETS];
+static int g_gc_free[LR_GC_SLOTS];
+static int g_gc_nfree;
+static int g_gc_head = -1;
+static int g_gc_tail = -1;
+static int g_gc_count;
+static size_t g_gc_bytes;
+static int g_gc_ready;
+
+/* Maps are shared per path: a chapter may have eight font sizes open at once,
+ * and mapping the same 5 MB ttc eight times charges those pages eight times. */
+static font_file *g_files;
+
+static void gc_init(void)
 {
-    return (cp * 2654435761u) % LR_GLYPH_CACHE;
+    int i;
+
+    if (g_gc_ready) {
+        return;
+    }
+    for (i = 0; i < LR_GC_BUCKETS; i++) {
+        g_gc_bucket[i] = -1;
+    }
+    for (i = 0; i < LR_GC_SLOTS; i++) {
+        g_gc[i].font_key = 0;
+        g_gc_free[i] = LR_GC_SLOTS - 1 - i;
+    }
+    g_gc_nfree = LR_GC_SLOTS;
+    g_gc_ready = 1;
 }
 
-static void free_slot(glyph_slot *s)
+static uint32_t gc_bucket_of(uint32_t font_key, uint32_t cp)
 {
-    free(s->bm);
-    memset(s, 0, sizeof(*s));
+    uint32_t h = font_key * 2654435761u;
+
+    h ^= cp * 2246822519u;
+    return h & (LR_GC_BUCKETS - 1);
+}
+
+static int gc_find(uint32_t font_key, uint32_t cp)
+{
+    uint32_t b;
+    int i;
+
+    gc_init();
+    b = gc_bucket_of(font_key, cp);
+
+    for (i = g_gc_bucket[b]; i >= 0; i = g_gc[i].hnext) {
+        if (g_gc[i].font_key == font_key && g_gc[i].cp == cp) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void gc_unlink_lru(int i)
+{
+    glyph_entry *e = &g_gc[i];
+
+    if (e->newer >= 0) {
+        g_gc[e->newer].older = e->older;
+    } else {
+        g_gc_head = e->older;
+    }
+    if (e->older >= 0) {
+        g_gc[e->older].newer = e->newer;
+    } else {
+        g_gc_tail = e->newer;
+    }
+    e->newer = -1;
+    e->older = -1;
+}
+
+static void gc_touch(int i)
+{
+    glyph_entry *e = &g_gc[i];
+
+    if (i == g_gc_head) {
+        return;
+    }
+    gc_unlink_lru(i);
+    e->older = g_gc_head;
+    if (g_gc_head >= 0) {
+        g_gc[g_gc_head].newer = i;
+    } else {
+        g_gc_tail = i;
+    }
+    g_gc_head = i;
+}
+
+static void gc_remove(int i)
+{
+    glyph_entry *e = &g_gc[i];
+    uint32_t b = gc_bucket_of(e->font_key, e->cp);
+    int *p = &g_gc_bucket[b];
+
+    while (*p >= 0 && *p != i) {
+        p = &g_gc[*p].hnext;
+    }
+    if (*p >= 0) {
+        *p = e->hnext;
+    }
+    gc_unlink_lru(i);
+    if (e->bm) {
+        free(e->bm);
+    }
+    g_gc_bytes -= e->bytes;
+    g_gc_count--;
+    e->font_key = 0;
+    e->bm = NULL;
+    g_gc_free[g_gc_nfree++] = i;
+}
+
+static void gc_evict_for(size_t need)
+{
+    while ((g_gc_count >= LR_GC_SLOTS || g_gc_bytes + need > LR_GC_BUDGET) &&
+           g_gc_tail >= 0) {
+        gc_remove(g_gc_tail);
+    }
+}
+
+static int gc_add(uint32_t font_key, uint32_t cp, unsigned char *bm, int w,
+                  int h, int x0, int y0, int advance)
+{
+    uint32_t b = gc_bucket_of(font_key, cp);
+    size_t bytes = bm && w > 0 && h > 0 ? (size_t)w * (size_t)h : 0;
+    int i;
+    glyph_entry *e;
+
+    gc_init();
+    gc_evict_for(bytes);
+    i = g_gc_free[--g_gc_nfree];
+    e = &g_gc[i];
+    e->font_key = font_key;
+    e->cp = cp;
+    e->bm = bm;
+    e->w = w;
+    e->h = h;
+    e->x0 = x0;
+    e->y0 = y0;
+    e->advance = advance;
+    e->bytes = bytes;
+    e->hnext = g_gc_bucket[b];
+    g_gc_bucket[b] = i;
+    e->older = g_gc_head;
+    e->newer = -1;
+    if (g_gc_head >= 0) {
+        g_gc[g_gc_head].newer = i;
+    } else {
+        g_gc_tail = i;
+    }
+    g_gc_head = i;
+    g_gc_count++;
+    g_gc_bytes += bytes;
+    return i;
+}
+
+static adv_slot *adv_lookup(lr_font *f, uint32_t key)
+{
+    uint32_t mask;
+    uint32_t idx;
+    uint32_t probes;
+
+    if (!f->adv || f->adv_cap == 0) {
+        return NULL;
+    }
+    mask = f->adv_cap - 1;
+    idx = (key * 2654435761u) & mask;
+    for (probes = 0; probes < f->adv_cap; probes++) {
+        adv_slot *s = &f->adv[(idx + probes) & mask];
+
+        if (s->key == key) {
+            return s;
+        }
+        if (s->key == 0) {
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+static void adv_grow(lr_font *f)
+{
+    uint32_t ncap = f->adv_cap ? f->adv_cap * 2 : 128;
+    adv_slot *n;
+    uint32_t i;
+    uint32_t mask;
+
+    if (ncap > LR_ADV_MAX) {
+        return;
+    }
+    n = lr_xmalloc((size_t)ncap * sizeof(*n));
+    memset(n, 0, (size_t)ncap * sizeof(*n));
+    mask = ncap - 1;
+    for (i = 0; i < f->adv_cap; i++) {
+        uint32_t key = f->adv[i].key;
+
+        if (key != 0) {
+            uint32_t idx = (key * 2654435761u) & mask;
+
+            while (n[idx].key != 0) {
+                idx = (idx + 1) & mask;
+            }
+            n[idx] = f->adv[i];
+        }
+    }
+    free(f->adv);
+    f->adv = n;
+    f->adv_cap = ncap;
+}
+
+static void adv_store(lr_font *f, uint32_t cp, int adv)
+{
+    uint32_t key = cp + 1;
+    uint32_t mask;
+    uint32_t idx;
+
+    if (!f->adv) {
+        adv_grow(f);
+    }
+    if ((f->adv_used + 1) * 10 >= f->adv_cap * 7 && f->adv_cap < LR_ADV_MAX) {
+        adv_grow(f);
+    }
+    if (f->adv_used * 10 >= f->adv_cap * 7) {
+        return; /* full at the cap: recompute rather than evict */
+    }
+    mask = f->adv_cap - 1;
+    idx = (key * 2654435761u) & mask;
+    while (f->adv[idx].key != 0 && f->adv[idx].key != key) {
+        idx = (idx + 1) & mask;
+    }
+    if (f->adv[idx].key == 0) {
+        f->adv[idx].key = key;
+        f->adv_used++;
+    }
+    f->adv[idx].adv = adv;
 }
 
 /* A .ttc (collection) can hold a dozen faces and index 0 is rarely the one
@@ -76,14 +331,20 @@ static int pick_face(const unsigned char *data, int nfonts)
     return first_any < 0 ? 0 : first_any;
 }
 
-lr_font *lr_font_open(const char *path, int px)
+static font_file *font_file_get(const char *path)
 {
-    lr_font *f;
+    font_file *ff;
     int fd;
     struct stat st;
     void *map;
     int offset = 0;
     int nfonts;
+
+    for (ff = g_files; ff; ff = ff->next) {
+        if (strcmp(ff->path, path) == 0) {
+            return ff;
+        }
+    }
 
     fd = open(path, O_RDONLY);
     if (fd < 0) {
@@ -102,22 +363,90 @@ lr_font *lr_font_open(const char *path, int px)
         return NULL;
     }
 
-    f = lr_xmalloc(sizeof(*f));
-    memset(f, 0, sizeof(*f));
-    f->map = map;
-    f->map_len = (size_t)st.st_size;
-    f->px = px;
-
     nfonts = stbtt_GetNumberOfFonts((const unsigned char *)map);
     if (nfonts > 1) {
         offset = pick_face((const unsigned char *)map, nfonts);
     }
-    if (!stbtt_InitFont(&f->info, (const unsigned char *)map, offset)) {
-        lr_log("font: not a usable TrueType font: %s", path);
-        munmap(f->map, f->map_len);
-        free(f);
+    {
+        stbtt_fontinfo probe;
+
+        if (!stbtt_InitFont(&probe, (const unsigned char *)map, offset)) {
+            lr_log("font: not a usable TrueType font: %s", path);
+            munmap(map, (size_t)st.st_size);
+            return NULL;
+        }
+        ff = lr_xmalloc(sizeof(*ff));
+        memset(ff, 0, sizeof(*ff));
+        ff->info = probe;
+    }
+    ff->path = lr_xstrdup(path);
+    ff->map = map;
+    ff->map_len = (size_t)st.st_size;
+    ff->offset = offset;
+    ff->next = g_files;
+    g_files = ff;
+    return ff;
+}
+
+static void font_file_put(font_file *ff)
+{
+    /* Keep the mapping and parsed tables alive for the whole run: screens
+     * open and close the same font repeatedly, and remapping/re-scanning a
+     * TTC collection each time is much costlier than keeping the read-only
+     * mapping around. */
+    if (ff && ff->refs > 0) {
+        ff->refs--;
+    }
+}
+
+typedef struct {
+    char *path;
+    int px;
+    uint32_t id;
+} font_key_entry;
+
+static font_key_entry *g_keys;
+static int g_nkeys;
+static int g_keys_cap;
+static uint32_t g_next_key = 1;
+
+static uint32_t font_key_get(const char *path, int px)
+{
+    int i;
+
+    for (i = 0; i < g_nkeys; i++) {
+        if (g_keys[i].px == px && strcmp(g_keys[i].path, path) == 0) {
+            return g_keys[i].id;
+        }
+    }
+    if (g_nkeys == g_keys_cap) {
+        int ncap = g_keys_cap ? g_keys_cap * 2 : 16;
+
+        g_keys = lr_xrealloc(g_keys, (size_t)ncap * sizeof(*g_keys));
+        g_keys_cap = ncap;
+    }
+    g_keys[g_nkeys].path = lr_xstrdup(path);
+    g_keys[g_nkeys].px = px;
+    g_keys[g_nkeys].id = g_next_key++;
+    return g_keys[g_nkeys++].id;
+}
+
+lr_font *lr_font_open(const char *path, int px)
+{
+    lr_font *f;
+    font_file *ff;
+
+    ff = font_file_get(path);
+    if (!ff) {
         return NULL;
     }
+    f = lr_xmalloc(sizeof(*f));
+    memset(f, 0, sizeof(*f));
+    f->file = ff;
+    ff->refs++;
+    f->px = px;
+    f->key = font_key_get(path, px);
+    f->info = ff->info;
 
     /* px is the size of one em, like CSS font-size, not the distance from the
      * ascender to the descender. With ScaleForPixelHeight a 32 px request came
@@ -143,17 +472,11 @@ lr_font *lr_font_open(const char *path, int px)
 
 void lr_font_close(lr_font *f)
 {
-    int i;
-
     if (!f) {
         return;
     }
-    for (i = 0; i < LR_GLYPH_CACHE; i++) {
-        free_slot(&f->cache[i]);
-    }
-    if (f->map) {
-        munmap(f->map, f->map_len);
-    }
+    free(f->adv);
+    font_file_put(f->file);
     free(f);
 }
 
@@ -177,80 +500,58 @@ int lr_font_line_gap(const lr_font *f)
     return f->line_gap;
 }
 
-static glyph_slot *slot_for(lr_font *f, uint32_t cp)
-{
-    uint32_t idx = hash_cp(cp);
-    glyph_slot *victim = NULL;
-    int probes;
-
-    for (probes = 0; probes < 16; probes++) {
-        glyph_slot *s = &f->cache[(idx + (uint32_t)probes) % LR_GLYPH_CACHE];
-
-        if (s->cp == cp && s->advance > 0) {
-            s->used = ++f->tick;
-            return s;
-        }
-        if (!victim || s->used < victim->used) {
-            victim = s;
-        }
-        if (s->cp == 0) {
-            return s;
-        }
-    }
-
-    /* Table pressure: recycle the least recently used candidate. */
-    free_slot(victim);
-    return victim;
-}
-
-static glyph_slot *slot_get(lr_font *f, uint32_t cp)
-{
-    glyph_slot *s = slot_for(f, cp);
-    int adv = 0;
-    int lsb = 0;
-    unsigned char *bm;
-    int w = 0;
-    int h = 0;
-    int x0 = 0;
-    int y0 = 0;
-
-    if (s->cp == cp && s->advance > 0) {
-        return s;
-    }
-
-    stbtt_GetCodepointHMetrics(&f->info, (int)cp, &adv, &lsb);
-    bm = stbtt_GetCodepointBitmap(&f->info, f->scale, f->scale, (int)cp, &w, &h,
-                                  &x0, &y0);
-
-    s->cp = cp;
-    s->w = w;
-    s->h = h;
-    s->x0 = x0;
-    s->y0 = y0;
-    s->advance = (int)lroundf((float)adv * f->scale);
-    if (s->advance <= 0) {
-        s->advance = 1;
-    }
-    s->bm = bm; /* stb allocates with malloc; we free with free() */
-    s->used = ++f->tick;
-    return s;
-}
-
 int lr_font_advance(lr_font *f, uint32_t cp)
 {
-    return slot_get(f, cp)->advance;
+    adv_slot *s = adv_lookup(f, cp + 1);
+    int adv = 0;
+    int lsb = 0;
+
+    if (s) {
+        return s->adv;
+    }
+    stbtt_GetCodepointHMetrics(&f->info, (int)cp, &adv, &lsb);
+    adv = (int)lroundf((float)adv * f->scale);
+    if (adv <= 0) {
+        adv = 1;
+    }
+    adv_store(f, cp, adv);
+    return adv;
 }
 
 int lr_font_bitmap(lr_font *f, uint32_t cp, lr_bitmap *out)
 {
-    glyph_slot *s = slot_get(f, cp);
+    int idx;
+    glyph_entry *e;
+    int advance;
+    int w = 0;
+    int h = 0;
+    int x0 = 0;
+    int y0 = 0;
+    unsigned char *bm;
 
-    out->bm = s->bm;
-    out->w = s->w;
-    out->h = s->h;
-    out->x0 = s->x0;
-    out->y0 = s->y0;
-    out->advance = s->advance;
+    idx = gc_find(f->key, cp);
+    if (idx >= 0) {
+        e = &g_gc[idx];
+        gc_touch(idx);
+        out->bm = e->bm;
+        out->w = e->w;
+        out->h = e->h;
+        out->x0 = e->x0;
+        out->y0 = e->y0;
+        out->advance = e->advance;
+        return 0;
+    }
+    advance = lr_font_advance(f, cp);
+    bm = stbtt_GetCodepointBitmap(&f->info, f->scale, f->scale, (int)cp, &w, &h,
+                                  &x0, &y0);
+    idx = gc_add(f->key, cp, bm, w, h, x0, y0, advance);
+    e = &g_gc[idx];
+    out->bm = e->bm;
+    out->w = e->w;
+    out->h = e->h;
+    out->x0 = e->x0;
+    out->y0 = e->y0;
+    out->advance = e->advance;
     return 0;
 }
 

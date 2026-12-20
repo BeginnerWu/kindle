@@ -12,14 +12,23 @@ int lr_screen_open(lr_screen *s, lr_config *cfg)
         lr_log("screen: no framebuffer");
         return 1;
     }
-    s->canvas = lr_xmalloc((size_t)s->fb.w * (size_t)s->fb.h);
+    /* Draw straight into the mapped framebuffer: it is already the same
+     * 8bpp layout as the canvas, and keeping a second full-screen copy only
+     * doubles memory use and costs a full-screen memcpy on every present. */
+    if (s->fb.bpp == 8 && s->fb.line_len == s->fb.w) {
+        s->canvas = s->fb.mem;
+    } else {
+        s->canvas = lr_xmalloc((size_t)s->fb.w * (size_t)s->fb.h);
+    }
     lr_canvas_init(&s->cv, s->canvas, s->fb.w, s->fb.h);
 
     if (!lr_font_find(cfg->font, 1, s->font_path, sizeof(s->font_path))) {
         s->no_cjk = 1;
         if (!lr_font_find(cfg->font, 0, s->font_path, sizeof(s->font_path))) {
             lr_log("screen: no usable font");
-            free(s->canvas);
+            if (s->canvas != s->fb.mem) {
+                free(s->canvas);
+            }
             s->canvas = NULL;
             lr_fb_close(&s->fb);
             return 2;
@@ -28,7 +37,9 @@ int lr_screen_open(lr_screen *s, lr_config *cfg)
     s->font = lr_font_open(s->font_path, cfg->font_size);
     if (!s->font) {
         lr_log("screen: cannot open %s", s->font_path);
-        free(s->canvas);
+        if (s->canvas != s->fb.mem) {
+            free(s->canvas);
+        }
         s->canvas = NULL;
         lr_fb_close(&s->fb);
         return 2;
@@ -55,7 +66,9 @@ void lr_screen_close(lr_screen *s)
     }
     lr_font_close(s->font);
     s->font = NULL;
-    free(s->canvas);
+    if (s->canvas && s->canvas != s->fb.mem) {
+        free(s->canvas);
+    }
     s->canvas = NULL;
     lr_fb_close(&s->fb);
 }
@@ -87,7 +100,9 @@ int lr_screen_set_font(lr_screen *s, int px)
 
 void lr_screen_present(lr_screen *s, int full)
 {
-    lr_fb_blit(&s->fb, s->cv.px, 0, 0, s->cv.w, s->cv.h);
+    if (s->cv.px != s->fb.mem) {
+        lr_fb_blit(&s->fb, s->cv.px, 0, 0, s->cv.w, s->cv.h);
+    }
     lr_fb_update(&s->fb, 0, 0, s->fb.w, s->fb.h, full);
 }
 
