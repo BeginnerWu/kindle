@@ -10,49 +10,54 @@
 /*
  * Kindle-style on-screen keyboard.
  *
- * The keyboard is a light e-ink sheet anchored to the bottom of the screen:
- *   - top bar: title + 取消
- *   - input card: editable text and cursor, with a clear (×) button
- *   - suggestion strip: pinyin candidates with < / > paging
- *   - bottom keyboard: qwerty / symbols pages, one mode key cycling
- *     中 / A / 1, Shift (single-shot or double-tap caps lock), backspace,
- *     space and 确定.
+ * Layout follows the native Kindle search keyboard:
+ *   - paper search page above with a rounded search field, clear X and cancel
+ *   - suggestion strip attached to the top of the keyboard:
+ *       < candidates > [expand]
+ *   - flat, borderless key labels on a light keyboard sheet
+ *   - row 1: q w e r t y u i o p
+ *   - row 2: a s d f g h j k l :
+ *   - row 3: shift  z x c v b n m  backspace
+ *   - row 4: 123  globe  ，  [空格]  。  return
+ *   - 123 switches to numbers/symbols and becomes ABC to return
  */
-#define IME_FONT_PX 40
+#define IME_FONT_PX 36
 #define IME_SMALL_PX 26
-#define IME_LINE_H 52
-#define IME_BOX_X 20
-#define IME_BOX_Y 104
-#define IME_BOX_PAD 16
-#define IME_CAND_H 88
+#define IME_CAND_H 78
 #define IME_CAND_PAGE 9
 #define IME_CAND_MAX 96
 #define IME_MAX_LINES 240
-#define IME_TOP_H 84
 
-/* Native-like light e-ink palette, independent of the reading theme. */
+/* Light e-ink palette matching Kindle's native keyboard. */
 #define IME_PAPER 249
-#define IME_PANEL 232
+#define IME_PANEL 242
+#define IME_CAND_BG 228
+#define IME_CELL_BG 208
 #define IME_CARD 252
 #define IME_EDGE 112
 #define IME_TXT 20
-#define IME_MUTED 84
-#define IME_SPECIAL 216
-#define IME_SPECIAL_ACTIVE 184
+#define IME_MUTED 96
 
 enum {
-    IMEM_PINYIN = 0,
-    IMEM_LATIN,
-    IMEM_SYMBOL
+    IMEL_PINYIN = 0,
+    IMEL_LATIN
+};
+
+enum {
+    IMEP_LETTERS = 0,
+    IMEP_SYMBOLS
 };
 
 enum {
     IMEK_LETTER = 0, /* letter key: pinyin composition or literal Latin */
     IMEK_CHAR,       /* literal digit / symbol */
-    IMEK_MODE,       /* cycle 中 / A / 1 */
+    IMEK_NUM,        /* 123 / ABC page switch */
+    IMEK_LANG,       /* globe: pinyin <-> Latin */
     IMEK_SHIFT,      /* single-shot, then caps lock */
     IMEK_SPACE,
     IMEK_BACK,
+    IMEK_COMMA,
+    IMEK_PERIOD,
     IMEK_CLEAR,
     IMEK_CANCEL,
     IMEK_OK
@@ -67,11 +72,11 @@ typedef struct {
 typedef struct {
     const ime_key *keys;
     int count;
-    int offset; /* tenths, to centre rows shorter than ten cells */
+    int offset;
 } ime_row;
 
 typedef struct {
-    const char *p; /* UTF-8 bytes inside a pinyin table string (not NUL) */
+    const char *p;
     int n;
 } cand_ch;
 
@@ -88,7 +93,8 @@ typedef struct {
     size_t cap;
     size_t len;
     char comp[32];
-    int mode;
+    int lang;
+    int page;
     int shift; /* 0 = off, 1 = one-shot, 2 = caps lock */
     int cand_page;
     int paints;
@@ -104,10 +110,6 @@ typedef struct {
 } ime_rect;
 
 typedef struct {
-    int box_x;
-    int box_y;
-    int box_w;
-    int box_h;
     int cand_y;
     int panel_y;
     int kb_top;
@@ -117,7 +119,7 @@ typedef struct {
     int kb_w;
 } ime_geom;
 
-/* ---- rounded rectangles and small icons -------------------------------- */
+/* ---- simple vector helpers --------------------------------------------- */
 
 static void fill_rrect(lr_canvas *c, int x, int y, int w, int h, int r,
                        unsigned char v)
@@ -179,20 +181,69 @@ static void icon_line(lr_canvas *c, int x0, int y0, int x1, int y1,
     }
 }
 
-static void draw_shift_icon(lr_canvas *c, int cx, int cy, unsigned char v,
-                            int caps)
+static void draw_search_icon(lr_canvas *c, int cx, int cy, unsigned char v,
+                             unsigned char bg)
 {
-    int i;
+    lr_canvas_fill_circle(c, cx - 2, cy - 2, 13, v);
+    lr_canvas_fill_circle(c, cx - 2, cy - 2, 10, bg);
+    icon_line(c, cx + 7, cy + 7, cx + 16, cy + 16, v);
+}
 
-    /* Up arrow: a filled triangular head over a short stem. */
-    for (i = 0; i < 18; i++) {
-        int half = 2 + i;
+static void draw_close_icon(lr_canvas *c, int cx, int cy, unsigned char v)
+{
+    icon_line(c, cx - 12, cy - 12, cx + 12, cy + 12, v);
+    icon_line(c, cx + 12, cy - 12, cx - 12, cy + 12, v);
+}
 
-        lr_canvas_fill_rect(c, cx - half, cy - 24 + i, half * 2 + 1, 1, v);
-    }
-    lr_canvas_fill_rect(c, cx - 5, cy - 6, 11, 26, v);
-    if (caps) {
-        lr_canvas_fill_rect(c, cx - 17, cy + 28, 35, 4, v);
+static void draw_chevron(lr_canvas *c, int cx, int cy, int left,
+                         unsigned char v)
+{
+    int s = left ? 1 : -1;
+
+    icon_line(c, cx + 6 * s, cy - 14, cx - 6 * s, cy, v);
+    icon_line(c, cx - 6 * s, cy, cx + 6 * s, cy + 14, v);
+}
+
+static void draw_globe_icon(lr_canvas *c, int cx, int cy, unsigned char v,
+                            unsigned char bg)
+{
+    lr_canvas_fill_circle(c, cx, cy, 17, v);
+    lr_canvas_fill_circle(c, cx, cy, 14, bg);
+    lr_canvas_fill_rect(c, cx - 14, cy - 1, 29, 2, v);
+    lr_canvas_fill_rect(c, cx - 1, cy - 14, 2, 29, v);
+    icon_line(c, cx, cy - 14, cx - 8, cy - 6, v);
+    icon_line(c, cx, cy - 14, cx + 8, cy - 6, v);
+    icon_line(c, cx, cy + 14, cx - 8, cy + 6, v);
+    icon_line(c, cx, cy + 14, cx + 8, cy + 6, v);
+}
+
+static void draw_shift_icon(lr_canvas *c, int cx, int cy, unsigned char v,
+                            int state)
+{
+    if (state == 0) {
+        icon_line(c, cx, cy - 22, cx - 21, cy - 2, v);
+        icon_line(c, cx, cy - 22, cx + 21, cy - 2, v);
+        icon_line(c, cx - 21, cy - 2, cx - 8, cy - 2, v);
+        icon_line(c, cx + 21, cy - 2, cx + 8, cy - 2, v);
+        icon_line(c, cx - 8, cy - 2, cx - 8, cy + 18, v);
+        icon_line(c, cx + 8, cy - 2, cx + 8, cy + 18, v);
+        icon_line(c, cx - 8, cy + 18, cx + 8, cy + 18, v);
+    } else {
+        int i;
+
+        for (i = 0; i < 20; i++) {
+            int half = i + 1;
+
+            if (half > 20) {
+                half = 20;
+            }
+            lr_canvas_fill_rect(c, cx - half, cy - 22 + i, half * 2 + 1, 1,
+                                v);
+        }
+        lr_canvas_fill_rect(c, cx - 8, cy - 4, 17, 23, v);
+        if (state == 2) {
+            lr_canvas_fill_rect(c, cx - 17, cy + 27, 35, 4, v);
+        }
     }
 }
 
@@ -208,6 +259,32 @@ static void draw_backspace_icon(lr_canvas *c, int cx, int cy,
     icon_line(c, cx + 16, cy - 8, cx - 2, cy + 8, v);
 }
 
+static void draw_return_icon(lr_canvas *c, int cx, int cy, unsigned char v)
+{
+    icon_line(c, cx + 14, cy - 16, cx + 14, cy + 8, v);
+    icon_line(c, cx + 14, cy + 8, cx - 15, cy + 8, v);
+    icon_line(c, cx - 15, cy + 8, cx - 5, cy - 2, v);
+    icon_line(c, cx - 15, cy + 8, cx - 5, cy + 18, v);
+}
+
+static void draw_expand_icon(lr_canvas *c, int cx, int cy, unsigned char v)
+{
+    static const int dx[4] = {-1, 1, -1, 1};
+    static const int dy[4] = {-1, -1, 1, 1};
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        int x0 = cx + dx[i] * 7;
+        int y0 = cy + dy[i] * 7;
+        int x1 = cx + dx[i] * 18;
+        int y1 = cy + dy[i] * 18;
+
+        icon_line(c, x0, y0, x1, y1, v);
+        icon_line(c, x1, y1, x1 - dx[i] * 7, y1, v);
+        icon_line(c, x1, y1, x1, y1 - dy[i] * 7, v);
+    }
+}
+
 /* ---- keyboard layouts -------------------------------------------------- */
 
 static const ime_key k_qwerty[] = {
@@ -219,7 +296,8 @@ static const ime_key k_qwerty[] = {
 static const ime_key k_letters2[] = {
     {"a", 10, IMEK_LETTER}, {"s", 10, IMEK_LETTER}, {"d", 10, IMEK_LETTER},
     {"f", 10, IMEK_LETTER}, {"g", 10, IMEK_LETTER}, {"h", 10, IMEK_LETTER},
-    {"j", 10, IMEK_LETTER}, {"k", 10, IMEK_LETTER}, {"l", 10, IMEK_LETTER}
+    {"j", 10, IMEK_LETTER}, {"k", 10, IMEK_LETTER}, {"l", 10, IMEK_LETTER},
+    {":", 10, IMEK_CHAR}
 };
 static const ime_key k_letters3[] = {
     {"", 15, IMEK_SHIFT}, {"z", 10, IMEK_LETTER}, {"x", 10, IMEK_LETTER},
@@ -233,32 +311,33 @@ static const ime_key k_digits[] = {
     {"7", 10, IMEK_CHAR}, {"8", 10, IMEK_CHAR}, {"9", 10, IMEK_CHAR},
     {"0", 10, IMEK_CHAR}
 };
-static const ime_key k_punct_cn[] = {
-    {"，", 10, IMEK_CHAR}, {"。", 10, IMEK_CHAR}, {"？", 10, IMEK_CHAR},
-    {"！", 10, IMEK_CHAR}, {"：", 10, IMEK_CHAR}, {"；", 10, IMEK_CHAR},
-    {"“", 10, IMEK_CHAR}, {"”", 10, IMEK_CHAR}, {"（", 10, IMEK_CHAR},
-    {"）", 10, IMEK_CHAR}
+static const ime_key k_sym1[] = {
+    {"-", 10, IMEK_CHAR}, {"_", 10, IMEK_CHAR}, {"=", 10, IMEK_CHAR},
+    {"+", 10, IMEK_CHAR}, {"/", 10, IMEK_CHAR}, {"\\", 10, IMEK_CHAR},
+    {":", 10, IMEK_CHAR}, {";", 10, IMEK_CHAR}, {"@", 10, IMEK_CHAR},
+    {"#", 10, IMEK_CHAR}
 };
-static const ime_key k_symbols3[] = {
-    {".", 10, IMEK_CHAR}, {"/", 10, IMEK_CHAR}, {":", 10, IMEK_CHAR},
-    {"-", 10, IMEK_CHAR}, {"_", 10, IMEK_CHAR}, {"@", 10, IMEK_CHAR},
-    {"#", 10, IMEK_CHAR}, {"%", 10, IMEK_CHAR}, {"", 20, IMEK_BACK}
+static const ime_key k_sym2[] = {
+    {".", 10, IMEK_CHAR}, {",", 10, IMEK_CHAR}, {"?", 10, IMEK_CHAR},
+    {"!", 10, IMEK_CHAR}, {"'", 10, IMEK_CHAR}, {"\"", 10, IMEK_CHAR},
+    {"(", 10, IMEK_CHAR}, {")", 10, IMEK_CHAR}, {"", 20, IMEK_BACK}
 };
 static const ime_key k_bottom[] = {
-    {"", 18, IMEK_MODE}, {"空格", 54, IMEK_SPACE}, {"确定", 28, IMEK_OK}
+    {"", 14, IMEK_NUM}, {"", 12, IMEK_LANG}, {"", 10, IMEK_COMMA},
+    {"空格", 28, IMEK_SPACE}, {"", 10, IMEK_PERIOD}, {"", 26, IMEK_OK}
 };
 
 static void ime_rows(const ime *im, ime_row rows[4])
 {
-    if (im->mode == IMEM_SYMBOL) {
+    if (im->page == IMEP_SYMBOLS) {
         rows[0].keys = k_digits;
         rows[0].count = (int)(sizeof(k_digits) / sizeof(k_digits[0]));
         rows[0].offset = 0;
-        rows[1].keys = k_punct_cn;
-        rows[1].count = (int)(sizeof(k_punct_cn) / sizeof(k_punct_cn[0]));
+        rows[1].keys = k_sym1;
+        rows[1].count = (int)(sizeof(k_sym1) / sizeof(k_sym1[0]));
         rows[1].offset = 0;
-        rows[2].keys = k_symbols3;
-        rows[2].count = (int)(sizeof(k_symbols3) / sizeof(k_symbols3[0]));
+        rows[2].keys = k_sym2;
+        rows[2].count = (int)(sizeof(k_sym2) / sizeof(k_sym2[0]));
         rows[2].offset = 0;
     } else {
         rows[0].keys = k_qwerty;
@@ -356,7 +435,8 @@ static void refresh_cands(ime *im)
 {
     int pages;
 
-    if (im->mode == IMEM_PINYIN && im->comp[0]) {
+    if (im->lang == IMEL_PINYIN && im->page == IMEP_LETTERS &&
+        im->comp[0]) {
         im->ncand = collect_candidates(im->comp, im->cands, IME_CAND_MAX);
     } else {
         im->ncand = 0;
@@ -436,7 +516,8 @@ static void commit_composition(ime *im)
     if (!im->comp[0]) {
         return;
     }
-    if (im->mode == IMEM_PINYIN && im->ncand > 0) {
+    if (im->lang == IMEL_PINYIN && im->page == IMEP_LETTERS &&
+        im->ncand > 0) {
         commit_candidate(im, 0);
     } else {
         buf_append(im, im->comp, strlen(im->comp));
@@ -456,9 +537,9 @@ static int ime_key_action(ime *im, const ime_key *k)
 {
     switch (k->code) {
     case IMEK_LETTER:
-        if (im->mode == IMEM_PINYIN) {
+        if (im->lang == IMEL_PINYIN && im->page == IMEP_LETTERS) {
             comp_add(im, (char)k->label[0]);
-        } else if (im->mode == IMEM_LATIN) {
+        } else if (im->lang == IMEL_LATIN) {
             char ch = (char)k->label[0];
 
             if (im->shift) {
@@ -473,29 +554,55 @@ static int ime_key_action(ime *im, const ime_key *k)
         }
         return 0;
     case IMEK_CHAR:
+        commit_composition(im);
         buf_append(im, k->label, strlen(k->label));
         return 0;
-    case IMEK_MODE:
+    case IMEK_COMMA:
         commit_composition(im);
-        im->mode = (im->mode + 1) % 3;
+        buf_append(im, im->lang == IMEL_PINYIN ? "，" : ",",
+                   im->lang == IMEL_PINYIN ? strlen("，") : 1);
+        return 0;
+    case IMEK_PERIOD:
+        commit_composition(im);
+        buf_append(im, im->lang == IMEL_PINYIN ? "。" : ".",
+                   im->lang == IMEL_PINYIN ? strlen("。") : 1);
+        return 0;
+    case IMEK_NUM:
+        if (im->page == IMEP_LETTERS) {
+            commit_composition(im);
+            im->page = IMEP_SYMBOLS;
+        } else {
+            im->page = IMEP_LETTERS;
+        }
+        refresh_cands(im);
+        return 0;
+    case IMEK_LANG:
+        commit_composition(im);
+        im->lang = im->lang == IMEL_PINYIN ? IMEL_LATIN : IMEL_PINYIN;
         im->shift = 0;
         im->cand_page = 0;
         refresh_cands(im);
         return 0;
     case IMEK_SHIFT:
-        if (im->mode == IMEM_LATIN) {
+        if (im->lang == IMEL_PINYIN) {
+            commit_composition(im);
+            im->lang = IMEL_LATIN;
+            im->shift = 1;
+        } else {
             im->shift = (im->shift + 1) % 3;
         }
         return 0;
     case IMEK_SPACE:
-        if (im->mode == IMEM_PINYIN && im->comp[0]) {
+        if (im->lang == IMEL_PINYIN && im->page == IMEP_LETTERS &&
+            im->comp[0]) {
             commit_composition(im);
         } else {
             buf_append(im, " ", 1);
         }
         return 0;
     case IMEK_BACK:
-        if (im->mode == IMEM_PINYIN && im->comp[0]) {
+        if (im->lang == IMEL_PINYIN && im->page == IMEP_LETTERS &&
+            im->comp[0]) {
             size_t n = strlen(im->comp);
 
             if (n > 0) {
@@ -525,32 +632,22 @@ static void ime_layout(const ime *im, ime_geom *g)
 {
     int W = im->scr->fb.w;
     int H = im->scr->fb.h;
-    int kh = H * 75 / 1000;
-    int rowgap = 10;
+    int kh = H * 70 / 1000;
+    int rowgap = 6;
     int kb_h;
 
-    if (kh < 76) {
-        kh = 76;
+    if (kh < 80) {
+        kh = 80;
     }
-    if (kh > 124) {
-        kh = 124;
+    if (kh > 108) {
+        kh = 108;
     }
     kb_h = 4 * kh + 3 * rowgap;
     g->row_h = kh;
     g->row_gap = rowgap;
-    g->kb_top = H - 18 - kb_h;
+    g->kb_top = H - 16 - kb_h;
     g->panel_y = g->kb_top - 14;
     g->cand_y = g->panel_y - IME_CAND_H;
-    if (g->cand_y < IME_BOX_Y + 140) {
-        g->cand_y = IME_BOX_Y + 140;
-    }
-    g->box_x = IME_BOX_X;
-    g->box_y = IME_BOX_Y;
-    g->box_w = W - 2 * IME_BOX_X;
-    g->box_h = g->cand_y - 16 - IME_BOX_Y;
-    if (g->box_h < 120) {
-        g->box_h = 120;
-    }
     g->kb_x = 20;
     g->kb_w = W - 40;
 }
@@ -582,172 +679,115 @@ static int box_base(lr_font *f, const ime_rect *r)
     return r->y + (r->h - asc - desc) / 2 + asc;
 }
 
-static void cancel_rect(const ime *im, ime_rect *r)
+static void cancel_rect(ime_rect *r)
 {
-    r->x = im->scr->fb.w - 20 - 136;
-    r->y = 14;
-    r->w = 136;
-    r->h = 56;
+    r->x = 16;
+    r->y = 8;
+    r->w = 132;
+    r->h = 62;
 }
 
-static void clear_rect(const ime_geom *g, ime_rect *r)
+static void pill_rect(int W, ime_rect *r)
 {
-    r->x = g->box_x + g->box_w - 72;
-    r->y = g->box_y + 12;
-    r->w = 56;
-    r->h = 52;
+    r->x = 56;
+    r->y = 88;
+    r->w = W - 168;
+    r->h = 74;
+}
+
+static void close_rect(int W, ime_rect *r)
+{
+    r->x = W - 112;
+    r->y = 94;
+    r->w = 76;
+    r->h = 62;
 }
 
 /* ---- painting ---------------------------------------------------------- */
 
-static void paint_title(ime *im, const ime_geom *g)
+static void paint_title(ime *im)
 {
     lr_canvas *c = &im->scr->cv;
     ime_rect cr;
-    ime_rect tr;
 
-    cancel_rect(im, &cr);
-    draw_rrect(c, cr.x, cr.y, cr.w, cr.h, 14, 2, IME_CARD, IME_EDGE);
-    lr_canvas_set_ink(c, IME_TXT);
+    cancel_rect(&cr);
+    lr_canvas_set_ink(c, IME_MUTED);
     lr_draw_fit_center(c, im->fs, cr.x + cr.w / 2, box_base(im->fs, &cr),
-                       cr.w - 20, "取消");
-
-    tr.x = 24;
-    tr.y = 0;
-    tr.w = cr.x - 24 - 16;
-    tr.h = IME_TOP_H;
-    lr_canvas_set_ink(c, IME_TXT);
-    lr_draw_fit(c, im->f, tr.x, box_base(im->f, &tr), tr.w,
-                im->title ? im->title : "");
-    (void)g;
+                       cr.w - 10, "取消");
 }
 
-static void paint_textbox(ime *im, const ime_geom *g)
+static void paint_input(ime *im)
 {
     lr_canvas *c = &im->scr->cv;
     lr_font *f = im->f;
     int W = im->scr->fb.w;
+    ime_rect pr;
+    ime_rect xr;
     char disp[2300];
     size_t dn = 0;
-    size_t ls[IME_MAX_LINES];
-    size_t le[IME_MAX_LINES];
-    int nlines = 0;
-    int x = g->box_x;
-    int y = g->box_y;
-    int w = g->box_w;
-    int h = g->box_h;
-    int pad = IME_BOX_PAD;
+    int tx;
     int maxw;
-    int line_step = IME_LINE_H;
-    int max_lines;
-    int i;
-    int first;
     int base;
+    int has_text = im->len > 0 || im->comp[0];
+    int i;
 
-    if (im->len < sizeof(disp) - 80) {
-        memcpy(disp + dn, im->buf, im->len);
-        dn += im->len;
+    pill_rect(W, &pr);
+    close_rect(W, &xr);
+    draw_rrect(c, pr.x, pr.y, pr.w, pr.h, pr.h / 2, 2, IME_CARD, IME_EDGE);
+    draw_search_icon(c, pr.x + 38, pr.y + pr.h / 2, IME_MUTED, IME_CARD);
+
+    tx = pr.x + 74;
+    maxw = pr.x + pr.w - tx - 18;
+    base = box_base(f, &pr);
+    if (!has_text) {
+        lr_canvas_set_ink(c, IME_MUTED);
+        lr_draw_fit(c, f, tx, base, maxw, im->title ? im->title : "");
     } else {
-        size_t take = sizeof(disp) - 80;
+        if (im->len < sizeof(disp) - 80) {
+            memcpy(disp + dn, im->buf, im->len);
+            dn += im->len;
+        } else {
+            size_t take = sizeof(disp) - 80;
 
-        while (take > 0 && ((unsigned char)im->buf[take] & 0xC0) == 0x80) {
-            take--;
-        }
-        memcpy(disp + dn, im->buf, take);
-        dn += take;
-    }
-    if (im->comp[0]) {
-        size_t n = strlen(im->comp);
-
-        memcpy(disp + dn, im->comp, n);
-        dn += n;
-    }
-    disp[dn++] = '|';
-
-    maxw = w - 2 * pad - 84;
-    if (maxw < 80) {
-        maxw = 80;
-    }
-    {
-        size_t start = 0;
-        size_t p = 0;
-        int lw = 0;
-
-        while (p < dn) {
-            size_t next = p;
-            uint32_t cp;
-            int adv;
-
-            if (!lr_utf8_next(disp, dn, &next, &cp)) {
-                break;
+            while (take > 0 &&
+                   ((unsigned char)im->buf[take] & 0xC0) == 0x80) {
+                take--;
             }
-            if (cp == '\n') {
-                if (nlines < IME_MAX_LINES) {
-                    ls[nlines] = start;
-                    le[nlines] = p;
-                    nlines++;
+            memcpy(disp + dn, im->buf, take);
+            dn += take;
+        }
+        if (im->comp[0]) {
+            size_t n = strlen(im->comp);
+
+            memcpy(disp + dn, im->comp, n);
+            dn += n;
+        }
+        disp[dn++] = '|';
+        for (i = 0; i < (int)dn; i++) {
+            if (disp[i] == '\n' || disp[i] == '\r' || disp[i] == '\t') {
+                disp[i] = ' ';
+            }
+        }
+        {
+            int total = lr_measure(f, disp, 0, dn);
+            size_t start = 0;
+
+            while (total > maxw && start < dn) {
+                size_t next = start;
+                uint32_t cp;
+
+                if (!lr_utf8_next(disp, dn, &next, &cp)) {
+                    break;
                 }
+                total -= lr_font_advance(f, cp);
                 start = next;
-                p = next;
-                lw = 0;
-                continue;
             }
-            adv = lr_font_advance(f, cp);
-            if (lw + adv > maxw && p > start) {
-                if (nlines < IME_MAX_LINES) {
-                    ls[nlines] = start;
-                    le[nlines] = p;
-                    nlines++;
-                }
-                start = p;
-                lw = 0;
-            }
-            lw += adv;
-            p = next;
-        }
-        if (nlines < IME_MAX_LINES) {
-            ls[nlines] = start;
-            le[nlines] = dn;
-            nlines++;
+            lr_canvas_set_ink(c, IME_TXT);
+            lr_draw_run(c, f, tx, base, disp, start, dn, 0);
         }
     }
-    if (nlines == 0) {
-        ls[0] = 0;
-        le[0] = 0;
-        nlines = 1;
-    }
-
-    draw_rrect(c, x, y, w, h, 18, 2, IME_CARD, IME_EDGE);
-
-    max_lines = (h - 2 * pad) / line_step;
-    if (max_lines < 1) {
-        max_lines = 1;
-    }
-    first = nlines > max_lines ? nlines - max_lines : 0;
-    lr_canvas_set_ink(c, IME_TXT);
-    for (i = first; i < nlines; i++) {
-        int row = i - first;
-        ime_rect rr;
-
-        rr.x = x + pad;
-        rr.y = y + pad + row * line_step;
-        rr.w = w - 2 * pad - 70;
-        rr.h = line_step;
-        base = box_base(f, &rr);
-        lr_draw_run(c, f, rr.x, base, disp, ls[i], le[i], 0);
-    }
-
-    if (im->len > 0 || im->comp[0]) {
-        ime_rect cr;
-
-        clear_rect(g, &cr);
-        draw_rrect(c, cr.x, cr.y, cr.w, cr.h, 12, 2, IME_SPECIAL,
-                   IME_EDGE);
-        lr_canvas_set_ink(c, IME_TXT);
-        lr_draw_fit_center(c, im->fs, cr.x + cr.w / 2,
-                           box_base(im->fs, &cr), cr.w - 12, "×");
-    }
-    (void)W;
+    draw_close_icon(c, xr.x + xr.w / 2, xr.y + xr.h / 2,
+                    has_text ? IME_TXT : IME_MUTED);
 }
 
 static void paint_candidates(ime *im, const ime_geom *g)
@@ -758,39 +798,38 @@ static void paint_candidates(ime *im, const ime_geom *g)
     int y = g->cand_y;
     int h = IME_CAND_H;
     int aw = 64;
+    int ew = 72;
     int pages = (im->ncand + IME_CAND_PAGE - 1) / IME_CAND_PAGE;
     ime_rect bar;
 
-    if (im->mode != IMEM_PINYIN || !im->comp[0]) {
-        return;
-    }
     if (pages < 1) {
         pages = 1;
     }
-    lr_canvas_fill_rect(c, 0, y, W, h, IME_CARD);
+    lr_canvas_fill_rect(c, 0, y, W, h, IME_CAND_BG);
+    lr_canvas_fill_rect(c, 0, y, aw, h, IME_CELL_BG);
+    lr_canvas_fill_rect(c, W - aw - ew, y, aw + ew, h, IME_CELL_BG);
     lr_canvas_fill_rect(c, 0, y, W, 2, IME_EDGE);
+    lr_canvas_fill_rect(c, aw, y, 2, h, IME_EDGE);
+    lr_canvas_fill_rect(c, W - aw - ew, y, 2, h, IME_EDGE);
+    lr_canvas_fill_rect(c, W - ew, y, 2, h, IME_EDGE);
 
-    bar.x = 0;
+    draw_chevron(c, aw / 2, y + h / 2, 1,
+                 im->cand_page > 0 ? IME_TXT : IME_MUTED);
+    draw_chevron(c, W - ew - aw / 2, y + h / 2, 0,
+                 im->cand_page + 1 < pages ? IME_TXT : IME_MUTED);
+    draw_expand_icon(c, W - ew / 2, y + h / 2, IME_TXT);
+
+    bar.x = aw;
     bar.y = y;
-    bar.w = W;
+    bar.w = W - 2 * aw - ew;
     bar.h = h;
-    if (im->ncand == 0) {
-        lr_canvas_set_ink(c, IME_MUTED);
-        lr_draw_fit_center(c, im->fs, W / 2, box_base(im->fs, &bar), W - 80,
-                           "无候选，按空格输入原字母");
+    if (im->ncand <= 0) {
         return;
     }
     {
-        int cw = (W - 2 * aw) / IME_CAND_PAGE;
+        int cw = bar.w / IME_CAND_PAGE;
         int i;
         int base = box_base(f, &bar);
-        int cenv = aw;
-
-        lr_canvas_set_ink(c, im->cand_page > 0 ? IME_TXT : IME_MUTED);
-        lr_draw_fit_center(c, f, aw / 2, base, aw - 8, "<");
-        lr_canvas_set_ink(c, im->cand_page + 1 < pages ? IME_TXT
-                                                       : IME_MUTED);
-        lr_draw_fit_center(c, f, W - aw / 2, base, aw - 8, ">");
 
         lr_canvas_set_ink(c, IME_TXT);
         for (i = 0; i < IME_CAND_PAGE; i++) {
@@ -805,37 +844,9 @@ static void paint_candidates(ime *im, const ime_geom *g)
             }
             memcpy(tmp, im->cands[idx].p, (size_t)im->cands[idx].n);
             tmp[im->cands[idx].n] = '\0';
-            lr_draw_fit_center(c, f, cenv + i * cw + cw / 2, base, cw - 8,
+            lr_draw_fit_center(c, f, bar.x + i * cw + cw / 2, base, cw - 8,
                                tmp);
         }
-    }
-}
-
-static void paint_mode_labels(ime *im, lr_canvas *c, const ime_rect *kr)
-{
-    static const char *labels[3] = {"中", "A", "1"};
-    int widths[3];
-    int gap = 16;
-    int total = 0;
-    int base = box_base(im->fs, kr);
-    int x;
-    int i;
-
-    for (i = 0; i < 3; i++) {
-        widths[i] = lr_measure(im->fs, labels[i], 0, strlen(labels[i]));
-        total += widths[i];
-    }
-    total += 2 * gap;
-    x = kr->x + (kr->w - total) / 2;
-    for (i = 0; i < 3; i++) {
-        int active = i == im->mode;
-
-        lr_canvas_set_ink(c, active ? IME_TXT : IME_MUTED);
-        lr_draw_text(c, im->fs, x, base, labels[i]);
-        if (active) {
-            lr_draw_text(c, im->fs, x + 1, base, labels[i]);
-        }
-        x += widths[i] + gap;
     }
 }
 
@@ -866,73 +877,57 @@ static void paint_keys(ime *im, const ime_geom *g)
         for (i = 0; i < rows[r].count; i++) {
             const ime_key *k = &rows[r].keys[i];
             ime_rect kr;
-            unsigned char fill = IME_CARD;
-            unsigned char border = IME_EDGE;
-            unsigned char fg = IME_TXT;
-            unsigned char label_color = IME_TXT;
             const char *label = k->label;
             char up[2] = {0, 0};
+            int cx;
+            int cy;
 
             key_rect(im, g, r, col, k->units, &kr);
             col += k->units;
-
-            if (k->code == IMEK_OK) {
-                fill = IME_TXT;
-                border = IME_TXT;
-                label_color = IME_CARD;
-            } else if (k->code == IMEK_MODE || k->code == IMEK_BACK) {
-                fill = IME_SPECIAL;
-            } else if (k->code == IMEK_SPACE) {
-                fill = IME_CARD;
-                border = IME_EDGE;
-            } else if (k->code == IMEK_SHIFT) {
-                if (im->mode != IMEM_LATIN) {
-                    fill = IME_SPECIAL;
-                    fg = IME_MUTED;
-                } else if (im->shift == 2) {
-                    fill = IME_TXT;
-                    border = IME_TXT;
-                    fg = IME_CARD;
-                } else if (im->shift == 1) {
-                    fill = IME_SPECIAL_ACTIVE;
-                    fg = IME_TXT;
-                } else {
-                    fill = IME_SPECIAL;
-                    fg = IME_TXT;
-                }
-            }
-            draw_rrect(c, kr.x, kr.y, kr.w, kr.h, 12, 2, fill, border);
+            cx = kr.x + kr.w / 2;
+            cy = kr.y + kr.h / 2;
+            lr_canvas_set_ink(c, IME_TXT);
             switch (k->code) {
-            case IMEK_MODE:
-                paint_mode_labels(im, c, &kr);
+            case IMEK_NUM:
+                lr_draw_fit_center(c, f, cx, box_base(f, &kr), kr.w - 12,
+                                   im->page == IMEP_SYMBOLS ? "ABC" : "123");
                 break;
-            case IMEK_SHIFT:
-                draw_shift_icon(c, kr.x + kr.w / 2, kr.y + kr.h / 2, fg,
-                                im->shift == 2 && im->mode == IMEM_LATIN);
+            case IMEK_LANG:
+                draw_globe_icon(c, cx, cy, IME_TXT, IME_PANEL);
                 break;
-            case IMEK_BACK:
-                draw_backspace_icon(c, kr.x + kr.w / 2, kr.y + kr.h / 2,
-                                    IME_TXT);
+            case IMEK_COMMA:
+                lr_draw_fit_center(c, f, cx, box_base(f, &kr), kr.w - 12,
+                                   im->lang == IMEL_PINYIN ? "，" : ",");
+                break;
+            case IMEK_PERIOD:
+                lr_draw_fit_center(c, f, cx, box_base(f, &kr), kr.w - 12,
+                                   im->lang == IMEL_PINYIN ? "。" : ".");
                 break;
             case IMEK_SPACE:
+                draw_rrect(c, kr.x + 7, kr.y + 18, kr.w - 14, kr.h - 36, 10,
+                           2, IME_CARD, IME_EDGE);
                 lr_canvas_set_ink(c, IME_MUTED);
-                lr_draw_fit_center(c, im->fs, kr.x + kr.w / 2,
-                                   box_base(im->fs, &kr), kr.w - 24, "空格");
+                lr_draw_fit_center(c, im->fs, cx,
+                                   box_base(im->fs, &kr), kr.w - 32, "空格");
+                break;
+            case IMEK_SHIFT:
+                draw_shift_icon(c, cx, cy, IME_TXT,
+                                im->lang == IMEL_LATIN ? im->shift : 0);
+                break;
+            case IMEK_BACK:
+                draw_backspace_icon(c, cx, cy, IME_TXT);
                 break;
             case IMEK_OK:
-                lr_canvas_set_ink(c, label_color);
-                lr_draw_fit_center(c, f, kr.x + kr.w / 2,
-                                   box_base(f, &kr), kr.w - 14, "确定");
+                draw_return_icon(c, cx, cy, IME_TXT);
                 break;
             default:
-                if (k->code == IMEK_LETTER && im->mode == IMEM_LATIN &&
+                if (k->code == IMEK_LETTER && im->lang == IMEL_LATIN &&
                     im->shift != 0) {
                     up[0] = (char)(k->label[0] - 'a' + 'A');
                     label = up;
                 }
-                lr_canvas_set_ink(c, label_color);
-                lr_draw_fit_center(c, f, kr.x + kr.w / 2,
-                                   box_base(f, &kr), kr.w - 14, label);
+                lr_draw_fit_center(c, f, cx, box_base(f, &kr), kr.w - 12,
+                                   label);
                 break;
             }
         }
@@ -947,8 +942,8 @@ static void ime_paint(ime *im, int full)
     ime_layout(im, &g);
     lr_canvas_set_ink(c, IME_TXT);
     lr_canvas_clear(c, IME_PAPER);
-    paint_title(im, &g);
-    paint_textbox(im, &g);
+    paint_title(im);
+    paint_input(im);
     paint_candidates(im, &g);
     paint_keys(im, &g);
     im->paints++;
@@ -966,23 +961,20 @@ static int ime_tap(ime *im, const lr_touch_ev *ev)
 
     ime_layout(im, &g);
 
-    cancel_rect(im, &r);
+    cancel_rect(&r);
     if (rect_has(&r, ev->x, ev->y)) {
         return -1;
     }
-    if ((im->len > 0 || im->comp[0]) && g.box_h > 0) {
-        clear_rect(&g, &r);
-        if (rect_has(&r, ev->x, ev->y)) {
-            clear_text(im);
-            return 0;
-        }
+    close_rect(W, &r);
+    if (rect_has(&r, ev->x, ev->y)) {
+        clear_text(im);
+        return 0;
     }
-    if (im->mode == IMEM_PINYIN && im->comp[0] && im->ncand > 0 &&
-        ev->y >= g.cand_y && ev->y < g.cand_y + IME_CAND_H) {
+    if (ev->y >= g.cand_y && ev->y < g.cand_y + IME_CAND_H) {
         int aw = 64;
+        int ew = 72;
+        int cw = (W - 2 * aw - ew) / IME_CAND_PAGE;
         int pages = (im->ncand + IME_CAND_PAGE - 1) / IME_CAND_PAGE;
-        int inner = W - 2 * aw;
-        int cw = inner / IME_CAND_PAGE;
 
         if (pages < 1) {
             pages = 1;
@@ -993,13 +985,16 @@ static int ime_tap(ime *im, const lr_touch_ev *ev)
             }
             return 0;
         }
-        if (ev->x >= W - aw && ev->x < W) {
+        if (ev->x >= W - ew - aw && ev->x < W - ew) {
             if (im->cand_page + 1 < pages) {
                 im->cand_page++;
             }
             return 0;
         }
-        if (ev->x >= aw && ev->x < W - aw) {
+        if (ev->x >= W - ew) {
+            return 0; /* expand button: reserved like the native strip */
+        }
+        if (im->ncand > 0 && ev->x >= aw && ev->x < W - ew - aw) {
             int slot = (ev->x - aw) / cw;
             int idx = im->cand_page * IME_CAND_PAGE + slot;
 
@@ -1075,7 +1070,8 @@ int lr_ime_edit(lr_screen *scr, const lr_theme *th, const char *title,
         im.buf[n] = '\0';
         im.len = n;
     }
-    im.mode = IMEM_PINYIN;
+    im.lang = IMEL_PINYIN;
+    im.page = IMEP_LETTERS;
     im.shift = 0;
     im.f = lr_font_open(scr->font_path, IME_FONT_PX);
     if (im.f) {
