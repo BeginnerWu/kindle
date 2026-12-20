@@ -57,6 +57,56 @@ target_include_directories(mbedtls PUBLIC third_party/mbedtls/include
                                   PRIVATE third_party/mbedtls/library)
 target_compile_options(mbedtls PRIVATE -ffunction-sections -fdata-sections)
 
+# Prototype userspace IPv6 stack (vendored lwIP 2.2.0) over AF_PACKET.
+set(LWIP_SOURCES
+    third_party/lwip/src/api/err.c
+    third_party/lwip/src/core/def.c
+    third_party/lwip/src/core/inet_chksum.c
+    third_party/lwip/src/core/init.c
+    third_party/lwip/src/core/ip.c
+    third_party/lwip/src/core/mem.c
+    third_party/lwip/src/core/memp.c
+    third_party/lwip/src/core/netif.c
+    third_party/lwip/src/core/pbuf.c
+    third_party/lwip/src/core/raw.c
+    third_party/lwip/src/core/stats.c
+    third_party/lwip/src/core/sys.c
+    third_party/lwip/src/core/tcp.c
+    third_party/lwip/src/core/tcp_in.c
+    third_party/lwip/src/core/tcp_out.c
+    third_party/lwip/src/core/timeouts.c
+    third_party/lwip/src/core/udp.c
+    third_party/lwip/src/core/ipv6/ethip6.c
+    third_party/lwip/src/core/ipv6/icmp6.c
+    third_party/lwip/src/core/ipv6/inet6.c
+    third_party/lwip/src/core/ipv6/ip6.c
+    third_party/lwip/src/core/ipv6/ip6_addr.c
+    third_party/lwip/src/core/ipv6/ip6_frag.c
+    third_party/lwip/src/core/ipv6/mld6.c
+    third_party/lwip/src/core/ipv6/nd6.c
+    third_party/lwip/src/netif/ethernet.c
+)
+add_library(lwip OBJECT ${LWIP_SOURCES})
+target_include_directories(lwip PUBLIC
+    third_party/lwip/src/include
+    tools/ipv6_probe
+)
+target_compile_options(lwip PRIVATE -ffunction-sections -fdata-sections)
+
+add_executable(ipv6_probe tools/ipv6_probe/ipv6_probe.c)
+target_link_libraries(ipv6_probe PRIVATE lwip)
+target_compile_options(ipv6_probe PRIVATE
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+    -Werror=implicit-function-declaration
+    -Werror=incompatible-pointer-types
+    -Werror=int-conversion
+    -ffunction-sections
+    -fdata-sections
+)
+target_link_options(ipv6_probe PRIVATE -Wl,--gc-sections)
+
 add_executable(lightreader
     src/main.c
     src/probe.c
@@ -112,7 +162,7 @@ target_link_options(lightreader PRIVATE
     -Wl,--gc-sections
 )
 
-install(TARGETS lightreader RUNTIME DESTINATION bin)
+install(TARGETS lightreader ipv6_probe RUNTIME DESTINATION bin)
 
 # Host-side unit tests. Off by default so the Kindle build stays one binary.
 option(LR_BUILD_TESTS "Build the host test binaries" OFF)

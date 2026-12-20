@@ -133,10 +133,12 @@ jobs:
           rm -rf dist
           mkdir -p "$EXT/bin" "$EXT/lib" "$EXT/assets/fonts"
           cp build/lightreader "$EXT/bin/"
+          cp build/ipv6_probe "$EXT/bin/"
           cp package/extensions/lightreader/config.xml \
              package/extensions/lightreader/menu.json \
              package/extensions/lightreader/lightreader.sh \
              package/extensions/lightreader/probe.sh \
+             package/extensions/lightreader/ipv6_probe.sh \
              package/extensions/lightreader/fonts.sh \
              package/extensions/lightreader/showfile.sh \
              package/sample.txt \
@@ -147,8 +149,8 @@ jobs:
           cp package/fonts/wqy-microhei.ttc "$EXT/assets/fonts/"
           cp package/fonts/README.txt package/fonts/NOTICE.txt "$EXT/assets/fonts/"
           chmod 755 "$EXT/lightreader.sh" "$EXT/showfile.sh" "$EXT/probe.sh" \
-                    "$EXT/fonts.sh"
-          chmod 755 "$EXT/bin/lightreader"
+                    "$EXT/ipv6_probe.sh" "$EXT/fonts.sh"
+          chmod 755 "$EXT/bin/lightreader" "$EXT/bin/ipv6_probe"
           # Normalise line endings: the launcher must stay LF-only.
           find "$EXT" -name '*.sh' -exec sed -i 's/\r$//' {} +
           tar -czf "lightreader-kindlepw2-${GITHUB_SHA::8}.tar.gz" -C dist .

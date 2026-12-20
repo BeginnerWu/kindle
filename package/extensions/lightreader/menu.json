@@ -29,6 +29,12 @@
       "priority": 5,
       "action": "sh -c 'rm -rf /mnt/us/lightreader/cache/* /mnt/us/lightreader/state.db'",
       "status": "enabled"
+    },
+    {
+      "name": "IPv6 直连探测（写日志）",
+      "priority": 6,
+      "action": "sh ./ipv6_probe.sh",
+      "status": "enabled"
     }
   ]
 }

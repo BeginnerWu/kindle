@@ -1,0 +1,51 @@
+#ifndef LR_IPV6_PROBE_LWIPOPTS_H
+#define LR_IPV6_PROBE_LWIPOPTS_H
+
+#define NO_SYS 1
+#define LWIP_TIMERS 1
+#define SYS_LIGHTWEIGHT_PROT 0
+#define LWIP_NETCONN 0
+#define LWIP_SOCKET 0
+#define LWIP_NETIF_API 0
+
+#define LWIP_IPV4 0
+#define LWIP_IPV6 1
+#define LWIP_ARP 0
+#define LWIP_ETHERNET 1
+
+#define LWIP_ICMP6 1
+#define LWIP_IPV6_ND 1
+#define LWIP_IPV6_AUTOCONFIG 1
+#define LWIP_IPV6_SEND_ROUTER_SOLICIT 1
+#define LWIP_IPV6_MLD 1
+
+#define LWIP_TCP 1
+#define LWIP_UDP 0
+#define LWIP_RAW 1
+#define LWIP_DNS 0
+#define LWIP_DHCP 0
+#define LWIP_AUTOIP 0
+#define LWIP_IGMP 0
+
+#define LWIP_STATS 0
+#define LWIP_DEBUG 0
+
+#define MEM_LIBC_MALLOC 1
+#define MEMP_MEM_MALLOC 1
+#define MEM_ALIGNMENT 4
+
+#define TCP_MSS 1220
+#define TCP_WND (4 * TCP_MSS)
+#define TCP_SND_BUF (4 * TCP_MSS)
+#define TCP_SND_QUEUELEN 16
+#define MEMP_NUM_TCP_PCB 4
+#define MEMP_NUM_TCP_SEG 32
+#define MEMP_NUM_NETIF 2
+#define MEMP_NUM_PBUF 32
+#define PBUF_POOL_SIZE 32
+#define PBUF_POOL_BUFSIZE 1600
+
+#define LWIP_NETIF_TX_SINGLE_PBUF 1
+#define LWIP_DONT_PROVIDE_BYTEORDER_FUNCTIONS 1
+
+#endif /* LR_IPV6_PROBE_LWIPOPTS_H */
