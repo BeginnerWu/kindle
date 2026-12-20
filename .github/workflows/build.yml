@@ -101,7 +101,9 @@ jobs:
             exit 1
           fi
           echo "compiler: $GCC"
-          dirname "$GCC" >> "$GITHUB_PATH"
+          TOOLCHAIN_BIN=$(cd "$(dirname "$GCC")" && pwd)
+          echo "toolchain bin: $TOOLCHAIN_BIN"
+          echo "$TOOLCHAIN_BIN" >> "$GITHUB_PATH"
 
       - name: Check toolchain
         run: |
@@ -179,7 +181,9 @@ jobs:
             exit 1
           fi
           echo "compiler: $GCC"
-          dirname "$GCC" >> "$GITHUB_PATH"
+          TOOLCHAIN_BIN=$(cd "$(dirname "$GCC")" && pwd)
+          echo "toolchain bin: $TOOLCHAIN_BIN"
+          echo "$TOOLCHAIN_BIN" >> "$GITHUB_PATH"
 
       - name: Check toolchain
         run: |
