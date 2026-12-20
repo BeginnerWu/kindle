@@ -195,7 +195,8 @@ New in 0.8.3:
   shown: server address / username / password (masked with "*") and a "登录"
   button, no footer hint. Each field opens the in-screen keyboard (cancel
   keeps the old value). A server address without a scheme gets http:// added
-  automatically; https:// is rejected with "当前版本不支持 https://".
+  automatically; https:// is supported with built-in Mozilla CA verification,
+  optional tls_ca custom CA file and explicit insecure_tls = 1 opt-out.
 - A successful login validates the three fields, calls POST /api/auth/login,
   writes [server] url/username/password back into config.ini (comments and
   other keys kept) and enters the shelf with the returned token without
@@ -237,8 +238,8 @@ New in 0.8.2:
   vertically); left/right thirds still turn pages and the header band opens
   quick settings instead.
 - 同步 logs in again and pushes pending progress. 设置 opens a settings page:
-  * 服务器设置: edit [server] url with the keyboard, validated (https://
-    rejected), saved to config.ini, then reconnects and reloads the shelf.
+  * 服务器设置: edit [server] url with the keyboard, supporting both
+    http:// and https://, saved to config.ini, then reconnects and reloads the shelf.
   * 用户管理: current account + 切换账号 (see 0.8.3).
   * 关于本机: device name, model, firmware, masked serial (first 4 + "****"
     + last 4) and storage usage (bar, used/total/percent, free space,
@@ -495,7 +496,7 @@ still edit /mnt/us/lightreader/config.ini over USB.
     username = your-account
     password = your-password
 
-Only plain http:// is supported (no TLS in the binary). Both url and the two
+Both http:// and https:// are supported (https uses mbedTLS with the built-in Mozilla CA bundle; optional tls_ca / insecure_tls in config.ini). Both url and the two
 credentials are required: the server answers HTTP 400 when either field is
 empty, which the login page and the self-test report. If [server] url itself
 is empty, the launcher skips the app and draws the local sample.txt instead.

@@ -6,14 +6,19 @@
 # panel's Settings -> 服务器设置 can also edit the URL in place.
 
 [server]
-; Base URL of your 轻阅读 server. Use the LAN IP, not "lr.local":
-; the Kindle's resolver may not know that name.
-; Plain http:// only for now: the binary links no TLS library, and an
-; https:// URL is reported on screen instead of failing silently.
+; Base URL of your 轻阅读 server. Use the LAN IP or a public domain name
+; that the Kindle can resolve, not "lr.local".
+; Supported: http://host:port and https://domain:port.
+; HTTPS verifies the certificate against the built-in Mozilla CA bundle
+; and checks the host name. For a private CA or self-signed certificate,
+; set tls_ca to a PEM file on the Kindle (or use insecure_tls = 1 to
+; explicitly skip verification on a trusted LAN server).
 url = http://192.168.32.10:58082
 username =
 password =
-; kept for a future TLS build; currently unused
+; optional extra PEM CA / self-signed certificate path
+tls_ca =
+; 0 = verify HTTPS certificates (recommended), 1 = skip verification
 insecure_tls = 0
 ; seconds. read_timeout is per read; the toc stream gets 120 s regardless
 ; because the server builds the table of contents during the request.

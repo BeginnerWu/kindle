@@ -9,6 +9,8 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include "tls.h"
+
 /* The Kindle's libc has no memmem and no strncasecmp guarantee; both are
  * trivial here and keep the code identical between host and device. */
 
@@ -182,6 +184,19 @@ int lr_net_init(lr_net *n, const char *server, const char *token,
     return 0;
 }
 
+void lr_net_set_tls(lr_net *n, int insecure, const char *ca_file)
+{
+    if (!n) {
+        return;
+    }
+    n->insecure_tls = insecure ? 1 : 0;
+    if (ca_file && ca_file[0]) {
+        snprintf(n->tls_ca, sizeof(n->tls_ca), "%s", ca_file);
+    } else {
+        n->tls_ca[0] = '\0';
+    }
+}
+
 void lr_http_free(lr_http *r)
 {
     if (!r) {
@@ -294,6 +309,91 @@ static int write_all(int fd, const char *p, size_t n)
         n -= (size_t)w;
     }
     return 0;
+}
+
+typedef struct {
+    int fd;
+    lr_tls *tls;
+    int timed_out;
+    char err[220];
+} lr_conn;
+
+static int conn_open(lr_conn *c, const lr_net *n, char *err, size_t cap)
+{
+    int fd;
+
+    memset(c, 0, sizeof(*c));
+    c->fd = -1;
+    fd = connect_to(&n->u, n->connect_timeout, err, cap);
+    if (fd < 0) {
+        return -1;
+    }
+    c->fd = fd;
+    if (n->u.tls) {
+        c->tls = lr_tls_open(fd, n->u.host, n->insecure_tls, n->tls_ca, err,
+                             cap);
+        if (!c->tls) {
+            close(fd);
+            c->fd = -1;
+            return -1;
+        }
+    }
+    if (set_timeouts(fd, n->read_timeout) != 0) {
+        snprintf(err, cap, "cannot set socket timeouts");
+        if (c->tls) {
+            lr_tls_close(c->tls);
+            c->tls = NULL;
+        }
+        close(fd);
+        c->fd = -1;
+        return -1;
+    }
+    return 0;
+}
+
+static void conn_close(lr_conn *c)
+{
+    if (!c) {
+        return;
+    }
+    if (c->tls) {
+        lr_tls_close(c->tls);
+        c->tls = NULL;
+    }
+    if (c->fd >= 0) {
+        close(c->fd);
+        c->fd = -1;
+    }
+}
+
+static int conn_write(lr_conn *c, const char *p, size_t n)
+{
+    if (!c->tls) {
+        return write_all(c->fd, p, n);
+    }
+    if (lr_tls_write(c->tls, p, n) != 0) {
+        c->timed_out = lr_tls_timed_out(c->tls);
+        snprintf(c->err, sizeof(c->err), "%s", lr_tls_error(c->tls));
+        errno = c->timed_out ? EAGAIN : EIO;
+        return -1;
+    }
+    return 0;
+}
+
+static ssize_t conn_read(lr_conn *c, char *buf, size_t n)
+{
+    ssize_t r;
+
+    if (!c->tls) {
+        return recv(c->fd, buf, n, 0);
+    }
+    r = lr_tls_read(c->tls, buf, n);
+    if (r < 0) {
+        c->timed_out = lr_tls_timed_out(c->tls);
+        snprintf(c->err, sizeof(c->err), "%s", lr_tls_error(c->tls));
+        errno = c->timed_out ? EAGAIN : EIO;
+    }
+    return r;
 }
 
 /* ---- response parsing -------------------------------------------------- */
@@ -500,7 +600,7 @@ int lr_http_do(lr_net *n, const char *method, const char *path,
     lr_buf raw;
     char *full = NULL;
     size_t full_len;
-    int fd = -1;
+    lr_conn conn;
     int rc = -1;
     int head_end = -1;
     long content_length = -1;
@@ -510,25 +610,13 @@ int lr_http_do(lr_net *n, const char *method, const char *path,
     size_t body_off = 0;
 
     memset(out, 0, sizeof(*out));
+    memset(&conn, 0, sizeof(conn));
+    conn.fd = -1;
     if (!n || !method || !path) {
         snprintf(err, cap, "bad request");
         return -1;
     }
-    if (n->u.tls) {
-        snprintf(err, cap,
-                 "https is not supported yet; use http://host:port on the LAN");
-        return -1;
-    }
-
-    fd = connect_to(&n->u, n->connect_timeout, err, cap);
-    if (fd < 0) {
-        return -1;
-    }
-    /* The connect phase uses the connect timeout; a response, especially the
-     * toc stream, may take longer. */
-    if (set_timeouts(fd, n->read_timeout) != 0) {
-        snprintf(err, cap, "cannot set socket timeouts");
-        close(fd);
+    if (conn_open(&conn, n, err, cap) != 0) {
         return -1;
     }
 
@@ -542,7 +630,7 @@ int lr_http_do(lr_net *n, const char *method, const char *path,
 
     lr_buf_init(&req);
     lr_buf_addf(&req, "%s %s HTTP/1.1\r\n", method, full);
-    if (n->u.port == 80) {
+    if (n->u.port == (n->u.tls ? 443 : 80)) {
         lr_buf_addf(&req, "Host: %s\r\n", n->u.host);
     } else {
         lr_buf_addf(&req, "Host: %s:%d\r\n", n->u.host, n->u.port);
@@ -564,15 +652,16 @@ int lr_http_do(lr_net *n, const char *method, const char *path,
         lr_buf_adds(&req, body);
     }
 
-    if (write_all(fd, req.p, req.len) != 0) {
-        snprintf(err, cap, "send failed: %s", strerror(errno));
+    if (conn_write(&conn, req.p, req.len) != 0) {
+        snprintf(err, cap, "send failed: %s",
+                 conn.err[0] ? conn.err : strerror(errno));
         goto out;
     }
 
     lr_buf_init(&raw);
     for (;;) {
         char tmp[16384];
-        ssize_t got = recv(fd, tmp, sizeof(tmp), 0);
+        ssize_t got = conn_read(&conn, tmp, sizeof(tmp));
 
         if (got > 0) {
             lr_buf_add(&raw, tmp, (size_t)got);
@@ -588,7 +677,8 @@ int lr_http_do(lr_net *n, const char *method, const char *path,
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 snprintf(err, cap, "read timed out after %ds", n->read_timeout);
             } else {
-                snprintf(err, cap, "read failed: %s", strerror(errno));
+                snprintf(err, cap, "read failed: %s",
+                         conn.err[0] ? conn.err : strerror(errno));
             }
             goto out_raw;
         }
@@ -689,9 +779,7 @@ out:
     }
     lr_buf_free(&req);
     free(full);
-    if (fd >= 0) {
-        close(fd);
-    }
+    conn_close(&conn);
     return rc;
 }
 
@@ -908,7 +996,7 @@ int lr_http_download(lr_net *n, const char *path, long resume_from,
     lr_buf raw;
     char *full = NULL;
     size_t full_len;
-    int fd = -1;
+    lr_conn conn;
     int rc = -1;
     int head_end = -1;
     int status = 0;
@@ -935,6 +1023,8 @@ int lr_http_download(lr_net *n, const char *path, long resume_from,
     }
     memset(&sink, 0, sizeof(sink));
     memset(&cstate, 0, sizeof(cstate));
+    memset(&conn, 0, sizeof(conn));
+    conn.fd = -1;
     if (!n || !path || !dest_path) {
         snprintf(err, cap, "bad request");
         return -1;
@@ -942,19 +1032,7 @@ int lr_http_download(lr_net *n, const char *path, long resume_from,
     if (resume_from < 0) {
         resume_from = 0;
     }
-    if (n->u.tls) {
-        snprintf(err, cap,
-                 "https is not supported yet; use http://host:port on the LAN");
-        return -1;
-    }
-
-    fd = connect_to(&n->u, n->connect_timeout, err, cap);
-    if (fd < 0) {
-        return -1;
-    }
-    if (set_timeouts(fd, n->read_timeout) != 0) {
-        snprintf(err, cap, "cannot set socket timeouts");
-        close(fd);
+    if (conn_open(&conn, n, err, cap) != 0) {
         return -1;
     }
 
@@ -968,7 +1046,7 @@ int lr_http_download(lr_net *n, const char *path, long resume_from,
 
     lr_buf_init(&req);
     lr_buf_addf(&req, "GET %s HTTP/1.1\r\n", full);
-    if (n->u.port == 80) {
+    if (n->u.port == (n->u.tls ? 443 : 80)) {
         lr_buf_addf(&req, "Host: %s\r\n", n->u.host);
     } else {
         lr_buf_addf(&req, "Host: %s:%d\r\n", n->u.host, n->u.port);
@@ -985,8 +1063,9 @@ int lr_http_download(lr_net *n, const char *path, long resume_from,
     }
     lr_buf_adds(&req, "\r\n");
 
-    if (write_all(fd, req.p, req.len) != 0) {
-        snprintf(err, cap, "send failed: %s", strerror(errno));
+    if (conn_write(&conn, req.p, req.len) != 0) {
+        snprintf(err, cap, "send failed: %s",
+                 conn.err[0] ? conn.err : strerror(errno));
         goto out;
     }
 
@@ -1011,7 +1090,7 @@ int lr_http_download(lr_net *n, const char *path, long resume_from,
         if (head_end >= 0) {
             break;
         }
-        got = recv(fd, tmp, sizeof(tmp), 0);
+        got = conn_read(&conn, tmp, sizeof(tmp));
         if (got > 0) {
             lr_buf_add(&raw, tmp, (size_t)got);
         } else if (got == 0) {
@@ -1023,7 +1102,8 @@ int lr_http_download(lr_net *n, const char *path, long resume_from,
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 snprintf(err, cap, "read timed out after %ds", n->read_timeout);
             } else {
-                snprintf(err, cap, "read failed: %s", strerror(errno));
+                snprintf(err, cap, "read failed: %s",
+                         conn.err[0] ? conn.err : strerror(errno));
             }
             goto out_raw;
         }
@@ -1136,7 +1216,7 @@ int lr_http_download(lr_net *n, const char *path, long resume_from,
             }
             {
                 char tmp[16384];
-                ssize_t got = recv(fd, tmp, sizeof(tmp), 0);
+                ssize_t got = conn_read(&conn, tmp, sizeof(tmp));
 
                 if (got > 0) {
                     p = tmp;
@@ -1161,7 +1241,7 @@ int lr_http_download(lr_net *n, const char *path, long resume_from,
                                  n->read_timeout);
                     } else {
                         snprintf(err, cap, "read failed: %s",
-                                 strerror(errno));
+                                 conn.err[0] ? conn.err : strerror(errno));
                     }
                     goto out_raw;
                 }
@@ -1196,8 +1276,6 @@ out_raw:
 out:
     lr_buf_free(&req);
     free(full);
-    if (fd >= 0) {
-        close(fd);
-    }
+    conn_close(&conn);
     return rc;
 }

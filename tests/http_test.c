@@ -529,16 +529,19 @@ int main(void)
         remove(path);
     }
 
-    /* https must fail loudly rather than speak plain text to a TLS port. */
+    /* https URLs parse with TLS enabled and the default 443 port. */
     {
         lr_net snet;
 
         expect(lr_net_init(&snet, "https://example.test", "", 1, 1) == 0,
                "https init parses");
-        expect(lr_http_do(&snet, "GET", "/", NULL, NULL, &r, err,
-                          sizeof(err)) != 0,
-               "https is refused with an error");
-        expect(strstr(err, "https") != NULL, "error names https");
+        expect(snet.u.tls == 1 && snet.u.port == 443,
+               "https URL enables TLS");
+        lr_net_set_tls(&snet, 0, "");
+        lr_net_set_tls(&snet, 1, "/tmp/ca.pem");
+        expect(snet.insecure_tls == 1 &&
+                   strcmp(snet.tls_ca, "/tmp/ca.pem") == 0,
+               "TLS policy settings");
     }
 
     pthread_join(th, NULL);

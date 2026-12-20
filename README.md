@@ -12,7 +12,7 @@
 | 开发环境 | Windows；用 GitHub Actions 交叉编译（`koxtoolchain` / `kindlepw2`） |
 | 首版范围 | 文字章节 + 进度同步；PDF 放后期 |
 | 接管程度 | 先与原生系统共存，稳定后再考虑开机直达 |
-| 网络 | 自写 socket HTTP 客户端，仅 `http://`（局域网）；TLS 未链接 |
+| 网络 | 自写 socket HTTP/1.1 客户端，支持 `http://` 与 `https://`（mbedTLS + 内置 Mozilla CA 校验） |
 
 ## 三条关键结论
 
@@ -163,7 +163,7 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
       阅读页右翻到章末自动进下一章，左翻到章首自动退上一章；阅读菜单「目录」进目录页
       （目录页点章节跳转、点顶部回书架），菜单「关闭」直接回书架（v0.8.1 起无返回图标）
 - [x] **P1.1 网络实现**：自写 HTTP/1.1（`getaddrinfo`、自管连接超时、Content-Length、
-      chunked、SSE 行解析）、严格 JSON、URL 编码；HTTPS 会明确报错，待后续移植 TLS
+      chunked、SSE 行解析）、严格 JSON、URL 编码；HTTPS 通过内置 mbedTLS 与 Mozilla 根证书校验域名证书，支持自定义 `tls_ca` 与显式 `insecure_tls`
 - [ ] 上机复验 P1.1（v0.4.1）：真实服务器登录/书架/章节、翻页流畅；手机端读一段后 Kindle
       打开同书直接落到同一页附近；Kindle 读到另一页退出，手机端下拉/重进能看到新进度与百分比
 - [x] **P1.2 离线缓存**（v0.4.0）：书架、目录、章节、进度写入
@@ -245,7 +245,7 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
       亮度卡片显示 `当前 / 上限`，`-`/`+` 每次 ±1，点按或左右拖滑条直接设值
       （`lipc-set-prop com.lab126.powerd flIntensity`，上限 `flMaxIntensity`，无 lipc 回退
       `/sys/class/backlight/max77696-bl/brightness`）；「同步」重新登录并补推 pending 进度；
-      「设置」进入设置页：服务器设置（屏内键盘改 `[server] url`，校验格式并拒绝 `https://`，保存后自动
+      「设置」进入设置页：服务器设置（屏内键盘改 `[server] url`，支持 `http://` 与 `https://`，保存后自动
       重新登录并刷新书架）、用户管理（当前账号 + 「切换账号」）、关于本机（设备名称/型号/固件/脱敏
       序列号 + 存储用量进度条：已用/总量/百分比/可用空间/轻阅读缓存/其他数据）；`src/hw.c` 硬件访问
       全部 best-effort（工具缺失时回退 sysfs/文件或报告原因，不阻塞 UI）；`src/touch.c` 新增全局手势
@@ -254,7 +254,7 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
 - [x] **v0.8.3 登录页与切换账号**（2026-12-18）：`src/login.c` 全屏登录页（标题「登录」，服务器地址 /
       用户名 / 密码三个输入框 + 「登录」按钮，密码掩码 `*`，无底部提示文字），输入框用屏内键盘编辑
       （取消保留原值）；启动时缺 `url`/`username`/`password` 或保存的 `url` 无效则显示登录页
-      （`url` 留空仍回退本地 `sample.txt`）；服务器地址未写协议自动补 `http://`，`https://` 提示不支持；
+      （`url` 留空仍回退本地 `sample.txt`）；服务器地址未写协议自动补 `http://`，`https://` 使用内置 CA 校验并支持自定义 `tls_ca` / `insecure_tls`；
       点「登录」先校验三项非空并调 `/api/auth/login`，成功后把三键写回 `config.ini [server]`（保留
       注释与其他键），直接用返回 token 进入书架（跳过重复登录）；配置完整时启动自动登录；
       快速设置 → 设置 → 用户管理 →「切换账号」弹出登录页（标题「切换账号」，预填服务器地址，
@@ -323,7 +323,7 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
    已有 `config.ini` 不会被覆盖：把 `[reader]` 的 `font_size` 改成 40（其余保持原样），
    或者进阅读器 → 菜单 → 排版设置里调好，程序会自己写回那一行。
 2. 首次启动如果 `config.ini` 里还没有账号密码（示例配置默认只填了 `url`），会先显示登录页：
-   用屏内键盘填服务器地址（`http://192.168.32.10:58082`，可省略 `http://`，暂不支持 `https`）、用户名、密码，
+   用屏内键盘填服务器地址（如 `http://192.168.32.10:58082` 或 `https://domain:1006`）、用户名、密码，
    登录成功后自动写回 `/mnt/us/lightreader/config.ini` 的 `[server]`，以后启动自动登录。
    也可以提前用 USB 编辑 `config.ini` 填好 `[server]` 三键（`url` 也留空则回退本地模式，直接读 `sample.txt`）。
    然后在 Kindle 上依次运行 KUAL 里的「接口自检（显示日志）」和「打开书架 / 阅读器」：

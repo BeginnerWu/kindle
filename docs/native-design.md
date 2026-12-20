@@ -188,7 +188,7 @@ v0.7.0（P2 收尾：屏内键盘 / 书库 / 书架管理 / 封面墙 / 划线�
   `wpa_cli`（并尝试 `lipc-set-prop com.lab126.wifid scan 1`）后轮询 `scan_results` 约 2 秒；
   亮度滑条/± 调节背光（`lipc-set-prop com.lab126.powerd flIntensity`，上限 `flMaxIntensity`，
   无 lipc 回退 sysfs）；
-  「设置」进入服务器设置（编辑 `[server] url` 并重连；v0.8.3 拒绝 `https://`）、用户管理
+  「设置」进入服务器设置（编辑 `[server] url` 并重连，支持 `http://` 与 `https://`）、用户管理
   （显示当前账号，点「切换账号」弹出登录页，取消不改原账号，登录成功后保存新账号并重新登录）
   与「关于本机」（设备名称/型号/固件/脱敏序列号与存储用量）；「同步」重新登录并推送 pending 进度。
   笔记定位与 App 一致：`text_content` 为去空白选区文本，`range_start` 为章节去空白扁平文本中
@@ -273,7 +273,7 @@ v0.8.2（2026-12-18 全局快速设置与系统设置）：
   `powerd flIntensity` 与上限 `flMaxIntensity`，失败回退
   `/sys/class/backlight/max77696-bl/brightness`；设备信息与存储用量读 `/proc`、`/sys`、`statvfs`。
 - 亮度每次调整后写回硬件并刷新滑条；「同步」回调 `hooks.sync`（重新登录并补推 pending）；
-  「设置」子页：服务器设置（编辑 `[server] url`，校验 `http://`、拒绝 `https://`，保存后回调
+  「设置」子页：服务器设置（编辑 `[server] url`，支持 `http://` 与 `https://`，保存后回调
   `hooks.apply_account` 重建连接并重新登录）、用户管理（当前账号 + 「切换账号」）、
   关于本机（设备名称/型号/固件/脱敏序列号 + 存储用量条与数值）。
 - `src/ui.c` 新增 `lr_canvas_fill_circle()` 供滑条圆点、开关、图标使用。
@@ -283,7 +283,7 @@ v0.8.3（2026-12-18 全屏登录页与切换账号）：
   allow_cancel, token_out, token_cap, stopped)` 显示全屏登录页（独立 UI 字体），字段为
   「服务器地址 / 用户名 / 密码」（密码以 `*` 掩码），点字段弹出屏内键盘（完整拼音键盘）；
   按钮为「登录」，`allow_cancel` 时另有「返回」并允许长按取消。提交时校验非空、自动补
-  `http://`、拒绝 `https://`，调用 `POST /api/auth/login`；成功后写回 `cfg` 与
+  `http://` 与 `https://`，调用 `POST /api/auth/login`；成功后写回 `cfg` 与
   `config.ini [server]` 的 `url/username/password`，把 token 复制给调用者并返回 1；
   取消返回 0，`stopped()` 触发返回 -1。
 - `src/app.c` 启动：`server/user/pass` 任一为空时先显示登录页（标题「登录」，不可取消）；
@@ -503,7 +503,7 @@ v0.11.5（2026-12-19 第五轮真机反馈）：
   否则回退 lipc `ssid` / `currentEssid`。
 
 HTTP 是自写的 socket 客户端（`src/net.c`），只支持 `http://`：Kindle 固件里没有可链接的
-TLS 库，`https://` 会在日志与屏幕上明确报错，等 P2 再考虑移植 mbedTLS。
+TLS 库；现已内置 mbedTLS 客户端与 Mozilla 根证书支持 `https://`。
 
 实际实现与下文设计有几处**有意偏差**，以本文档其余章节为准时要先替换成这些结论：
 
@@ -918,7 +918,7 @@ int api_pdf(int book_id, const char *dest);      // Range 续传
   - 其他：`?start=<line>&end=<next_line>`；最后一章 `end=total_lines`。
 - 图片 URL：优先用章节 HTML 里的 `src`；若为相对路径，拼 `/api/books/{id}/image?path=...&token=...`。
 - 封面：`/api/books/{id}/cover?token=...`；缓存为 300×400 灰度。
-- HTTPS：内置 CA 或提供 `insecure=1` 配置；`lr.local` 在 Kindle 上可能无法解析，建议直接填 IP。
+- HTTPS：内置 Mozilla CA 校验，可用 `tls_ca` 提供私有 CA/自签证书，或 `insecure_tls = 1` 显式跳过校验。
 - 超时：连接 10s，读 30s；失败重试 2 次。
 - 401：清除 token，进入登录引导。
 
@@ -985,7 +985,7 @@ theme = light
 auto_sleep = 300
 ```
 
-- 只支持 `http://`（`https://` 在登录页和服务器设置页明确拒绝）；`url` 留空时本地 CLI
+- 支持 `http://` 与 `https://`；`url` 留空时本地 CLI
   阅读路径可回退到 `sample.txt`。
 - 启动流程（`src/app.c`）：读配置 → 字段缺失或地址非法则显示登录页并 `POST /api/auth/login`
   → 成功后 token 保存在内存 `lr_net` / `app` 中并继续自动登录 → 拉书架进页面；之后每次启动

@@ -8,6 +8,52 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
+set(MBEDTLS_SOURCES
+    third_party/mbedtls/library/aes.c
+    third_party/mbedtls/library/asn1parse.c
+    third_party/mbedtls/library/asn1write.c
+    third_party/mbedtls/library/base64.c
+    third_party/mbedtls/library/bignum.c
+    third_party/mbedtls/library/chacha20.c
+    third_party/mbedtls/library/chachapoly.c
+    third_party/mbedtls/library/cipher.c
+    third_party/mbedtls/library/cipher_wrap.c
+    third_party/mbedtls/library/constant_time.c
+    third_party/mbedtls/library/ctr_drbg.c
+    third_party/mbedtls/library/ecdh.c
+    third_party/mbedtls/library/ecdsa.c
+    third_party/mbedtls/library/ecp.c
+    third_party/mbedtls/library/ecp_curves.c
+    third_party/mbedtls/library/entropy.c
+    third_party/mbedtls/library/entropy_poll.c
+    third_party/mbedtls/library/error.c
+    third_party/mbedtls/library/gcm.c
+    third_party/mbedtls/library/md.c
+    third_party/mbedtls/library/oid.c
+    third_party/mbedtls/library/pem.c
+    third_party/mbedtls/library/pk.c
+    third_party/mbedtls/library/pk_wrap.c
+    third_party/mbedtls/library/pkparse.c
+    third_party/mbedtls/library/platform.c
+    third_party/mbedtls/library/platform_util.c
+    third_party/mbedtls/library/poly1305.c
+    third_party/mbedtls/library/rsa.c
+    third_party/mbedtls/library/rsa_internal.c
+    third_party/mbedtls/library/sha1.c
+    third_party/mbedtls/library/sha256.c
+    third_party/mbedtls/library/sha512.c
+    third_party/mbedtls/library/ssl_ciphersuites.c
+    third_party/mbedtls/library/ssl_cli.c
+    third_party/mbedtls/library/ssl_msg.c
+    third_party/mbedtls/library/ssl_tls.c
+    third_party/mbedtls/library/x509.c
+    third_party/mbedtls/library/x509_crt.c
+)
+add_library(mbedtls STATIC ${MBEDTLS_SOURCES})
+target_include_directories(mbedtls PUBLIC third_party/mbedtls/include
+                                  PRIVATE third_party/mbedtls/library)
+target_compile_options(mbedtls PRIVATE -ffunction-sections -fdata-sections)
+
 add_executable(lightreader
     src/main.c
     src/probe.c
@@ -21,6 +67,7 @@ add_executable(lightreader
     src/fb.c
     src/touch.c
     src/net.c
+    src/tls.c
     src/json.c
     src/html.c
     src/image.c
@@ -56,7 +103,7 @@ target_compile_options(lightreader PRIVATE
     -fdata-sections
 )
 
-target_link_libraries(lightreader PRIVATE m)
+target_link_libraries(lightreader PRIVATE mbedtls m)
 
 target_link_options(lightreader PRIVATE
     -Wl,--gc-sections
@@ -158,9 +205,10 @@ if(LR_BUILD_TESTS)
     # A real loopback server in a thread: framing bugs fail on the host, not on
     # the Kindle. No external dependencies, no ports left open.
     find_package(Threads REQUIRED)
-    add_executable(lr_http_test tests/http_test.c src/net.c src/util.c)
+    add_executable(lr_http_test tests/http_test.c src/net.c src/tls.c
+                   src/util.c)
     target_include_directories(lr_http_test PRIVATE src)
-    target_link_libraries(lr_http_test PRIVATE Threads::Threads)
+    target_link_libraries(lr_http_test PRIVATE Threads::Threads mbedtls)
     target_compile_options(lr_http_test PRIVATE
         -Wall
         -Wextra
@@ -219,10 +267,10 @@ if(LR_BUILD_TESTS)
     # Full-book offline cache against a local fake server: chapters/images,
     # resume, PDF detection, unified status and content-preserving deletion.
     add_executable(lr_offline_test tests/offline_test.c src/offline.c
-                   src/download.c src/api.c src/net.c src/json.c src/html.c
-                   src/cache.c src/util.c)
+                   src/download.c src/api.c src/net.c src/tls.c src/json.c
+                   src/html.c src/cache.c src/util.c)
     target_include_directories(lr_offline_test PRIVATE src)
-    target_link_libraries(lr_offline_test PRIVATE Threads::Threads m)
+    target_link_libraries(lr_offline_test PRIVATE Threads::Threads mbedtls m)
     target_compile_options(lr_offline_test PRIVATE
         -Wall
         -Wextra
@@ -235,10 +283,10 @@ if(LR_BUILD_TESTS)
 
     # The API layer against a canned server: login, shelf, SSE toc, chapter,
     # progress and the 401/404 paths.
-    add_executable(lr_api_test tests/api_test.c src/api.c src/net.c src/json.c
-                   src/util.c)
+    add_executable(lr_api_test tests/api_test.c src/api.c src/net.c src/tls.c
+                   src/json.c src/util.c)
     target_include_directories(lr_api_test PRIVATE src)
-    target_link_libraries(lr_api_test PRIVATE Threads::Threads)
+    target_link_libraries(lr_api_test PRIVATE Threads::Threads mbedtls)
     target_compile_options(lr_api_test PRIVATE
         -Wall
         -Wextra

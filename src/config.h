@@ -14,6 +14,7 @@ typedef struct {
     char user[128];
     char pass[128];
     int insecure_tls;
+    char tls_ca[256]; /* optional extra PEM CA / self-signed certificate */
     int connect_timeout;
     int read_timeout;
 

@@ -1953,16 +1953,12 @@ static int server_tap(int x, int y)
         snprintf(g.notice, sizeof(g.notice), "%s", "服务器地址不能为空");
         return 1;
     }
-    if (strncmp(url, "https://", 8) == 0) {
-        snprintf(g.notice, sizeof(g.notice), "%s",
-                 "当前版本不支持 https://");
-        return 1;
-    }
     if (lr_net_init(&tmp, url, "", g.cfg->connect_timeout,
                     g.cfg->read_timeout) != 0) {
         snprintf(g.notice, sizeof(g.notice), "%s", "服务器地址无效");
         return 1;
     }
+    lr_net_set_tls(&tmp, g.cfg->insecure_tls, g.cfg->tls_ca);
     snprintf(g.cfg->server, sizeof(g.cfg->server), "%s", url);
     save_server_or_user();
     return 1;

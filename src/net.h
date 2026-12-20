@@ -1,9 +1,10 @@
 /*
  * net.h — the little HTTP client the reader needs.
  *
- * Plain sockets, IPv4/IPv6 via getaddrinfo, HTTP/1.1 with content-length or
- * chunked bodies. HTTPS is rejected with a clear message instead of failing
- * mysteriously: TLS is not linked in (the binary depends on libc only).
+ * Sockets, IPv4/IPv6 via getaddrinfo, HTTP/1.1 with content-length or
+ * chunked bodies. HTTPS uses the bundled mbedTLS client with the embedded
+ * Mozilla CA bundle; an optional PEM CA file adds private/self-signed roots,
+ * and insecure_tls explicitly disables certificate checks.
  */
 
 #ifndef LR_NET_H
@@ -24,6 +25,8 @@ typedef struct {
     char token[256];
     int connect_timeout; /* seconds */
     int read_timeout;
+    int insecure_tls;
+    char tls_ca[256]; /* optional extra PEM CA / self-signed certificate */
 } lr_net;
 
 typedef struct {
@@ -41,6 +44,9 @@ int lr_url_parse(const char *s, lr_url *u);
  * empty. Returns 0, or -1 when the server is unusable. */
 int lr_net_init(lr_net *n, const char *server, const char *token,
                 int connect_timeout, int read_timeout);
+
+/* Sets HTTPS certificate policy after lr_net_init(). ca_file may be empty. */
+void lr_net_set_tls(lr_net *n, int insecure, const char *ca_file);
 
 void lr_http_free(lr_http *r);
 

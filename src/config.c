@@ -135,6 +135,8 @@ int lr_config_load(lr_config *c, const char *path)
                 copy_str(c->pass, sizeof(c->pass), val);
             } else if (strcmp(key, "insecure_tls") == 0) {
                 c->insecure_tls = atoi(val);
+            } else if (strcmp(key, "tls_ca") == 0) {
+                copy_str(c->tls_ca, sizeof(c->tls_ca), val);
             } else if (strcmp(key, "connect_timeout") == 0) {
                 c->connect_timeout = atoi(val);
             } else if (strcmp(key, "read_timeout") == 0) {

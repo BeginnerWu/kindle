@@ -278,13 +278,8 @@ int lr_login_show(lr_screen *scr, lr_config *cfg, const char *config_path,
                         server, user, pass, msg, 0, allow_cancel);
             continue;
         }
-        if (strncmp(server, "https://", 8) == 0) {
-            snprintf(msg, sizeof(msg), "%s", "当前版本不支持 https://");
-            login_paint(scr, cfg, ftitle, fui, heading ? heading : "登录",
-                        server, user, pass, msg, 0, allow_cancel);
-            continue;
-        }
-        if (strncmp(server, "http://", 7) != 0) {
+        if (strncmp(server, "http://", 7) != 0 &&
+            strncmp(server, "https://", 8) != 0) {
             char tmp[sizeof(server)];
 
             snprintf(tmp, sizeof(tmp), "http://%s", server);
@@ -302,6 +297,7 @@ int lr_login_show(lr_screen *scr, lr_config *cfg, const char *config_path,
                             msg, 0, allow_cancel);
                 continue;
             }
+            lr_net_set_tls(&net, cfg->insecure_tls, cfg->tls_ca);
             login_paint(scr, cfg, ftitle, fui, heading ? heading : "登录",
                         server, user, pass, msg, 1, allow_cancel);
             err[0] = '\0';
