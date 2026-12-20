@@ -41,6 +41,12 @@
       "priority": 7,
       "action": "sh ./ipv6_diag.sh",
       "status": "enabled"
+    },
+    {
+      "name": "导出内核配置与备份（写日志）",
+      "priority": 8,
+      "action": "sh ./kernel_backup.sh",
+      "status": "enabled"
     }
   ]
 }
