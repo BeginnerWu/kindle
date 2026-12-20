@@ -14,14 +14,18 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${IPV6_KERNEL_WORK:-"$ROOT/build-ipv6-kernel"}
 OUT=${1:-"$WORK/out"}
-SRC="$WORK/linux"
 CROSS_COMPILE=${CROSS_COMPILE:-arm-kindlepw2-linux-gnueabi-}
 KERNEL_REPO="paper42/kindle-linux-3.0.35-lab126"
 KERNEL_COMMIT="72b2d4387d5732f2a323dd4e9c37779017a4695f"
 CONFIG_SRC="$ROOT/tools/ipv6_kernel/wario-5.16.2.1.1.config"
+INITRAMFS_STOCK="$ROOT/tools/ipv6_kernel/initramfs-stock.cpio.gz"
+INITRAMFS_CPIO="$WORK/initramfs-ipv6.cpio"
 JOBS=${JOBS:-$(nproc)}
 
 mkdir -p "$WORK" "$OUT"
+WORK=$(cd "$WORK" && pwd)
+OUT=$(cd "$OUT" && pwd)
+SRC="$WORK/linux"
 
 if [ ! -f "$SRC/Makefile" ]; then
     echo "== downloading kernel source $KERNEL_REPO@$KERNEL_COMMIT"
@@ -69,14 +73,43 @@ for p in list(root.rglob("*.S")) + list(root.rglob("*.s")):
     s = re.sub(r"(\.section\s+[^,\n]+,\s*)#alloc\b", r'\1"a"', s)
     if s != o:
         p.write_text(s, encoding="utf-8")
+
+# The stock config sets CONFIG_FB_MXC_EINK_REAGL=m but this GPL tree lacks
+# its Kconfig entry; add it so oldconfig keeps the option and the module
+# retains REAGL support.
+mxc_kconfig = root / "drivers/video/mxc/Kconfig"
+ks = mxc_kconfig.read_text(encoding="utf-8", errors="replace")
+if "config FB_MXC_EINK_REAGL\n" not in ks:
+    ks = ks.replace(
+        "config FB_MXC_EINK_WORK_BUFFER_B\n",
+        'config FB_MXC_EINK_REAGL\n'
+        '\ttristate "E-Ink REAGL support"\n'
+        '\tdepends on FB_MXC_EINK_PANEL\n'
+        '\n'
+        'config FB_MXC_EINK_WORK_BUFFER_B\n',
+        1,
+    )
+    mxc_kconfig.write_text(ks, encoding="utf-8")
 PY
 
-# Start from the exact running-kernel config and enable only core IPv6.
+# Materialize the stock initramfs archive before oldconfig; it will be
+# rewritten with newly built modules after the module build step.
+python3 - "$INITRAMFS_STOCK" "$INITRAMFS_CPIO" <<'PY'
+import gzip
+import sys
+from pathlib import Path
+
+Path(sys.argv[2]).write_bytes(gzip.decompress(Path(sys.argv[1]).read_bytes()))
+PY
+
+# Start from the exact running-kernel config, enable core IPv6, and embed
+# the stock recovery initramfs.
 cp "$CONFIG_SRC" "$SRC/.config"
-python3 - "$SRC/.config" <<'PY'
+python3 - "$SRC/.config" "$INITRAMFS_CPIO" <<'PY'
 import sys
 
 path = sys.argv[1]
+initramfs = sys.argv[2]
 lines = open(path, encoding="utf-8").read().splitlines()
 out = []
 for line in lines:
@@ -84,8 +117,15 @@ for line in lines:
         continue
     if line.startswith("CONFIG_IPV6=") or line.startswith("# CONFIG_IPV6_"):
         continue
+    if line.startswith("CONFIG_INITRAMFS_SOURCE="):
+        continue
+    if line.startswith("CONFIG_INITRAMFS_COMPRESSION_") or \
+       line.startswith("# CONFIG_INITRAMFS_COMPRESSION_"):
+        continue
     out.append(line)
 out.append("CONFIG_IPV6=y")
+out.append('CONFIG_INITRAMFS_SOURCE="%s"' % initramfs)
+out.append("CONFIG_INITRAMFS_COMPRESSION_NONE=y")
 open(path, "w", encoding="utf-8").write("\n".join(out) + "\n")
 PY
 
@@ -104,14 +144,87 @@ if ! grep -q '^CONFIG_IPV6=y$' "$SRC/.config"; then
     tail -n 80 "$OUT/oldconfig.log"
     exit 1
 fi
+if ! grep -q '^CONFIG_FB_MXC_EINK_REAGL=m$' "$SRC/.config"; then
+    echo "ERROR: CONFIG_FB_MXC_EINK_REAGL=m lost after oldconfig"
+    tail -n 80 "$OUT/oldconfig.log"
+    exit 1
+fi
 cp "$SRC/.config" "$OUT/config-ipv6"
 
-echo "== building uImage + modules (jobs=$JOBS)"
 # -fcommon: Linux 3.0 predates GCC 10's -fno-common default.
+KCFLAGS="-fcommon -Wno-error=implicit-int -Wno-error=implicit-function-declaration -Wno-error=incompatible-pointer-types -Wno-error=int-conversion"
+
+echo "== building modules (jobs=$JOBS)"
 make -C "$SRC" -j"$JOBS" ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" \
-    LOCALVERSION= \
-    KCFLAGS="-fcommon -Wno-error=implicit-int -Wno-error=implicit-function-declaration -Wno-error=incompatible-pointer-types -Wno-error=int-conversion" \
-    uImage modules \
+    LOCALVERSION= KCFLAGS="$KCFLAGS" modules \
+    2>&1 | tee "$OUT/build-modules.log"
+
+echo "== replacing modules in stock initramfs"
+python3 - "$INITRAMFS_STOCK" "$SRC" "$INITRAMFS_CPIO" <<'PY'
+import gzip
+import sys
+from pathlib import Path
+
+stock_gz, src, out_cpio = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+data = gzip.decompress(stock_gz.read_bytes())
+
+replace = {
+    "lib/modules/3.0.35-lab126/kernel/drivers/usb/gadget/g_file_storage.ko":
+        "drivers/usb/gadget/g_file_storage.ko",
+    "lib/modules/3.0.35-lab126/kernel/drivers/usb/gadget/arcotg_udc.ko":
+        "drivers/usb/gadget/arcotg_udc.ko",
+    "lib/modules/3.0.35-lab126/kernel/drivers/usb/otg/fsl_otg_arc.ko":
+        "drivers/usb/otg/fsl_otg_arc.ko",
+    "lib/modules/3.0.35-lab126/kernel/drivers/usb/host/ehci-hcd.ko":
+        "drivers/usb/host/ehci-hcd.ko",
+    "lib/modules/3.0.35-lab126/kernel/drivers/video/mxc/mxc_epdc_fb.ko":
+        "drivers/video/mxc/mxc_epdc_fb.ko",
+}
+
+entries = []
+pos = 0
+replaced = 0
+while pos + 110 <= len(data):
+    hdr = data[pos:pos + 110]
+    if hdr[:6] != b"070701":
+        raise SystemExit("invalid cpio header at %d" % pos)
+    fields = [int(hdr[6 + i * 8:6 + (i + 1) * 8], 16) for i in range(13)]
+    namesize = fields[11]
+    filesize = fields[6]
+    name_b = data[pos + 110:pos + 110 + namesize]
+    name = name_b[:-1].decode("utf-8", "replace") if name_b.endswith(b"\0") \
+        else name_b.decode("utf-8", "replace")
+    pos = (pos + 110 + namesize + 3) & ~3
+    fdata = data[pos:pos + filesize]
+    pos = (pos + filesize + 3) & ~3
+    if name in replace:
+        fdata = (src / replace[name]).read_bytes()
+        replaced += 1
+    entries.append((fields, name_b, fdata))
+    if name == "TRAILER!!!":
+        break
+
+if replaced != len(replace):
+    raise SystemExit("replaced %d of %d initramfs modules" %
+                     (replaced, len(replace)))
+
+out = bytearray()
+for fields, name_b, fdata in entries:
+    fields = list(fields)
+    fields[6] = len(fdata)
+    hdr = b"070701" + b"".join(("%08X" % x).encode("ascii") for x in fields)
+    out += hdr + name_b
+    out += b"\0" * ((-(len(hdr) + len(name_b))) % 4)
+    out += fdata
+    out += b"\0" * ((-len(fdata)) % 4)
+out_cpio.write_bytes(out)
+print("initramfs modules replaced:", replaced,
+      "archive bytes:", len(out))
+PY
+
+echo "== building uImage (jobs=$JOBS)"
+make -C "$SRC" -j"$JOBS" ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" \
+    LOCALVERSION= KCFLAGS="$KCFLAGS" uImage \
     2>&1 | tee "$OUT/build.log"
 
 if [ ! -f "$SRC/arch/arm/boot/uImage" ]; then
@@ -155,6 +268,23 @@ if load != 0x80008000 or entry != 0x80008000:
     print("ERROR: unexpected load/entry: %08x/%08x" % (load, entry))
     sys.exit(1)
 
+# Make sure the stock recovery initramfs is really embedded in the kernel.
+import zlib
+payload = b[64:64 + size]
+gz = payload.find(b"\x1f\x8b\x08")
+if gz < 0:
+    print("ERROR: compressed kernel not found in uImage")
+    sys.exit(1)
+vmlinux = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(payload[gz:])
+if b"bin/recovery-util" not in vmlinux or b"TRAILER!!!" not in vmlinux:
+    print("ERROR: stock initramfs missing from built kernel")
+    sys.exit(1)
+
+config = (src / ".config").read_text(encoding="utf-8")
+if "CONFIG_FB_MXC_EINK_REAGL=m\n" not in config:
+    print("ERROR: CONFIG_FB_MXC_EINK_REAGL=m missing from final config")
+    sys.exit(1)
+
 info = [
     "release=%s" % release,
     "uImage_name=%s" % name,
@@ -163,6 +293,9 @@ info = [
     "data_size=%d" % size,
     "file_size=%d" % len(b),
     "uImage_sha256=%s" % hashlib.sha256(b).hexdigest(),
+    "vmlinux_size=%d" % len(vmlinux),
+    "initramfs_embedded=yes",
+    "fb_eink_reagl=enabled",
 ]
 info_path.write_text("\n".join(info) + "\n", encoding="utf-8")
 print("\n".join(info))
@@ -176,6 +309,11 @@ find "$SRC" -name '*.ko' -print0 | while IFS= read -r -d '' ko; do
     mkdir -p "$OUT/modules/$(dirname "$rel")"
     cp "$ko" "$OUT/modules/$rel"
 done
+if ! grep -aq 'Doing REAGL Processing' \
+        "$OUT/modules/drivers/video/mxc/mxc_epdc_fb.ko"; then
+    echo "ERROR: rebuilt mxc_epdc_fb.ko lacks REAGL support"
+    exit 1
+fi
 if command -v modinfo >/dev/null 2>&1; then
     modinfo "$OUT/modules/drivers/video/mxc/mxc_epdc_fb.ko" 2>/dev/null \
         | tee -a "$OUT/build-info.txt" || true
