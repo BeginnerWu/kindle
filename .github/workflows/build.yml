@@ -138,6 +138,28 @@ jobs:
             build-ipv6-kernel/out/modules
           if-no-files-found: error
 
+      - name: Build temporary recovery kernel
+        run: bash tools/recovery_kernel/build.sh build-recovery-kernel/out
+
+      - name: Inspect recovery kernel
+        run: |
+          set -eux
+          cat build-recovery-kernel/out/build-info.txt
+          file build-recovery-kernel/out/uImage
+          mkimage -l build-recovery-kernel/out/uImage
+          grep -E '^CONFIG_(IPV6|LOCALVERSION|INITRAMFS_SOURCE)' \
+            build-recovery-kernel/out/config-recovery
+
+      - name: Upload recovery kernel artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: lightreader-recovery-kernel
+          path: |
+            build-recovery-kernel/out/uImage
+            build-recovery-kernel/out/build-info.txt
+            build-recovery-kernel/out/config-recovery
+          if-no-files-found: error
+
   kindle:
     needs: host
     runs-on: ubuntu-24.04
