@@ -313,6 +313,101 @@ static int wpa_status_ssid(char *ssid, size_t cap)
     return 0;
 }
 
+/* lipc-hash-prop prints a hasharray as lines like:
+ *   Hash Index: 0
+ *     essid="My Network"
+ * Extract the essid value from such output. */
+static int parse_hash_essid(const char *buf, char *ssid, size_t cap)
+{
+    const char *line = buf;
+
+    while (line && *line) {
+        const char *e = strchr(line, '\n');
+        const char *p = line;
+        const char *end = e ? e : line + strlen(line);
+
+        while (p < end && isspace((unsigned char)*p)) {
+            p++;
+        }
+        if (end - p >= 5 && strncmp(p, "essid", 5) == 0) {
+            const char *q = p + 5;
+
+            while (q < end && (*q == ' ' || *q == '\t')) {
+                q++;
+            }
+            if (q < end && *q == '=') {
+                char quote = 0;
+                size_t n = 0;
+
+                q++;
+                while (q < end && (*q == ' ' || *q == '\t')) {
+                    q++;
+                }
+                if (q < end && (*q == '"' || *q == '\'')) {
+                    quote = *q++;
+                }
+                while (q < end) {
+                    if (quote) {
+                        if (*q == quote) {
+                            break;
+                        }
+                    } else if (isspace((unsigned char)*q) || *q == ',' ||
+                               *q == '}' || *q == ';') {
+                        break;
+                    }
+                    if (ssid && cap && n + 1 < cap) {
+                        ssid[n] = *q;
+                    }
+                    n++;
+                    q++;
+                }
+                if (n > 0 && ssid && cap) {
+                    if (n >= cap) {
+                        n = cap - 1;
+                    }
+                    ssid[n] = '\0';
+                    return 1;
+                }
+            }
+        }
+        if (!e) {
+            break;
+        }
+        line = e + 1;
+    }
+    if (ssid && cap) {
+        ssid[0] = '\0';
+    }
+    return 0;
+}
+
+static int wifid_state_ssid(char *ssid, size_t cap)
+{
+    char buf[2048];
+
+    if (ssid && cap) {
+        ssid[0] = '\0';
+    }
+    if (run_cmd("lipc-get-prop com.lab126.wifid cmState 2>/dev/null", buf,
+                sizeof(buf)) != 0 || strcmp(buf, "CONNECTED") != 0) {
+        return 0;
+    }
+    buf[0] = '\0';
+    if (run_cmd("lipc-hash-prop -n com.lab126.wifid currentEssid "
+                "</dev/null 2>/dev/null",
+                buf, sizeof(buf)) == 0 &&
+        parse_hash_essid(buf, ssid, cap)) {
+        return 1;
+    }
+    buf[0] = '\0';
+    if (run_cmd("lipc-get-prop com.lab126.wifid currentEssid 2>/dev/null",
+                buf, sizeof(buf)) == 0 &&
+        parse_hash_essid(buf, ssid, cap)) {
+        return 1;
+    }
+    return 0;
+}
+
 static int lipc_wifi_ssid(char *ssid, size_t cap)
 {
     char buf[2048];
@@ -320,17 +415,8 @@ static int lipc_wifi_ssid(char *ssid, size_t cap)
     if (ssid && cap) {
         ssid[0] = '\0';
     }
-    buf[0] = '\0';
     if (run_cmd("lipc-get-prop com.lab126.wifid ssid 2>/dev/null", buf,
                 sizeof(buf)) == 0 && buf[0]) {
-        if (ssid && cap) {
-            snprintf(ssid, cap, "%s", buf);
-        }
-        return 1;
-    }
-    buf[0] = '\0';
-    if (run_cmd("lipc-get-prop com.lab126.wifid currentEssid 2>/dev/null",
-                buf, sizeof(buf)) == 0 && buf[0]) {
         if (ssid && cap) {
             snprintf(ssid, cap, "%s", buf);
         }
@@ -348,6 +434,12 @@ void lr_hw_wifi_current(char *ssid, size_t cap, int *connected)
         *connected = 0;
     }
     if (wpa_status_ssid(ssid, cap)) {
+        if (connected) {
+            *connected = 1;
+        }
+        return;
+    }
+    if (wifid_state_ssid(ssid, cap)) {
         if (connected) {
             *connected = 1;
         }
@@ -598,6 +690,176 @@ static int parse_wpa_network_id(const char *buf)
     return -1;
 }
 
+static void hash_escape(const char *in, char *out, size_t cap)
+{
+    size_t k = 0;
+
+    if (!cap) {
+        return;
+    }
+    for (; *in && k + 3 < cap; in++) {
+        if (*in == '\\' || *in == '"') {
+            out[k++] = '\\';
+        }
+        out[k++] = *in;
+    }
+    out[k] = '\0';
+}
+
+static int wpa_psk_hex(const char *ssid, const char *password, char *out,
+                       size_t cap)
+{
+    char a[512];
+    char b[768];
+    char cmd[1600];
+    char buf[2048];
+    const char *p;
+
+    if (!out || cap < 2) {
+        return -1;
+    }
+    out[0] = '\0';
+    sh_quote(ssid, a, sizeof(a));
+    sh_quote(password ? password : "", b, sizeof(b));
+    snprintf(cmd, sizeof(cmd), "wpa_passphrase %s %s 2>/dev/null", a, b);
+    if (run_cmd(cmd, buf, sizeof(buf)) != 0) {
+        return -1;
+    }
+    p = buf;
+    while (p && *p) {
+        const char *e = strchr(p, '\n');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+
+        if (len >= 68 && strncmp(p, "psk=", 4) == 0) {
+            const char *h = p + 4;
+            size_t i;
+
+            for (i = 0; i < 64; i++) {
+                if (!isxdigit((unsigned char)h[i])) {
+                    break;
+                }
+            }
+            if (i == 64) {
+                size_t n = cap > 64 ? 64 : cap - 1;
+
+                memcpy(out, h, n);
+                out[n] = '\0';
+                return 0;
+            }
+        }
+        if (!e) {
+            break;
+        }
+        p = e + 1;
+    }
+    return -1;
+}
+
+static int wifid_available(void)
+{
+    char buf[64];
+
+    return run_cmd("lipc-get-prop com.lab126.wifid cmState 2>/dev/null", buf,
+                   sizeof(buf)) == 0;
+}
+
+static int wifid_create_profile(const char *ssid, const char *password,
+                                const char *hex_psk, int locked, int legacy)
+{
+    char es[384];
+    char ep[512];
+    char ph[128];
+    char hash[1200];
+    char quoted[2400];
+    char cmd[2600];
+
+    hash_escape(ssid, es, sizeof(es));
+    if (!locked) {
+        if (legacy) {
+            snprintf(hash, sizeof(hash),
+                     "{essid=\"%s\", smethod=\"open\", secured=\"no\"}", es);
+        } else {
+            snprintf(hash, sizeof(hash), "{essid=\"%s\", secured=\"no\"}",
+                     es);
+        }
+    } else if (legacy) {
+        if (!hex_psk || !hex_psk[0]) {
+            return -1;
+        }
+        hash_escape(hex_psk, ph, sizeof(ph));
+        snprintf(hash, sizeof(hash),
+                 "{essid=\"%s\", smethod=\"wpa2\", secured=\"yes\", "
+                 "psk=\"%s\"}",
+                 es, ph);
+    } else {
+        hash_escape(password ? password : "", ep, sizeof(ep));
+        snprintf(hash, sizeof(hash),
+                 "{essid=\"%s\", secured=\"yes\", psk=\"%s\"}", es, ep);
+    }
+    sh_quote(hash, quoted, sizeof(quoted));
+    snprintf(cmd, sizeof(cmd),
+             "printf '%%s\\n' %s | lipc-hash-prop com.lab126.wifid "
+             "createProfile >/dev/null 2>&1",
+             quoted);
+    return run_cmd(cmd, NULL, 0);
+}
+
+static void wifid_trigger_connect(const char *ssid)
+{
+    char arg[256];
+    char quoted[1024];
+    char cmd[1400];
+
+    sh_quote(ssid, quoted, sizeof(quoted));
+    snprintf(cmd, sizeof(cmd),
+             "lipc-set-prop com.lab126.wifid cmConnect %s >/dev/null 2>&1",
+             quoted);
+    run_cmd(cmd, NULL, 0);
+    snprintf(arg, sizeof(arg), "wifi:%s", ssid);
+    sh_quote(arg, quoted, sizeof(quoted));
+    snprintf(cmd, sizeof(cmd),
+             "lipc-set-prop com.lab126.cmd ensureConnection %s "
+             ">/dev/null 2>&1",
+             quoted);
+    run_cmd(cmd, NULL, 0);
+}
+
+static int wait_for_ssid(const char *ssid, int attempts)
+{
+    int i;
+    char cur[128];
+
+    for (i = 0; i < attempts; i++) {
+        usleep(i == 0 ? 200000 : 250000);
+        cur[0] = '\0';
+        if (wpa_status_ssid(cur, sizeof(cur)) && strcmp(cur, ssid) == 0) {
+            return 1;
+        }
+        cur[0] = '\0';
+        if (wifid_state_ssid(cur, sizeof(cur)) && strcmp(cur, ssid) == 0) {
+            return 1;
+        }
+        if ((i & 3) == 3) {
+            cur[0] = '\0';
+            if (lipc_wifi_ssid(cur, sizeof(cur)) && strcmp(cur, ssid) == 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int wifid_try_connect(const char *ssid, const char *password,
+                             int locked, int legacy, const char *hex_psk)
+{
+    if (wifid_create_profile(ssid, password, hex_psk, locked, legacy) != 0) {
+        return -2;
+    }
+    usleep(100000);
+    wifid_trigger_connect(ssid);
+    return wait_for_ssid(ssid, 20) ? 0 : -1;
+}
+
 int lr_hw_wifi_connect(const char *ssid, const char *password, int locked,
                        char *err, size_t cap)
 {
@@ -607,6 +869,7 @@ int lr_hw_wifi_connect(const char *ssid, const char *password, int locked,
     char quoted[1024];
     char cmd[1400];
     char cur[128];
+    char hex_psk[65];
     int id;
     int rc;
     int attempt;
@@ -628,6 +891,35 @@ int lr_hw_wifi_connect(const char *ssid, const char *password, int locked,
         return -1;
     }
     lr_hw_wifi_set_enabled(1);
+    run_cmd("lipc-set-prop com.lab126.cmd wirelessEnable 1 >/dev/null 2>&1",
+            NULL, 0);
+
+    /* Prefer Kindle's native wifid profile/connection path. Direct wpa_cli
+     * changes are not picked up reliably by wifid (and are overwritten when
+     * the stock Wi-Fi service manages the connection). */
+    if (wifid_available()) {
+        int modern = wifid_try_connect(ssid, password, locked, 0, NULL);
+        int legacy = -2;
+
+        if (modern == 0) {
+            return 0;
+        }
+        hex_psk[0] = '\0';
+        if (!locked) {
+            legacy = wifid_try_connect(ssid, NULL, 0, 1, NULL);
+        } else if (wpa_psk_hex(ssid, password, hex_psk, sizeof(hex_psk)) ==
+                   0) {
+            legacy = wifid_try_connect(ssid, password, locked, 1, hex_psk);
+        }
+        if (legacy == 0) {
+            return 0;
+        }
+        if (modern == -1 || legacy == -1) {
+            snprintf(err, cap, "连接超时，请检查密码或信号");
+            return -1;
+        }
+    }
+
     if (run_cmd("wpa_cli -i wlan0 add_network 2>/dev/null", idbuf,
                 sizeof(idbuf)) != 0) {
         snprintf(err, cap, "无法添加网络配置");
