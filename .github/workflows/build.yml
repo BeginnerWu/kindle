@@ -161,7 +161,19 @@ jobs:
           if-no-files-found: error
 
       - name: Build GCC 14 stock control kernel
-        run: IPV6_KERNEL_WORK=build-gcc14-stock bash tools/ipv6_kernel/build.sh build-gcc14-stock/out
+        run: |
+          set -euxo pipefail
+          IPV6_KERNEL_WORK=build-gcc14-stock bash tools/ipv6_kernel/build.sh build-gcc14-stock/out 2>&1 \
+            | tee build-gcc14-stock.log
+
+      - name: Report GCC 14 stock failure tail
+        if: failure()
+        run: |
+          LOG=build-gcc14-stock.log
+          [ -f "$LOG" ] || exit 0
+          echo "::error::GCC 14 stock build failed; error lines follow"
+          grep -nE 'error:|Error [0-9]|undefined reference|No rule|No such file|ERROR:' "$LOG" \
+            | tail -n 10 | sed 's/^/::error::/' || tail -n 15 "$LOG" | sed 's/^/::error::/'
 
       - name: Inspect GCC 14 stock control kernel
         run: |
@@ -227,6 +239,9 @@ jobs:
           set -eux
           OUT="build-gcc49-${{ matrix.build_kind }}/out"
           cat "$OUT/build-info.txt"
+          while IFS= read -r line; do
+            echo "::warning::[gcc49-${{ matrix.build_kind }}] $line"
+          done < <(head -n 12 "$OUT/build-info.txt")
           file "$OUT/uImage"
           mkimage -l "$OUT/uImage"
           sha256sum "$OUT/uImage"
