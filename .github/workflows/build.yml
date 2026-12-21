@@ -463,7 +463,6 @@ jobs:
           cp package/extensions/lightreader/config.xml \
              package/extensions/lightreader/menu.json \
              package/extensions/lightreader/lightreader.sh \
-             package/sample.txt \
              "$EXT/"
           cp package/config.ini.example "$EXT/"
           # A stock Kindle's own CJK face is OTF/CFF, which stb_truetype cannot
