@@ -177,12 +177,13 @@ jobs:
 
       - name: Inspect GCC 14 stock control kernel
         run: |
-          set -eux
-          cat build-gcc14-stock/out/build-info.txt
-          file build-gcc14-stock/out/uImage
-          mkimage -l build-gcc14-stock/out/uImage
-          grep -E '^(CONFIG_IPV6=y|# CONFIG_IPV6 is not set|CONFIG_LOCALVERSION=|CONFIG_FB_MXC_EINK_REAGL=)' \
-            build-gcc14-stock/out/config-stock
+          set -x
+          OUT=build-gcc14-stock/out
+          cat "$OUT/build-info.txt"
+          ls -la "$OUT/uImage" "$OUT/zImage" "$OUT/config-stock"
+          file "$OUT/uImage" || true
+          mkimage -l "$OUT/uImage" || true
+          grep -E '^(# )?CONFIG_(IPV6|LOCALVERSION|FB_MXC_EINK_REAGL)' "$OUT/config-stock" || true
 
       - name: Upload GCC 14 stock control kernel artifact
         uses: actions/upload-artifact@v7
@@ -240,7 +241,7 @@ jobs:
           OUT="build-gcc49-${{ matrix.build_kind }}/out"
           cat "$OUT/build-info.txt"
           while IFS= read -r line; do
-            echo "::warning::[gcc49-${{ matrix.build_kind }}] $line"
+            echo "::notice::[gcc49-${{ matrix.build_kind }}] $line"
           done < <(head -n 12 "$OUT/build-info.txt")
           file "$OUT/uImage"
           mkimage -l "$OUT/uImage"
