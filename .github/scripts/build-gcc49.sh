@@ -11,11 +11,14 @@ set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
 
-# Ubuntu 16.04 is EOL: pin the archive to the plain xenial pockets that still
-# carry the GCC 4.9 cross packages.  trusted=yes skips the (long-expired)
-# archive GPG key so apt does not reject the release with exit code 100.
+# Ubuntu 16.04 is EOL: use archive.ubuntu.com with the gather/update/security
+# pockets (the ubuntu:16.04 image's glibc already comes from -updates, so
+# omitting them breaks build-essential's libc6-dev dependency).
+# trusted=yes skips the expired archive GPG key.
 cat > /etc/apt/sources.list <<'EOF'
 deb [trusted=yes] http://archive.ubuntu.com/ubuntu xenial main universe
+deb [trusted=yes] http://archive.ubuntu.com/ubuntu xenial-updates main universe
+deb [trusted=yes] http://archive.ubuntu.com/ubuntu xenial-security main universe
 EOF
 rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources
 
