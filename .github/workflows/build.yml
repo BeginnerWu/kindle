@@ -263,14 +263,26 @@ jobs:
             build-gcc49-${{ matrix.build_kind }}/out/modules
           if-no-files-found: error
 
-  # Combine the GCC 4.9 IPv6 modules with the official PW3 5.16.2.1.1 rootfs
-  # and the p1 files written by LanguageBreak + its hotfix.  This produces a
-  # pre-jailbroken rootfs matching the GCC 4.9 IPv6 kernel without running the
-  # on-device exploit.  p3 (/var/local) and p4 (/mnt/us) are not in the image;
-  # a small p4 overlay is emitted as a fallback backup of /mnt/us/mkk.
-  rootfs-gcc49-jailbreak:
+  # Control rootfs images for splitting IPv6 from the offline jailbreak:
+  #   ipv6-plain:       official rootfs + GCC 4.9 IPv6 modules, no jailbreak
+  #   stock-jailbreak:  official rootfs + LanguageBreak + GCC 4.9 stock modules
+  # p3 (/var/local) and p4 (/mnt/us) are not in rootfs.img; jailbreak mode
+  # also emits a small p4 overlay as a fallback backup of /mnt/us/mkk.
+  rootfs-gcc49-controls:
     needs: kernel-gcc49
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ipv6-plain
+            build_config: ipv6
+            variant: plain
+            kernel_artifact: lightreader-gcc49-ipv6-kernel
+          - name: stock-jailbreak
+            build_config: stock
+            variant: jailbreak
+            kernel_artifact: lightreader-gcc49-stock-kernel
     steps:
       - uses: actions/checkout@v7
 
@@ -281,13 +293,13 @@ jobs:
             ca-certificates curl e2fsprogs kmod \
             libarchive13t64 libgmp10 libhogweed6t64 libnettle8t64
 
-      - name: Download GCC 4.9 IPv6 kernel artifact
+      - name: Download GCC 4.9 ${{ matrix.build_config }} kernel artifact
         uses: actions/download-artifact@v7
         with:
-          name: lightreader-gcc49-ipv6-kernel
-          path: artifacts/gcc49-ipv6
+          name: ${{ matrix.kernel_artifact }}
+          path: artifacts/kernel
 
-      - name: Download official PW3 firmware and LanguageBreak
+      - name: Download official PW3 firmware
         run: |
           set -euxo pipefail
           mkdir -p work work/lb
@@ -309,38 +321,58 @@ jobs:
             exit 1
           fi
           echo "e0b55c15746ae451ebae28d55e741339  work/rootfs.img" | md5sum -c -
+          find artifacts/kernel/modules -name '*.ko' | wc -l
+          ls -l artifacts/kernel/uImage
+
+      - name: Download LanguageBreak
+        if: matrix.variant == 'jailbreak'
+        run: |
+          set -euxo pipefail
           curl -fL --retry 3 --retry-delay 2 -o work/LanguageBreak-16.11.23.tar.gz \
             "https://github.com/notmarek/LanguageBreak/releases/download/1.0.2.1/LanguageBreak-16.11.23.tar.gz"
           echo "b995cd6c687d007a166f0459dbb39d75de32a24e85be09fe3d911a0eb3736b5f  work/LanguageBreak-16.11.23.tar.gz" | sha256sum -c -
           tar -xzf work/LanguageBreak-16.11.23.tar.gz -C work/lb
           work/kindletool extract work/lb/Update_hotfix_languagebreak-zh-Hans-CN.bin work/hotfix
-          find artifacts/gcc49-ipv6/modules -name '*.ko' | wc -l
-          ls -l artifacts/gcc49-ipv6/uImage
 
-      - name: Build jailbroken IPv6 rootfs
+      - name: Build ${{ matrix.name }} rootfs
         run: |
           set -euxo pipefail
-          bash tools/jailbreak_rootfs/build.sh \
-            work \
-            work/rootfs.img \
-            artifacts/gcc49-ipv6/modules \
-            work/lb \
-            work/hotfix
+          if [ "${{ matrix.variant }}" = "jailbreak" ]; then
+            BUILD_CONFIG=${{ matrix.build_config }} KERNEL_UIMAGE=artifacts/kernel/uImage \
+              bash tools/jailbreak_rootfs/build.sh \
+                jailbreak \
+                work \
+                work/rootfs.img \
+                artifacts/kernel/modules \
+                work/lb \
+                work/hotfix
+          else
+            BUILD_CONFIG=${{ matrix.build_config }} KERNEL_UIMAGE=artifacts/kernel/uImage \
+              bash tools/jailbreak_rootfs/build.sh \
+                plain \
+                work \
+                work/rootfs.img \
+                artifacts/kernel/modules
+          fi
 
-      - name: Inspect rootfs artifact
+      - name: Inspect ${{ matrix.name }} rootfs artifact
         run: |
           set -eux
           cat work/build-info.txt
-          ls -lh work/rootfs-gcc49-ipv6-jailbreak.img work/p4-jailbreak-overlay.zip
-          sha256sum work/rootfs-gcc49-ipv6-jailbreak.img
+          IMG="work/rootfs-gcc49-${{ matrix.build_config }}-${{ matrix.variant }}.img"
+          ls -lh "$IMG"
+          sha256sum "$IMG"
+          if [ "${{ matrix.variant }}" = "jailbreak" ]; then
+            ls -lh "work/p4-${{ matrix.build_config }}-jailbreak-overlay.zip"
+          fi
 
-      - name: Upload jailbroken IPv6 rootfs artifact
+      - name: Upload ${{ matrix.name }} rootfs artifact
         uses: actions/upload-artifact@v7
         with:
-          name: lightreader-gcc49-ipv6-jailbreak-rootfs
+          name: lightreader-gcc49-${{ matrix.name }}-rootfs
           path: |
-            work/rootfs-gcc49-ipv6-jailbreak.img
-            work/p4-jailbreak-overlay.zip
+            work/rootfs-gcc49-${{ matrix.build_config }}-${{ matrix.variant }}.img
+            work/p4-*-overlay.zip
             work/build-info.txt
           if-no-files-found: error
 

@@ -1,33 +1,65 @@
 #!/usr/bin/env bash
-# Build a LanguageBreak-jailbroken PW3 5.16.2.1.1 rootfs with the matching
-# GCC 4.9 IPv6 modules.
+# Build a PW3 5.16.2.1.1 rootfs with matching GCC 4.9 IPv6/stock modules.
+#
+# Modes:
+#   jailbreak  Apply the p1 files written by LanguageBreak + its hotfix
+#              (patched /etc/uks.sqsh, bridge.conf, logThis.sh, markers).
+#   plain      Only replace the kernel modules and run depmod.
 #
 # Usage:
-#   tools/jailbreak_rootfs/build.sh <output-dir> <base-rootfs.img> \
-#       <modules-dir> <languagebreak-extracted-dir> <hotfix-extracted-dir>
+#   [BUILD_CONFIG=ipv6|stock] tools/jailbreak_rootfs/build.sh \
+#       <jailbreak|plain> <output-dir> <base-rootfs.img> <modules-dir> \
+#       [<languagebreak-extracted-dir> <hotfix-extracted-dir>]
 #
-# The rootfs image is modified in place on a temporary loop mount:
-#   - /etc/uks.sqsh          <- LanguageBreak/patchedUks.sqsh
-#   - /etc/upstart/bridge.conf <- hotfix bridge.conf
-#   - /usr/bin/logThis.sh    <- hotfix dispatch
-#   - /PRE_GM_DEBUGGING_FEATURES_ENABLED__REMOVE_AT_GMC (empty)
-#   - /MNTUS_EXEC (empty)
-#   - 35 modules under /lib/modules/3.0.35-lab126/kernel
-# p3 (/var/local) and p4 (/mnt/us) are not part of rootfs.img.  A small p4
+# Environment:
+#   BUILD_CONFIG    ipv6 (default) or stock; names the output image
+#   KERNEL_UIMAGE   optional matching uImage, hashed into build-info.txt
+#
+# The rootfs image is modified on a temporary loop mount.  p3 (/var/local)
+# and p4 (/mnt/us) are not part of rootfs.img.  In jailbreak mode a small p4
 # overlay zip is produced from the hotfix files as a fallback backup.
 
 set -euo pipefail
 
-if [ "$#" -ne 5 ]; then
-    echo "usage: $0 <output-dir> <base-rootfs.img> <modules-dir> <languagebreak-extracted-dir> <hotfix-extracted-dir>" >&2
+if [ "$#" -lt 4 ]; then
+    echo "usage: $0 <jailbreak|plain> <output-dir> <base-rootfs.img> <modules-dir> [<languagebreak-extracted-dir> <hotfix-extracted-dir>]" >&2
     exit 2
 fi
 
-OUT=$1
-BASE=$2
-MODULES=$3
-LANGROOT=$4
-HOTFIX=$5
+VARIANT=$1
+OUT=$2
+BASE=$3
+MODULES=$4
+BUILD_CONFIG=${BUILD_CONFIG:-ipv6}
+KERNEL_UIMAGE=${KERNEL_UIMAGE:-}
+
+case "$VARIANT" in
+    jailbreak)
+        if [ "$#" -ne 6 ]; then
+            echo "ERROR: jailbreak mode needs <languagebreak-extracted-dir> <hotfix-extracted-dir>" >&2
+            exit 2
+        fi
+        LANGROOT=$5
+        HOTFIX=$6
+        ;;
+    plain)
+        if [ "$#" -ne 4 ]; then
+            echo "ERROR: plain mode takes no LanguageBreak/hotfix directories" >&2
+            exit 2
+        fi
+        LANGROOT=""
+        HOTFIX=""
+        ;;
+    *)
+        echo "ERROR: variant must be 'jailbreak' or 'plain', got '$VARIANT'" >&2
+        exit 2
+        ;;
+esac
+
+case "$BUILD_CONFIG" in
+    ipv6|stock) ;;
+    *) echo "ERROR: BUILD_CONFIG must be 'ipv6' or 'stock', got '$BUILD_CONFIG'" >&2; exit 2 ;;
+esac
 
 EXPECTED_ROOTFS_SIZE=460800000
 EXPECTED_ROOTFS_MD5=e0b55c15746ae451ebae28d55e741339
@@ -52,11 +84,7 @@ check_sha256() {
     fi
 }
 
-for f in "$BASE" "$LANGROOT/LanguageBreak/patchedUks.sqsh" \
-         "$HOTFIX/bridge.conf" "$HOTFIX/dispatch" "$HOTFIX/bridge" \
-         "$HOTFIX/gandalf" "$HOTFIX/developer.keystore" \
-         "$HOTFIX/updater_keys.sqsh" "$HOTFIX/json_simple-1.1.jar" \
-         "$HOTFIX/fbink"; do
+for f in "$BASE"; do
     if [ ! -f "$f" ]; then
         echo "ERROR: missing input file: $f" >&2
         exit 1
@@ -65,6 +93,19 @@ done
 if [ ! -d "$MODULES" ]; then
     echo "ERROR: missing modules directory: $MODULES" >&2
     exit 1
+fi
+
+if [ "$VARIANT" = "jailbreak" ]; then
+    for f in "$LANGROOT/LanguageBreak/patchedUks.sqsh" \
+             "$HOTFIX/bridge.conf" "$HOTFIX/dispatch" "$HOTFIX/bridge" \
+             "$HOTFIX/gandalf" "$HOTFIX/developer.keystore" \
+             "$HOTFIX/updater_keys.sqsh" "$HOTFIX/json_simple-1.1.jar" \
+             "$HOTFIX/fbink"; do
+        if [ ! -f "$f" ]; then
+            echo "ERROR: missing LanguageBreak/hotfix file: $f" >&2
+            exit 1
+        fi
+    done
 fi
 
 base_size=$(stat -c%s "$BASE")
@@ -78,11 +119,13 @@ if [ "$base_md5" != "$EXPECTED_ROOTFS_MD5" ]; then
     exit 1
 fi
 
-check_sha256 "$EXPECTED_UKS_SHA256" "$LANGROOT/LanguageBreak/patchedUks.sqsh"
-check_sha256 "$EXPECTED_BRIDGE_CONF_SHA256" "$HOTFIX/bridge.conf"
-check_sha256 "$EXPECTED_DISPATCH_SHA256" "$HOTFIX/dispatch"
-check_sha256 "$EXPECTED_BRIDGE_SHA256" "$HOTFIX/bridge"
-check_sha256 "$EXPECTED_GANDALF_SHA256" "$HOTFIX/gandalf"
+if [ "$VARIANT" = "jailbreak" ]; then
+    check_sha256 "$EXPECTED_UKS_SHA256" "$LANGROOT/LanguageBreak/patchedUks.sqsh"
+    check_sha256 "$EXPECTED_BRIDGE_CONF_SHA256" "$HOTFIX/bridge.conf"
+    check_sha256 "$EXPECTED_DISPATCH_SHA256" "$HOTFIX/dispatch"
+    check_sha256 "$EXPECTED_BRIDGE_SHA256" "$HOTFIX/bridge"
+    check_sha256 "$EXPECTED_GANDALF_SHA256" "$HOTFIX/gandalf"
+fi
 
 module_count=$(find "$MODULES" -type f -name '*.ko' | wc -l)
 if [ "$module_count" != "$EXPECTED_MODULE_COUNT" ]; then
@@ -92,7 +135,7 @@ fi
 
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
-IMG="$OUT/rootfs-gcc49-ipv6-jailbreak.img"
+IMG="$OUT/rootfs-gcc49-$BUILD_CONFIG-$VARIANT.img"
 cp "$BASE" "$IMG"
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -137,17 +180,21 @@ write_root_file() {
     fi
 }
 
-echo "== applying LanguageBreak jailbreak files"
-write_root_file "$LANGROOT/LanguageBreak/patchedUks.sqsh" \
-    /etc/uks.sqsh 0644
-write_root_file "$HOTFIX/bridge.conf" /etc/upstart/bridge.conf 0664
-write_root_file "$HOTFIX/dispatch" /usr/bin/logThis.sh 0755
-: > "$WORK_TMP/empty"
-write_root_file "$WORK_TMP/empty" \
-    /PRE_GM_DEBUGGING_FEATURES_ENABLED__REMOVE_AT_GMC 0644
-write_root_file "$WORK_TMP/empty" /MNTUS_EXEC 0644
+if [ "$VARIANT" = "jailbreak" ]; then
+    echo "== applying LanguageBreak jailbreak files"
+    write_root_file "$LANGROOT/LanguageBreak/patchedUks.sqsh" \
+        /etc/uks.sqsh 0644
+    write_root_file "$HOTFIX/bridge.conf" /etc/upstart/bridge.conf 0664
+    write_root_file "$HOTFIX/dispatch" /usr/bin/logThis.sh 0755
+    : > "$WORK_TMP/empty"
+    write_root_file "$WORK_TMP/empty" \
+        /PRE_GM_DEBUGGING_FEATURES_ENABLED__REMOVE_AT_GMC 0644
+    write_root_file "$WORK_TMP/empty" /MNTUS_EXEC 0644
+else
+    echo "== plain mode: no LanguageBreak files are added"
+fi
 
-echo "== installing $module_count IPv6 modules"
+echo "== installing $module_count $BUILD_CONFIG modules"
 installed=0
 while IFS= read -r -d '' ko; do
     rel=${ko#"$MODULES"/}
@@ -171,16 +218,28 @@ if [ "$installed" != "$EXPECTED_MODULE_COUNT" ]; then
     exit 1
 fi
 
-# Confirm the boot-critical p1 files are the expected ones.
-check_sha256 "$EXPECTED_UKS_SHA256" "$MNT/etc/uks.sqsh"
-check_sha256 "$EXPECTED_BRIDGE_CONF_SHA256" "$MNT/etc/upstart/bridge.conf"
-check_sha256 "$EXPECTED_DISPATCH_SHA256" "$MNT/usr/bin/logThis.sh"
-for p in /PRE_GM_DEBUGGING_FEATURES_ENABLED__REMOVE_AT_GMC /MNTUS_EXEC; do
-    if [ ! -f "$MNT$p" ]; then
-        echo "ERROR: expected jailbreak marker missing: $p" >&2
+if [ "$VARIANT" = "jailbreak" ]; then
+    # Confirm the boot-critical p1 files are the expected ones.
+    check_sha256 "$EXPECTED_UKS_SHA256" "$MNT/etc/uks.sqsh"
+    check_sha256 "$EXPECTED_BRIDGE_CONF_SHA256" "$MNT/etc/upstart/bridge.conf"
+    check_sha256 "$EXPECTED_DISPATCH_SHA256" "$MNT/usr/bin/logThis.sh"
+    for p in /PRE_GM_DEBUGGING_FEATURES_ENABLED__REMOVE_AT_GMC /MNTUS_EXEC; do
+        if [ ! -f "$MNT$p" ]; then
+            echo "ERROR: expected jailbreak marker missing: $p" >&2
+            exit 1
+        fi
+    done
+else
+    # Plain mode must leave the stock uks image and bridge job untouched.
+    if [ "$(sha256 "$MNT/etc/uks.sqsh")" = "$EXPECTED_UKS_SHA256" ]; then
+        echo "ERROR: plain rootfs unexpectedly contains patched /etc/uks.sqsh" >&2
         exit 1
     fi
-done
+    if [ -e "$MNT/etc/upstart/bridge.conf" ]; then
+        echo "ERROR: plain rootfs unexpectedly contains bridge.conf" >&2
+        exit 1
+    fi
+fi
 
 echo "== running depmod"
 $SUDO depmod -b "$MNT" 3.0.35-lab126
@@ -196,8 +255,10 @@ if [ "$img_size" != "$EXPECTED_ROOTFS_SIZE" ]; then
     exit 1
 fi
 
-echo "== creating optional p4 backup overlay"
-python3 - "$HOTFIX" "$OUT/p4-jailbreak-overlay.zip" <<'PY'
+overlay_name=none
+if [ "$VARIANT" = "jailbreak" ]; then
+    echo "== creating optional p4 backup overlay"
+    python3 - "$HOTFIX" "$OUT/p4-$BUILD_CONFIG-jailbreak-overlay.zip" <<'PY'
 import sys
 import zipfile
 from pathlib import Path
@@ -219,25 +280,45 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.write(src, name)
 print("overlay entries:", ", ".join(files))
 PY
+    overlay_name=$(basename "$OUT/p4-$BUILD_CONFIG-jailbreak-overlay.zip")
+fi
 
 img_md5=$(md5sum "$IMG" | awk '{print $1}')
 img_sha256=$(sha256 "$IMG")
 mod_manifest=$(cd "$MODULES" && find . -type f -name '*.ko' -print0 | \
     sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')
 
-cat > "$OUT/build-info.txt" <<EOF
-rootfs_kind=languagebreak-ipv6
-jailbreak=LanguageBreak-16.11.23
-base_rootfs_md5=$base_md5
-rootfs_size=$img_size
-rootfs_md5=$img_md5
-rootfs_sha256=$img_sha256
-patched_uks_sha256=$EXPECTED_UKS_SHA256
-bridge_conf_sha256=$EXPECTED_BRIDGE_CONF_SHA256
-dispatch_sha256=$EXPECTED_DISPATCH_SHA256
-module_count=$installed
-modules_manifest_sha256=$mod_manifest
-p4_overlay=p4-jailbreak-overlay.zip
-EOF
+if [ "$VARIANT" = "jailbreak" ]; then
+    rootfs_kind="languagebreak-$BUILD_CONFIG"
+else
+    rootfs_kind="$BUILD_CONFIG-plain"
+fi
+
+{
+    echo "rootfs_kind=$rootfs_kind"
+    echo "build_config=$BUILD_CONFIG"
+    echo "variant=$VARIANT"
+    echo "jailbreak=$([ "$VARIANT" = "jailbreak" ] && echo LanguageBreak-16.11.23 || echo none)"
+    echo "base_rootfs_md5=$base_md5"
+    echo "rootfs_size=$img_size"
+    echo "rootfs_md5=$img_md5"
+    echo "rootfs_sha256=$img_sha256"
+    echo "module_count=$installed"
+    echo "modules_manifest_sha256=$mod_manifest"
+    echo "p4_overlay=$overlay_name"
+    if [ "$VARIANT" = "jailbreak" ]; then
+        echo "patched_uks_sha256=$EXPECTED_UKS_SHA256"
+        echo "bridge_conf_sha256=$EXPECTED_BRIDGE_CONF_SHA256"
+        echo "dispatch_sha256=$EXPECTED_DISPATCH_SHA256"
+    fi
+    if [ -n "$KERNEL_UIMAGE" ]; then
+        if [ ! -f "$KERNEL_UIMAGE" ]; then
+            echo "ERROR: KERNEL_UIMAGE not found: $KERNEL_UIMAGE" >&2
+            exit 1
+        fi
+        echo "kernel_uImage_md5=$(md5sum "$KERNEL_UIMAGE" | awk '{print $1}')"
+        echo "kernel_uImage_sha256=$(sha256 "$KERNEL_UIMAGE")"
+    fi
+} > "$OUT/build-info.txt"
 cat "$OUT/build-info.txt"
 echo "== done: $OUT"
