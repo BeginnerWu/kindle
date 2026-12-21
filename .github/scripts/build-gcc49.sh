@@ -12,14 +12,16 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
 # Ubuntu 16.04 is EOL: pin the archive to the plain xenial pockets that still
-# carry the GCC 4.9 cross packages (skip updates/security to keep versions
-# consistent and avoid dead suites).
+# carry the GCC 4.9 cross packages.  trusted=yes skips the (long-expired)
+# archive GPG key so apt does not reject the release with exit code 100.
 cat > /etc/apt/sources.list <<'EOF'
-deb http://archive.ubuntu.com/ubuntu xenial main universe
+deb [trusted=yes] http://archive.ubuntu.com/ubuntu xenial main universe
 EOF
+rm -f /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources
 
-apt-get update
-apt-get install -y --no-install-recommends \
+APT_OPTS="-o Acquire::Check-Valid-Until=false -o Acquire::AllowInsecureRepositories=true"
+apt-get $APT_OPTS update
+apt-get $APT_OPTS install -y --no-install-recommends \
     ca-certificates curl xz-utils build-essential \
     gcc-4.9-arm-linux-gnueabi binutils-arm-linux-gnueabi \
     libc6-dev-armel-cross \

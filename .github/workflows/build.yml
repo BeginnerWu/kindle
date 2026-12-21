@@ -200,13 +200,22 @@ jobs:
         env:
           BUILD_KIND: ${{ matrix.build_kind }}
         run: |
-          set -eux
+          set -euxo pipefail
           docker pull ubuntu:16.04
           docker run --rm \
             -v "$PWD":/work -w /work \
             -e BUILD_KIND \
             -e JOBS=4 \
-            ubuntu:16.04 bash /work/.github/scripts/build-gcc49.sh
+            ubuntu:16.04 bash /work/.github/scripts/build-gcc49.sh 2>&1 \
+            | tee "build-gcc49-${BUILD_KIND}.log"
+
+      - name: Report GCC 4.9 failure tail
+        if: failure()
+        run: |
+          LOG="build-gcc49-${{ matrix.build_kind }}.log"
+          [ -f "$LOG" ] || exit 0
+          echo "::error::GCC 4.9 ${{ matrix.build_kind }} build failed; log tail follows"
+          tail -n 15 "$LOG" | sed 's/^/::error::/' || true
 
       - name: Inspect ${{ matrix.build_kind }} GCC 4.9 kernel
         run: |
