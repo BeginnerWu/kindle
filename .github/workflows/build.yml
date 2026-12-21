@@ -275,6 +275,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - name: stock-depmod-only
+            build_config: stock
+            variant: depmod-only
+            kernel_artifact: lightreader-gcc49-stock-kernel
+          - name: stock-plain-nodepmod
+            build_config: stock
+            variant: plain-nodepmod
+            kernel_artifact: lightreader-gcc49-stock-kernel
           - name: stock-plain
             build_config: stock
             variant: plain
@@ -353,7 +361,7 @@ jobs:
           else
             BUILD_CONFIG=${{ matrix.build_config }} KERNEL_UIMAGE=artifacts/kernel/uImage \
               bash tools/jailbreak_rootfs/build.sh \
-                plain \
+                "${{ matrix.variant }}" \
                 work \
                 work/rootfs.img \
                 artifacts/kernel/modules
@@ -378,6 +386,7 @@ jobs:
             work/rootfs-gcc49-${{ matrix.build_config }}-${{ matrix.variant }}.img
             work/p4-*-overlay.zip
             work/build-info.txt
+          retention-days: 7
           if-no-files-found: error
 
   kindle:
