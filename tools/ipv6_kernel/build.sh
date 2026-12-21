@@ -21,7 +21,6 @@ KERNEL_REPO="paper42/kindle-linux-3.0.35-lab126"
 KERNEL_COMMIT="72b2d4387d5732f2a323dd4e9c37779017a4695f"
 CONFIG_SRC="$ROOT/tools/ipv6_kernel/wario-5.16.2.1.1.config"
 INITRAMFS_STOCK="$ROOT/tools/ipv6_kernel/initramfs-stock.cpio.gz"
-INITRAMFS_CPIO="$WORK/initramfs-ipv6.cpio"
 JOBS=${JOBS:-$(nproc)}
 BUILD_KIND=${BUILD_KIND:-ipv6}
 case "$BUILD_KIND" in
@@ -32,6 +31,7 @@ esac
 mkdir -p "$WORK" "$OUT"
 WORK=$(cd "$WORK" && pwd)
 OUT=$(cd "$OUT" && pwd)
+INITRAMFS_CPIO="$WORK/initramfs-ipv6.cpio"
 SRC="$WORK/linux"
 
 if [ ! -f "$SRC/Makefile" ]; then
