@@ -5,60 +5,6 @@
       "priority": 1,
       "action": "sh ./lightreader.sh",
       "status": "enabled"
-    },
-    {
-      "name": "接口自检（显示日志）",
-      "priority": 2,
-      "action": "sh ./lightreader.sh --api",
-      "status": "enabled"
-    },
-    {
-      "name": "设备探针（写入日志）",
-      "priority": 3,
-      "action": "sh ./probe.sh",
-      "status": "enabled"
-    },
-    {
-      "name": "字体列表（写入日志）",
-      "priority": 4,
-      "action": "sh ./fonts.sh",
-      "status": "enabled"
-    },
-    {
-      "name": "清空缓存",
-      "priority": 5,
-      "action": "sh -c 'rm -rf /mnt/us/lightreader/cache/* /mnt/us/lightreader/state.db'",
-      "status": "enabled"
-    },
-    {
-      "name": "IPv6 直连探测（写日志）",
-      "priority": 6,
-      "action": "sh ./ipv6_probe.sh",
-      "status": "enabled"
-    },
-    {
-      "name": "IPv6 内核状态检查（写日志）",
-      "priority": 7,
-      "action": "sh ./ipv6_diag.sh",
-      "status": "enabled"
-    },
-    {
-      "name": "导出内核配置与备份（写日志）",
-      "priority": 8,
-      "action": "sh ./kernel_backup.sh",
-      "status": "enabled"
-    },
-    {
-      "name": "安装 IPv6 内核（需 CONFIRM）",
-      "priority": 9,
-      "action": "sh ./kernel_install.sh",
-      "status": "enabled"
-    },
-    {
-      "name": "IPv6 内核安装前检查（只读）",
-      "priority": 10,
-      "action": "sh ./kernel_preflight.sh",
-      "status": "enabled"
     }
   ]
 }

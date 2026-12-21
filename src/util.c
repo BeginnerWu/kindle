@@ -4,7 +4,6 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <time.h>
 #include <unistd.h>
 
 /* ---- allocation ------------------------------------------------------- */
@@ -48,60 +47,10 @@ char *lr_xstrdup(const char *s)
     return p;
 }
 
-/* ---- logging ---------------------------------------------------------- */
+/* ---- paths ------------------------------------------------------------ */
 
-static FILE *g_log;
 static const char *g_data_dir = "/mnt/us/lightreader";
 static const char *g_root_dir = "/mnt/us/extensions/lightreader";
-
-void lr_log_init(const char *path)
-{
-    if (g_log) {
-        fclose(g_log);
-        g_log = NULL;
-    }
-    if (path && path[0]) {
-        g_log = fopen(path, "a");
-    }
-}
-
-void lr_log(const char *fmt, ...)
-{
-    char msg[1024];
-    va_list ap;
-    time_t now;
-    struct tm tm_now;
-
-    va_start(ap, fmt);
-    vsnprintf(msg, sizeof(msg), fmt, ap);
-    va_end(ap);
-
-    now = time(NULL);
-    localtime_r(&now, &tm_now);
-
-    /* Either the file or stderr, never both: the KUAL launcher redirects
-     * stderr into the very same app.log, so writing twice would duplicate
-     * every line and double the flash writes. stderr is still used when the
-     * log file could not be opened (e.g. run from a shell on a dev host). */
-    if (g_log) {
-        fprintf(g_log, "[%02d:%02d:%02d] %s\n", tm_now.tm_hour, tm_now.tm_min,
-                tm_now.tm_sec, msg);
-        fflush(g_log);
-    } else {
-        fprintf(stderr, "[%02d:%02d:%02d] %s\n", tm_now.tm_hour, tm_now.tm_min,
-                tm_now.tm_sec, msg);
-    }
-}
-
-void lr_log_close(void)
-{
-    if (g_log) {
-        fclose(g_log);
-        g_log = NULL;
-    }
-}
-
-/* ---- paths ------------------------------------------------------------ */
 
 void lr_paths_init(const char *data_dir, const char *root_dir)
 {

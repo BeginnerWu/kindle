@@ -34,9 +34,6 @@ void lr_fb_blit(lr_fb *fb, const unsigned char *canvas, int x, int y, int w,
  * otherwise the grayscale fast waveform with a partial update (page turns). */
 int lr_fb_update(lr_fb *fb, int x, int y, int w, int h, int full);
 
-/* Bring-up helper: probe which waveforms/ioctl structs the driver accepts. */
-int lr_fb_selftest(const char *path);
-
 void lr_canvas_fill(unsigned char *canvas, int w, int h, unsigned char v);
 
 #endif /* LR_FB_H */

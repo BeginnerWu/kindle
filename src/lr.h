@@ -19,15 +19,14 @@
 #define LR_APP_NAME "lightreader"
 #define LR_APP_VERSION "0.11.5"
 
-/* ---- allocation / logging / paths ------------------------------------- */
+/* ---- allocation / paths ----------------------------------------------- */
 
 void *lr_xmalloc(size_t n);
 void *lr_xrealloc(void *p, size_t n);
 char *lr_xstrdup(const char *s);
 
-void lr_log_init(const char *path);
-void lr_log(const char *fmt, ...);
-void lr_log_close(void);
+/* Logging is compiled out in the release build: no log files or debug output. */
+#define lr_log(...) ((void)0)
 
 /* Both live under /mnt/us: data survives upgrades, root holds the binaries. */
 void lr_paths_init(const char *data_dir, const char *root_dir);

@@ -63,7 +63,5 @@ typedef struct {
  * order (user fonts in lightreader/fonts first). Writes at most `max` entries
  * and returns how many were written. */
 int lr_font_cjk_list(lr_font_entry *out, int max);
-/* Debug dump of every font candidate, for `lightreader --fonts`. */
-void lr_font_list(void);
 
 #endif /* LR_FONT_H */
