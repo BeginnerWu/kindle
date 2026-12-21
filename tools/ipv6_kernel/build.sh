@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Build a PW3 3.0.35-lab126 kernel with IPv6 enabled from the device's exact
-# /proc/config.gz plus built-in IPv6.  Outputs uImage, modules, and checks.
+# Build a PW3 3.0.35-lab126 kernel from the device's exact /proc/config.gz.
+# BUILD_KIND=ipv6 (default) enables built-in IPv6; BUILD_KIND=stock keeps the
+# config untouched (control build).  Outputs uImage, modules, and checks.
 #
 # Usage:
-#   tools/ipv6_kernel/build.sh [output-dir]
+#   [BUILD_KIND=ipv6|stock] tools/ipv6_kernel/build.sh [output-dir]
 #
 # Environment:
+#   BUILD_KIND         ipv6 (default) or stock
 #   IPV6_KERNEL_WORK   working directory (default: build-ipv6-kernel)
 #   CROSS_COMPILE      cross prefix (default: arm-kindlepw2-linux-gnueabi-)
 
@@ -21,6 +23,11 @@ CONFIG_SRC="$ROOT/tools/ipv6_kernel/wario-5.16.2.1.1.config"
 INITRAMFS_STOCK="$ROOT/tools/ipv6_kernel/initramfs-stock.cpio.gz"
 INITRAMFS_CPIO="$WORK/initramfs-ipv6.cpio"
 JOBS=${JOBS:-$(nproc)}
+BUILD_KIND=${BUILD_KIND:-ipv6}
+case "$BUILD_KIND" in
+    ipv6|stock) ;;
+    *) echo "ERROR: BUILD_KIND must be 'ipv6' or 'stock', got '$BUILD_KIND'" >&2; exit 1 ;;
+esac
 
 mkdir -p "$WORK" "$OUT"
 WORK=$(cd "$WORK" && pwd)
@@ -102,28 +109,32 @@ from pathlib import Path
 Path(sys.argv[2]).write_bytes(gzip.decompress(Path(sys.argv[1]).read_bytes()))
 PY
 
-# Start from the exact running-kernel config, enable core IPv6, and embed
-# the stock recovery initramfs.
+# Start from the exact running-kernel config.  ipv6 mode enables core IPv6;
+# stock mode leaves the network stack as-is.  Both embed the stock recovery
+# initramfs so the only differences are the compiler and CONFIG_IPV6.
 cp "$CONFIG_SRC" "$SRC/.config"
-python3 - "$SRC/.config" "$INITRAMFS_CPIO" <<'PY'
+python3 - "$SRC/.config" "$INITRAMFS_CPIO" "$BUILD_KIND" <<'PY'
 import sys
 
 path = sys.argv[1]
 initramfs = sys.argv[2]
+kind = sys.argv[3]
 lines = open(path, encoding="utf-8").read().splitlines()
 out = []
 for line in lines:
-    if line.strip() == "# CONFIG_IPV6 is not set":
-        continue
-    if line.startswith("CONFIG_IPV6=") or line.startswith("# CONFIG_IPV6_"):
-        continue
+    if kind == "ipv6":
+        if line.strip() == "# CONFIG_IPV6 is not set":
+            continue
+        if line.startswith("CONFIG_IPV6=") or line.startswith("# CONFIG_IPV6_"):
+            continue
     if line.startswith("CONFIG_INITRAMFS_SOURCE="):
         continue
     if line.startswith("CONFIG_INITRAMFS_COMPRESSION_") or \
        line.startswith("# CONFIG_INITRAMFS_COMPRESSION_"):
         continue
     out.append(line)
-out.append("CONFIG_IPV6=y")
+if kind == "ipv6":
+    out.append("CONFIG_IPV6=y")
 out.append('CONFIG_INITRAMFS_SOURCE="%s"' % initramfs)
 out.append("CONFIG_INITRAMFS_COMPRESSION_NONE=y")
 open(path, "w", encoding="utf-8").write("\n".join(out) + "\n")
@@ -139,20 +150,37 @@ if [ "$rc" -ne 0 ]; then
     tail -n 120 "$OUT/oldconfig.log"
     exit "$rc"
 fi
-if ! grep -q '^CONFIG_IPV6=y$' "$SRC/.config"; then
-    echo "ERROR: CONFIG_IPV6=y not present after oldconfig"
-    tail -n 80 "$OUT/oldconfig.log"
-    exit 1
+if [ "$BUILD_KIND" = "ipv6" ]; then
+    if ! grep -q '^CONFIG_IPV6=y$' "$SRC/.config"; then
+        echo "ERROR: CONFIG_IPV6=y not present after oldconfig"
+        tail -n 80 "$OUT/oldconfig.log"
+        exit 1
+    fi
+else
+    if ! grep -q '^# CONFIG_IPV6 is not set$' "$SRC/.config"; then
+        echo "ERROR: CONFIG_IPV6 is not disabled in stock build"
+        tail -n 80 "$OUT/oldconfig.log"
+        exit 1
+    fi
 fi
 if ! grep -q '^CONFIG_FB_MXC_EINK_REAGL=m$' "$SRC/.config"; then
     echo "ERROR: CONFIG_FB_MXC_EINK_REAGL=m lost after oldconfig"
     tail -n 80 "$OUT/oldconfig.log"
     exit 1
 fi
-cp "$SRC/.config" "$OUT/config-ipv6"
+cp "$SRC/.config" "$OUT/config-$BUILD_KIND"
 
-# -fcommon: Linux 3.0 predates GCC 10's -fno-common default.
-KCFLAGS="-fcommon -Wno-error=implicit-int -Wno-error=implicit-function-declaration -Wno-error=incompatible-pointer-types -Wno-error=int-conversion"
+GCC_VERSION=$("${CROSS_COMPILE}gcc" --version 2>/dev/null | head -n 1)
+GCC_MAJOR=$("${CROSS_COMPILE}gcc" -dumpversion 2>/dev/null | cut -d. -f1)
+echo "== compiler: $GCC_VERSION (kind=$BUILD_KIND)"
+if [ "${GCC_MAJOR:-0}" -ge 10 ] 2>/dev/null; then
+    # -fcommon: Linux 3.0 predates GCC 10's -fno-common default.
+    KCFLAGS="-fcommon -Wno-error=implicit-int -Wno-error=implicit-function-declaration -Wno-error=incompatible-pointer-types -Wno-error=int-conversion"
+else
+    # GCC 4.x (the vendor compiler era) needs none of the modern workarounds
+    # and rejects some of the -Wno-error=* flags introduced later.
+    KCFLAGS=""
+fi
 
 echo "== building modules (jobs=$JOBS)"
 make -C "$SRC" -j"$JOBS" ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" \
@@ -236,7 +264,7 @@ cp "$SRC/arch/arm/boot/uImage" "$OUT/uImage"
 cp "$SRC/arch/arm/boot/zImage" "$OUT/zImage"
 
 # Verify version string and uImage header expected by the stock PW3 boot chain.
-python3 - "$SRC" "$OUT/uImage" "$OUT/build-info.txt" <<'PY'
+python3 - "$SRC" "$OUT/uImage" "$OUT/build-info.txt" "$BUILD_KIND" "$GCC_VERSION" <<'PY'
 import hashlib
 import re
 import struct
@@ -246,6 +274,8 @@ from pathlib import Path
 src = Path(sys.argv[1])
 uimage_path = Path(sys.argv[2])
 info_path = Path(sys.argv[3])
+kind = sys.argv[4]
+compiler = sys.argv[5]
 
 uts = (src / "include/generated/utsrelease.h").read_text(encoding="utf-8")
 m = re.search(r'UTS_RELEASE "([^"]+)"', uts)
@@ -284,8 +314,16 @@ config = (src / ".config").read_text(encoding="utf-8")
 if "CONFIG_FB_MXC_EINK_REAGL=m\n" not in config:
     print("ERROR: CONFIG_FB_MXC_EINK_REAGL=m missing from final config")
     sys.exit(1)
+if kind == "ipv6" and "CONFIG_IPV6=y\n" not in config:
+    print("ERROR: CONFIG_IPV6=y missing from final config")
+    sys.exit(1)
+if kind == "stock" and "# CONFIG_IPV6 is not set\n" not in config:
+    print("ERROR: CONFIG_IPV6 unexpectedly enabled in stock config")
+    sys.exit(1)
 
 info = [
+    "build_kind=%s" % kind,
+    "compiler=%s" % compiler,
     "release=%s" % release,
     "uImage_name=%s" % name,
     "load=0x%08x" % load,
