@@ -163,7 +163,8 @@ jobs:
       - name: Build GCC 14 stock control kernel
         run: |
           set -euxo pipefail
-          IPV6_KERNEL_WORK=build-gcc14-stock bash tools/ipv6_kernel/build.sh build-gcc14-stock/out 2>&1 \
+          BUILD_KIND=stock IPV6_KERNEL_WORK=build-gcc14-stock \
+            bash tools/ipv6_kernel/build.sh build-gcc14-stock/out 2>&1 \
             | tee build-gcc14-stock.log
 
       - name: Report GCC 14 stock failure tail
