@@ -263,9 +263,13 @@ jobs:
             build-gcc49-${{ matrix.build_kind }}/out/modules
           if-no-files-found: error
 
-  # Control rootfs images for splitting IPv6 from the offline jailbreak:
+  # Build the GCC 4.9 rootfs images without any host-generated depmod files:
+  #   ipv6-jailbreak:   official rootfs + LanguageBreak + GCC 4.9 IPv6 modules
   #   ipv6-plain:       official rootfs + GCC 4.9 IPv6 modules, no jailbreak
   #   stock-jailbreak:  official rootfs + LanguageBreak + GCC 4.9 stock modules
+  # modules.dep/modules.alias/etc. are intentionally left absent so the
+  # device's own first-boot depmod -ae generates them; host depmod output
+  # caused the boot hang isolated by the A2/A3 control builds.
   # p3 (/var/local) and p4 (/mnt/us) are not in rootfs.img; jailbreak mode
   # also emits a small p4 overlay as a fallback backup of /mnt/us/mkk.
   rootfs-gcc49-controls:
@@ -275,18 +279,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: stock-depmod-only
-            build_config: stock
-            variant: depmod-only
-            kernel_artifact: lightreader-gcc49-stock-kernel
-          - name: stock-plain-nodepmod
-            build_config: stock
-            variant: plain-nodepmod
-            kernel_artifact: lightreader-gcc49-stock-kernel
-          - name: stock-plain
-            build_config: stock
-            variant: plain
-            kernel_artifact: lightreader-gcc49-stock-kernel
+          - name: ipv6-jailbreak
+            build_config: ipv6
+            variant: jailbreak
+            kernel_artifact: lightreader-gcc49-ipv6-kernel
           - name: ipv6-plain
             build_config: ipv6
             variant: plain
@@ -302,7 +298,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            ca-certificates curl e2fsprogs kmod \
+            ca-certificates curl e2fsprogs \
             libarchive13t64 libgmp10 libhogweed6t64 libnettle8t64
 
       - name: Download GCC 4.9 ${{ matrix.build_config }} kernel artifact

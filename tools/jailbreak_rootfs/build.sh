@@ -2,17 +2,20 @@
 # Build a PW3 5.16.2.1.1 rootfs with matching GCC 4.9 IPv6/stock modules.
 #
 # Modes:
-#   jailbreak        Apply the p1 files written by LanguageBreak + its hotfix
-#                    (patched /etc/uks.sqsh, bridge.conf, logThis.sh, markers).
-#   plain            Replace the kernel modules and run depmod.
-#   plain-nodepmod   Replace the kernel modules, but leave modules.dep absent
-#                    so the device's first-boot depmod -ae generates it.
-#   depmod-only      Keep the stock modules untouched and only run depmod.
+#   jailbreak  Apply the p1 files written by LanguageBreak + its hotfix
+#              (patched /etc/uks.sqsh, bridge.conf, logThis.sh, markers) and
+#              replace the 35 kernel modules.
+#   plain      Only replace the 35 kernel modules.
+#
+# IMPORTANT: depmod is deliberately NOT run here.  The stock rootfs image has
+# no modules.dep; firsttime/modules.conf on the device run `depmod -ae` on
+# first boot with the device's own depmod/modprobe.  Running a host depmod and
+# shipping modules.dep/modules.alias/etc. made the device skip that step and
+# hang at the boot screen (isolated by the A2/A3 control builds).
 #
 # Usage:
 #   [BUILD_CONFIG=ipv6|stock] tools/jailbreak_rootfs/build.sh \
-#       <jailbreak|plain|plain-nodepmod|depmod-only> <output-dir> \
-#       <base-rootfs.img> <modules-dir> \
+#       <jailbreak|plain> <output-dir> <base-rootfs.img> <modules-dir> \
 #       [<languagebreak-extracted-dir> <hotfix-extracted-dir>]
 #
 # Environment:
@@ -26,7 +29,7 @@
 set -euo pipefail
 
 if [ "$#" -lt 4 ]; then
-    echo "usage: $0 <jailbreak|plain|plain-nodepmod|depmod-only> <output-dir> <base-rootfs.img> <modules-dir> [<languagebreak-extracted-dir> <hotfix-extracted-dir>]" >&2
+    echo "usage: $0 <jailbreak|plain> <output-dir> <base-rootfs.img> <modules-dir> [<languagebreak-extracted-dir> <hotfix-extracted-dir>]" >&2
     exit 2
 fi
 
@@ -46,16 +49,16 @@ case "$VARIANT" in
         LANGROOT=$5
         HOTFIX=$6
         ;;
-    plain|plain-nodepmod|depmod-only)
+    plain)
         if [ "$#" -ne 4 ]; then
-            echo "ERROR: $VARIANT mode takes no LanguageBreak/hotfix directories" >&2
+            echo "ERROR: plain mode takes no LanguageBreak/hotfix directories" >&2
             exit 2
         fi
         LANGROOT=""
         HOTFIX=""
         ;;
     *)
-        echo "ERROR: variant must be 'jailbreak', 'plain', 'plain-nodepmod' or 'depmod-only', got '$VARIANT'" >&2
+        echo "ERROR: variant must be 'jailbreak' or 'plain', got '$VARIANT'" >&2
         exit 2
         ;;
 esac
@@ -74,6 +77,7 @@ EXPECTED_BRIDGE_SHA256=dbde52ef7efdec5d7eaa93a8a88cdae6d8be8595f100388ed7c02ccae
 EXPECTED_GANDALF_SHA256=5ea53e29b772fe91224f02d565c040acf3c1096b5f428872edb93d7d8acd2417
 EXPECTED_MODULE_COUNT=35
 MODROOT=/lib/modules/3.0.35-lab126/kernel
+MODBASE=/lib/modules/3.0.35-lab126
 
 sha256() {
     sha256sum "$1" | awk '{print $1}'
@@ -88,17 +92,13 @@ check_sha256() {
     fi
 }
 
-for f in "$BASE"; do
-    if [ ! -f "$f" ]; then
-        echo "ERROR: missing input file: $f" >&2
-        exit 1
-    fi
-done
-if [ "$VARIANT" != "depmod-only" ]; then
-    if [ ! -d "$MODULES" ]; then
-        echo "ERROR: missing modules directory: $MODULES" >&2
-        exit 1
-    fi
+if [ ! -f "$BASE" ]; then
+    echo "ERROR: missing base rootfs: $BASE" >&2
+    exit 1
+fi
+if [ ! -d "$MODULES" ]; then
+    echo "ERROR: missing modules directory: $MODULES" >&2
+    exit 1
 fi
 
 if [ "$VARIANT" = "jailbreak" ]; then
@@ -133,12 +133,10 @@ if [ "$VARIANT" = "jailbreak" ]; then
     check_sha256 "$EXPECTED_GANDALF_SHA256" "$HOTFIX/gandalf"
 fi
 
-if [ "$VARIANT" != "depmod-only" ]; then
-    module_count=$(find "$MODULES" -type f -name '*.ko' | wc -l)
-    if [ "$module_count" != "$EXPECTED_MODULE_COUNT" ]; then
-        echo "ERROR: expected $EXPECTED_MODULE_COUNT modules, found $module_count in $MODULES" >&2
-        exit 1
-    fi
+module_count=$(find "$MODULES" -type f -name '*.ko' | wc -l)
+if [ "$module_count" != "$EXPECTED_MODULE_COUNT" ]; then
+    echo "ERROR: expected $EXPECTED_MODULE_COUNT modules, found $module_count in $MODULES" >&2
+    exit 1
 fi
 
 mkdir -p "$OUT"
@@ -199,35 +197,31 @@ if [ "$VARIANT" = "jailbreak" ]; then
         /PRE_GM_DEBUGGING_FEATURES_ENABLED__REMOVE_AT_GMC 0644
     write_root_file "$WORK_TMP/empty" /MNTUS_EXEC 0644
 else
-    echo "== $VARIANT mode: no LanguageBreak files are added"
+    echo "== plain mode: no LanguageBreak files are added"
 fi
 
+echo "== installing $module_count $BUILD_CONFIG modules"
 installed=0
-if [ "$VARIANT" = "depmod-only" ]; then
-    echo "== depmod-only: keeping the 35 stock modules untouched"
-else
-    echo "== installing $module_count $BUILD_CONFIG modules"
-    while IFS= read -r -d '' ko; do
-        rel=${ko#"$MODULES"/}
-        dst="$MNT$MODROOT/$rel"
-        if [ ! -f "$dst" ]; then
-            echo "ERROR: stock module path missing in rootfs: $MODROOT/$rel" >&2
-            exit 1
-        fi
-        $SUDO chattr -i "$dst" 2>/dev/null || true
-        $SUDO cp "$ko" "$dst"
-        $SUDO chown 0:0 "$dst"
-        $SUDO chmod 0644 "$dst"
-        if ! cmp -s "$ko" "$dst"; then
-            echo "ERROR: module copy verification failed: $rel" >&2
-            exit 1
-        fi
-        installed=$((installed + 1))
-    done < <(find "$MODULES" -type f -name '*.ko' -print0)
-    if [ "$installed" != "$EXPECTED_MODULE_COUNT" ]; then
-        echo "ERROR: installed $installed modules, expected $EXPECTED_MODULE_COUNT" >&2
+while IFS= read -r -d '' ko; do
+    rel=${ko#"$MODULES"/}
+    dst="$MNT$MODROOT/$rel"
+    if [ ! -f "$dst" ]; then
+        echo "ERROR: stock module path missing in rootfs: $MODROOT/$rel" >&2
         exit 1
     fi
+    $SUDO chattr -i "$dst" 2>/dev/null || true
+    $SUDO cp "$ko" "$dst"
+    $SUDO chown 0:0 "$dst"
+    $SUDO chmod 0644 "$dst"
+    if ! cmp -s "$ko" "$dst"; then
+        echo "ERROR: module copy verification failed: $rel" >&2
+        exit 1
+    fi
+    installed=$((installed + 1))
+done < <(find "$MODULES" -type f -name '*.ko' -print0)
+if [ "$installed" != "$EXPECTED_MODULE_COUNT" ]; then
+    echo "ERROR: installed $installed modules, expected $EXPECTED_MODULE_COUNT" >&2
+    exit 1
 fi
 
 if [ "$VARIANT" = "jailbreak" ]; then
@@ -242,29 +236,26 @@ if [ "$VARIANT" = "jailbreak" ]; then
         fi
     done
 else
-    # Non-jailbreak modes must leave the stock uks image and bridge job untouched.
+    # Plain mode must leave the stock uks image and bridge job untouched.
     if [ "$(sha256 "$MNT/etc/uks.sqsh")" = "$EXPECTED_UKS_SHA256" ]; then
-        echo "ERROR: non-jailbreak rootfs unexpectedly contains patched /etc/uks.sqsh" >&2
+        echo "ERROR: plain rootfs unexpectedly contains patched /etc/uks.sqsh" >&2
         exit 1
     fi
     if [ -e "$MNT/etc/upstart/bridge.conf" ]; then
-        echo "ERROR: non-jailbreak rootfs unexpectedly contains bridge.conf" >&2
+        echo "ERROR: plain rootfs unexpectedly contains bridge.conf" >&2
         exit 1
     fi
 fi
 
-if [ "$VARIANT" = "plain-nodepmod" ]; then
-    echo "== skipping depmod: leaving modules.dep absent for device first-boot depmod -ae"
-    for f in modules.dep modules.alias modules.symbols modules.softdep modules.devname; do
-        if [ -e "$MNT/lib/modules/3.0.35-lab126/$f" ]; then
-            echo "ERROR: $f unexpectedly present after module-only copy" >&2
-            exit 1
-        fi
-    done
-else
-    echo "== running depmod"
-    $SUDO depmod -b "$MNT" 3.0.35-lab126
-fi
+# Never ship host-generated depmod files: the device's first-boot depmod -ae
+# must create them with its own module tooling.
+for f in modules.dep modules.alias modules.symbols modules.softdep modules.devname; do
+    if [ -e "$MNT$MODBASE/$f" ]; then
+        echo "ERROR: pre-generated $f present in rootfs; refusing to ship it" >&2
+        exit 1
+    fi
+done
+echo "== leaving modules.dep absent for the device first-boot depmod -ae"
 
 $SUDO sync
 $SUDO umount "$MNT"
@@ -307,23 +298,21 @@ fi
 
 img_md5=$(md5sum "$IMG" | awk '{print $1}')
 img_sha256=$(sha256 "$IMG")
-if [ "$VARIANT" = "depmod-only" ]; then
-    mod_manifest=none
-else
-    mod_manifest=$(cd "$MODULES" && find . -type f -name '*.ko' -print0 | \
-        sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')
-fi
+mod_manifest=$(cd "$MODULES" && find . -type f -name '*.ko' -print0 | \
+    sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')
 
-case "$VARIANT" in
-    jailbreak) rootfs_kind="languagebreak-$BUILD_CONFIG" ;;
-    *) rootfs_kind="$BUILD_CONFIG-$VARIANT" ;;
-esac
+if [ "$VARIANT" = "jailbreak" ]; then
+    rootfs_kind="languagebreak-$BUILD_CONFIG"
+else
+    rootfs_kind="$BUILD_CONFIG-plain"
+fi
 
 {
     echo "rootfs_kind=$rootfs_kind"
     echo "build_config=$BUILD_CONFIG"
     echo "variant=$VARIANT"
     echo "jailbreak=$([ "$VARIANT" = "jailbreak" ] && echo LanguageBreak-16.11.23 || echo none)"
+    echo "depmod=deferred-to-device-first-boot"
     echo "base_rootfs_md5=$base_md5"
     echo "rootfs_size=$img_size"
     echo "rootfs_md5=$img_md5"
