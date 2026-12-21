@@ -275,6 +275,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - name: stock-plain
+            build_config: stock
+            variant: plain
+            kernel_artifact: lightreader-gcc49-stock-kernel
           - name: ipv6-plain
             build_config: ipv6
             variant: plain
