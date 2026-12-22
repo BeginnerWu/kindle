@@ -214,6 +214,21 @@ int lr_api_login(lr_net *n, const char *user, const char *pass,
     return 0;
 }
 
+/* last_read is epoch milliseconds (~1.8e12). JSON numbers are parsed as
+ * double, so it must not pass through the 32-bit long helpers on ARM. */
+static long long json_epoch_ms(const lr_json *v, const char *key)
+{
+    double d = lr_json_obj_number(v, key, 0);
+
+    if (!(d > 0)) {
+        return 0;
+    }
+    if (d > 9000000000000000.0) {
+        d = 9000000000000000.0;
+    }
+    return (long long)d;
+}
+
 static void fill_book(lr_book *b, const lr_json *v)
 {
     memset(b, 0, sizeof(*b));
@@ -225,6 +240,7 @@ static void fill_book(lr_book *b, const lr_json *v)
     copy_utf8(b->cover, sizeof(b->cover), lr_json_obj_string(v, "cover", ""));
     b->chapter_index = (int)lr_json_obj_int(v, "chapter_index", 0);
     b->progress_percent = lr_json_obj_number(v, "progress_percent", 0);
+    b->last_read = json_epoch_ms(v, "last_read");
     b->mtime = lr_json_obj_int(v, "mtime", 0);
     b->total_lines = lr_json_obj_int(v, "total_lines", 0);
     b->in_bookshelf = (int)lr_json_obj_int(v, "in_bookshelf", 0);
@@ -734,6 +750,7 @@ int lr_api_progress_get(lr_net *n, int book_id, lr_progress *out,
     out->chapter_percent = lr_json_obj_number(v, "chapter_percent", 0);
     out->progress_percent = lr_json_obj_number(v, "progress_percent", 0);
     out->scroll_top = lr_json_obj_int(v, "scroll_top", 0);
+    out->last_read = json_epoch_ms(v, "last_read");
     out->in_bookshelf = (int)lr_json_obj_int(v, "in_bookshelf", 0);
     lr_json_free(v);
     lr_http_free(&r);

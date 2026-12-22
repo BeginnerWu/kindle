@@ -74,6 +74,7 @@ typedef struct {
     char cover[256]; /* server path, e.g. /images/cover_144.jpg */
     int chapter_index;
     double progress_percent;
+    long long last_read; /* server epoch milliseconds, 0 when never read */
     long mtime;
     long total_lines;
     int in_bookshelf;
@@ -118,6 +119,7 @@ typedef struct {
     /* Whole book, 0..100. */
     double progress_percent;
     long scroll_top;
+    long long last_read; /* epoch milliseconds; set by server or local save */
     int in_bookshelf;
     /* Local only: 1 when cache/progress.json holds a position the server has
      * not accepted yet (saved offline, throttled or failed). Never sent. */

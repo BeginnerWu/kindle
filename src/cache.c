@@ -320,6 +320,19 @@ int lr_cache_toc_get(int book_id, lr_toc *out)
 
 /* ---- bookshelf --------------------------------------------------------- */
 
+static long long cache_epoch_ms(const lr_json *v, const char *key)
+{
+    double d = lr_json_obj_number(v, key, 0);
+
+    if (!(d > 0)) {
+        return 0;
+    }
+    if (d > 9000000000000000.0) {
+        d = 9000000000000000.0;
+    }
+    return (long long)d;
+}
+
 int lr_cache_shelf_put(const lr_book *books, int count)
 {
     lr_buf b;
@@ -348,11 +361,11 @@ int lr_cache_shelf_put(const lr_book *books, int count)
         lr_json_escape(&b, bk->chapter_title);
         lr_buf_addf(&b,
                     ",\"chapter_index\":%d,\"progress_percent\":%.4f,"
-                    "\"mtime\":%ld,\"total_lines\":%ld,\"in_bookshelf\":%d,"
-                    "\"bookshelf_folder_id\":%d}",
-                    bk->chapter_index, bk->progress_percent, bk->mtime,
-                    bk->total_lines, bk->in_bookshelf,
-                    bk->bookshelf_folder_id);
+                    "\"last_read\":%lld,\"mtime\":%ld,\"total_lines\":%ld,"
+                    "\"in_bookshelf\":%d,\"bookshelf_folder_id\":%d}",
+                    bk->chapter_index, bk->progress_percent,
+                    (long long)bk->last_read, bk->mtime, bk->total_lines,
+                    bk->in_bookshelf, bk->bookshelf_folder_id);
     }
     lr_buf_addc(&b, ']');
     snprintf(path, sizeof(path), "%s/shelf.json", lr_data_path("cache"));
@@ -418,6 +431,7 @@ int lr_cache_shelf_get(lr_book **out, int *count)
                   lr_json_obj_string(e, "chapter_title", ""));
         bk->chapter_index = (int)lr_json_obj_int(e, "chapter_index", 0);
         bk->progress_percent = lr_json_obj_number(e, "progress_percent", 0);
+        bk->last_read = cache_epoch_ms(e, "last_read");
         bk->mtime = lr_json_obj_int(e, "mtime", 0);
         bk->total_lines = lr_json_obj_int(e, "total_lines", 0);
         bk->in_bookshelf = (int)lr_json_obj_int(e, "in_bookshelf", 0);
@@ -447,9 +461,11 @@ int lr_cache_progress_put(int book_id, const lr_progress *p)
     lr_json_escape(&b, p->chapter_title);
     lr_buf_addf(&b,
                 ",\"chapter_percent\":%.1f,\"progress_percent\":%.2f,"
-                "\"scroll_top\":%ld,\"in_bookshelf\":%d,\"pending\":%d}",
+                "\"scroll_top\":%ld,\"last_read\":%lld,"
+                "\"in_bookshelf\":%d,\"pending\":%d}",
                 p->chapter_percent, p->progress_percent, p->scroll_top,
-                p->in_bookshelf, p->pending ? 1 : 0);
+                (long long)p->last_read, p->in_bookshelf,
+                p->pending ? 1 : 0);
     rc = book_file(book_id, "progress.json", path, sizeof(path), 1) == 0
              ? write_atomic(path, b.p, b.len)
              : -1;
@@ -489,6 +505,7 @@ int lr_cache_progress_get(int book_id, lr_progress *out)
     p.chapter_percent = lr_json_obj_number(v, "chapter_percent", 0);
     p.progress_percent = lr_json_obj_number(v, "progress_percent", 0);
     p.scroll_top = lr_json_obj_int(v, "scroll_top", 0);
+    p.last_read = cache_epoch_ms(v, "last_read");
     p.in_bookshelf = (int)lr_json_obj_int(v, "in_bookshelf", 0);
     p.pending = (int)lr_json_obj_int(v, "pending", 0);
     lr_json_free(v);

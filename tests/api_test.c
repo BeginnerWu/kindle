@@ -221,6 +221,7 @@ static void *server_main(void *arg)
                   "\xe7\xab\xa0\",\"progress_percent\":12.5,"
                   "\"cover\":\"/images/cover_11.jpg\","
                   "\"in_bookshelf\":1,\"bookshelf_folder_id\":3,"
+                  "\"last_read\":1797929950537,"
                   "\"mtime\":1700000000},"
                   "{\"id\":12,\"title\":\"Empty\",\"in_bookshelf\":0}]");
         } else if (strstr(path, "/api/books/bookshelf/folders")) {
@@ -370,6 +371,7 @@ static void *server_main(void *arg)
                       "{\"chapter_index\":1,\"chapter_title\":\"\xe7\xac\xac\xe4"
                       "\xba\x8c\xe7\xab\xa0\",\"chapter_percent\":37.5,"
                       "\"progress_percent\":12.25,\"scroll_top\":0,"
+                      "\"last_read\":1797863704778,"
                       "\"in_bookshelf\":1}");
             }
         } else if (strstr(path, "/api/books/11/bookmarks")) {
@@ -499,6 +501,9 @@ int main(void)
         expect(books[0].in_bookshelf == 1, "shelf flag");
         expect(books[0].bookshelf_folder_id == 3, "shelf folder id");
         expect(books[0].mtime == 1700000000L, "mtime");
+        expect(books[0].last_read == 1797929950537LL,
+               "last_read is 64-bit epoch ms");
+        expect(books[1].last_read == 0, "missing last_read is zero");
         expect(books[1].id == 12 && !books[1].in_bookshelf, "second book");
     }
     expect(strcmp(srv.auth, "Bearer tok-abc") == 0,
@@ -540,6 +545,8 @@ int main(void)
     expect(strcmp(prog.chapter_title, "第二章") == 0, "progress title");
     expect(prog.chapter_percent == 37.5, "chapter percent");
     expect(prog.progress_percent == 12.25, "global percent");
+    expect(prog.last_read == 1797863704778LL,
+           "progress last_read is 64-bit epoch ms");
 
     prog.chapter_percent = 40;
     prog.progress_percent = 13.75;
@@ -573,7 +580,8 @@ int main(void)
     err[0] = '\0';
     expect(lr_api_progress_get(&net, 99, &prog, err, sizeof(err)) == 0,
            "404 progress is not an error");
-    expect(prog.chapter_index == 0 && prog.progress_percent == 0,
+    expect(prog.chapter_index == 0 && prog.progress_percent == 0 &&
+               prog.last_read == 0,
            "404 progress is zeroed");
 
     err[0] = '\0';

@@ -11,6 +11,7 @@
 #include "app.h"
 
 #include <signal.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -87,7 +88,8 @@ typedef struct {
     int manage_page;
     unsigned char *shelf_sel; /* one flag per shelf book while managing */
     int shelf_sel_cap;
-    int shelf_dirty;          /* shelf membership / folders changed elsewhere */
+    int shelf_dirty;          /* 1 = membership/folders changed (reload);
+                               * 2 = progress refreshed in place (resort) */
     int skip_login_once;      /* fresh login token from the login screen */
 
     /* P2: library (personal and public) screen state. */
@@ -136,6 +138,14 @@ static void install_signals(void)
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     signal(SIGHUP, on_signal);
+}
+
+static long long app_now_ms(void)
+{
+    struct timeval tv;
+
+    gettimeofday(&tv, NULL);
+    return (long long)tv.tv_sec * 1000LL + tv.tv_usec / 1000;
 }
 
 /* Rows are laid out between the header and the bottom margin. `bottom_top`
@@ -414,6 +424,64 @@ static int shelf_index_at(const app *a, int k)
         n++;
     }
     return -1;
+}
+
+/* Shelf order: most recently read first. A book never read has last_read 0
+ * and therefore sorts after every read book. The original index breaks ties so
+ * repeated sorts keep an unread/equal group in its existing order, and the
+ * selection flags travel with their books. */
+typedef struct {
+    lr_book book;
+    unsigned char sel;
+    int ord;
+} shelf_sort_item;
+
+static int shelf_sort_cmp(const void *pa, const void *pb)
+{
+    const shelf_sort_item *a = pa;
+    const shelf_sort_item *b = pb;
+
+    if (a->book.last_read > b->book.last_read) {
+        return -1;
+    }
+    if (a->book.last_read < b->book.last_read) {
+        return 1;
+    }
+    if (a->ord < b->ord) {
+        return -1;
+    }
+    if (a->ord > b->ord) {
+        return 1;
+    }
+    return 0;
+}
+
+static void sort_shelf(app *a)
+{
+    shelf_sort_item *items;
+    int n;
+    int i;
+
+    if (!a || !a->books || a->nbooks <= 1) {
+        return;
+    }
+    n = a->nbooks;
+    items = lr_xmalloc((size_t)n * sizeof(*items));
+    for (i = 0; i < n; i++) {
+        items[i].book = a->books[i];
+        items[i].sel = (a->shelf_sel && i < a->shelf_sel_cap)
+                           ? a->shelf_sel[i]
+                           : 0;
+        items[i].ord = i;
+    }
+    qsort(items, (size_t)n, sizeof(*items), shelf_sort_cmp);
+    for (i = 0; i < n; i++) {
+        a->books[i] = items[i].book;
+        if (a->shelf_sel && i < a->shelf_sel_cap) {
+            a->shelf_sel[i] = items[i].sel;
+        }
+    }
+    free(items);
 }
 
 static const char *shelf_title(const app *a, char *buf, size_t cap)
@@ -1175,10 +1243,25 @@ static int shelf_screen(app *a)
 {
     shelf_geom g;
     int pages;
-    int page = a->shelf_page;
+    int page;
     int turns = 0;
     int total;
     int per;
+
+    /* Progress sync (quick panel or a book just returned from) may have
+     * changed last_read or removed/added books. Membership changes reload the
+     * list; in-place progress refreshes only need a stable re-sort. */
+    if (a->shelf_dirty) {
+        int how = a->shelf_dirty;
+
+        a->shelf_dirty = 0;
+        if (how == 1) {
+            reload_shelf_quiet(a);
+        }
+        a->shelf_page = 0;
+    }
+    sort_shelf(a);
+    page = a->shelf_page;
 
     shelf_measure(a, &g);
     per = g.rows * g.cols;
@@ -1267,21 +1350,28 @@ static int shelf_screen(app *a)
                     /* Header: cycle all → folder 1 → folder 2 → all. */
                     a->folder_sel = next_folder(a, a->folder_sel);
                     page = 0;
+                    a->shelf_page = 0;
                 } else {
                     /* Tapping the header band opens quick settings, just like
-                     * the reading page. */
+                     * the reading page. Its sync updates a->books in place;
+                     * we must fall through to repaint once the panel closes
+                     * because the panel restores the old canvas snapshot. */
                     lr_quickpanel_open();
-                    break;
                 }
                 if (g_quit) {
                     a->shelf_page = page;
                     return -1;
                 }
                 if (a->shelf_dirty) {
+                    int how = a->shelf_dirty;
+
                     a->shelf_dirty = 0;
-                    if (reload_shelf_quiet(a) == 0) {
-                        page = 0;
+                    if (how == 1) {
+                        reload_shelf_quiet(a);
                     }
+                    page = 0;
+                    a->shelf_page = 0;
+                    sort_shelf(a);
                 }
                 shelf_measure(a, &g);
                 per = g.rows * g.cols;
@@ -3773,6 +3863,17 @@ static int open_pdf_book(app *a, lr_book *book, lr_toc *toc, lr_progress *prog)
                      book->title, path, a->offline, prog, app_stopped);
     install_signals();
     if (g_quit || app_stopped()) {
+        if (prog->last_read > 0) {
+            book->progress_percent = prog->progress_percent;
+            book->chapter_index = 0;
+            if (prog->chapter_title[0]) {
+                snprintf(book->chapter_title, sizeof(book->chapter_title),
+                         "%s", prog->chapter_title);
+            }
+            book->last_read = prog->last_read;
+            a->shelf_page = 0;
+            lr_cache_shelf_put(a->books, a->nbooks);
+        }
         return -1;
     }
     if (rrc != 0) {
@@ -3784,6 +3885,9 @@ static int open_pdf_book(app *a, lr_book *book, lr_toc *toc, lr_progress *prog)
         snprintf(book->chapter_title, sizeof(book->chapter_title), "%s",
                  prog->chapter_title);
     }
+    book->last_read = prog->last_read > 0 ? prog->last_read : app_now_ms();
+    a->shelf_page = 0;
+    lr_cache_shelf_put(a->books, a->nbooks);
     refresh_shelf_font(a);
     return 0;
 }
@@ -4163,7 +4267,14 @@ static int open_book_screen(app *a, lr_book *book)
             if (lr_api_progress_put(&a->net, book->id, &local, 1, NULL,
                                     a->err, sizeof(a->err)) == 0) {
                 local.pending = 0;
+                local.last_read = app_now_ms();
                 lr_cache_progress_put(book->id, &local);
+                book->chapter_index = local.chapter_index;
+                book->progress_percent = local.progress_percent;
+                snprintf(book->chapter_title, sizeof(book->chapter_title),
+                         "%s", local.chapter_title);
+                book->last_read = local.last_read;
+                lr_cache_shelf_put(a->books, a->nbooks);
                 lr_log("app: pending progress for %d pushed (ch %d)",
                        book->id, local.chapter_index);
             } else {
@@ -4279,6 +4390,15 @@ static int open_book_screen(app *a, lr_book *book)
     }
 
     if (g_quit || lr_reader_stopped()) {
+        if (prog.last_read > 0) {
+            book->progress_percent = prog.progress_percent;
+            book->chapter_index = prog.chapter_index;
+            snprintf(book->chapter_title, sizeof(book->chapter_title), "%s",
+                     prog.chapter_title);
+            book->last_read = prog.last_read;
+            a->shelf_page = 0;
+            lr_cache_shelf_put(a->books, a->nbooks);
+        }
         lr_api_toc_free(&toc);
         return -1;
     }
@@ -4288,6 +4408,10 @@ static int open_book_screen(app *a, lr_book *book)
     book->chapter_index = prog.chapter_index;
     snprintf(book->chapter_title, sizeof(book->chapter_title), "%s",
              prog.chapter_title);
+    book->last_read = prog.last_read > 0 ? prog.last_read : app_now_ms();
+    a->shelf_page = 0;
+    lr_cache_shelf_put(a->books, a->nbooks);
+    lr_log("app: book %d last_read=%lld", book->id, (long long)book->last_read);
     lr_api_toc_free(&toc);
     return 0;
 }
@@ -4331,6 +4455,7 @@ static int load_shelf(app *a)
     lr_log("app: shelf has %d books", a->nbooks);
     reset_covers(a);
     load_folders(a);
+    sort_shelf(a);
     return 0;
 }
 
@@ -4375,40 +4500,104 @@ static int reload_shelf_quiet(app *a)
             a->folder_sel = want;
         }
     }
+    sort_shelf(a);
     lr_log("app: shelf reloaded (%d books)", a->nbooks);
     return 0;
 }
 
-/* Positions written to cache/progress.json while offline, throttled or after a
- * failed push carry pending=1. Once we have a token and the shelf list again,
- * push them with force:true so the server (and the other clients) catch up. */
+/* Bring every shelf row's reading position up to date in both directions:
+ *  - a local pending=1 cache entry is forced to the server (offline/early
+ *    reads win over an older server row), then cleared and re-cached;
+ *  - every other book fetches GET /api/books/{id}/progress, so a position
+ *    saved on another device updates the shelf row, last_read (shelf order)
+ *    and the local cache even before the book is opened.
+ * The shelf array is updated in place and never reallocated/sorted here: the
+ * quick panel can be opened from inside the reader, where open_book_screen
+ * still holds a pointer to one of its entries. Sorting waits for a safe
+ * screen boundary (shelf_screen). */
 static void sync_pending_progress(app *a)
 {
     int i;
+    int updated = 0;
 
+    if (!a || !a->books || a->nbooks <= 0) {
+        return;
+    }
     for (i = 0; i < a->nbooks; i++) {
         lr_book *b = &a->books[i];
         lr_progress p;
         char err[256];
+        int have_local = lr_cache_progress_get(b->id, &p) == 0;
         int retry = 0;
 
-        if (lr_cache_progress_get(b->id, &p) != 0 || !p.pending) {
+        if (have_local && p.pending) {
+            err[0] = '\0';
+            if (lr_api_progress_put(&a->net, b->id, &p, 1, &retry, err,
+                                    sizeof(err)) == 0) {
+                p.pending = 0;
+                p.last_read = app_now_ms();
+                lr_cache_progress_put(b->id, &p);
+                b->chapter_index = p.chapter_index;
+                b->progress_percent = p.progress_percent;
+                snprintf(b->chapter_title, sizeof(b->chapter_title), "%s",
+                         p.chapter_title);
+                b->last_read = p.last_read;
+                updated = 1;
+                lr_log("app: pushed pending progress for %d (ch %d, %.1f%%)",
+                       b->id, p.chapter_index, p.progress_percent);
+            } else {
+                /* Keep the local position visible/ordered even if the push
+                 * failed; the pending flag remains for a later retry. */
+                b->chapter_index = p.chapter_index;
+                b->progress_percent = p.progress_percent;
+                snprintf(b->chapter_title, sizeof(b->chapter_title), "%s",
+                         p.chapter_title);
+                if (p.last_read > 0) {
+                    b->last_read = p.last_read;
+                }
+                updated = 1;
+                lr_log("app: pending progress for %d not pushed: %s", b->id,
+                       err);
+            }
             continue;
         }
-        err[0] = '\0';
-        if (lr_api_progress_put(&a->net, b->id, &p, 1, &retry, err,
-                                sizeof(err)) != 0) {
-            lr_log("app: pending progress for %d not pushed: %s", b->id, err);
-            continue;
+
+        /* No local pending write: the server is authoritative. */
+        {
+            lr_progress sp;
+            int has_row;
+
+            memset(&sp, 0, sizeof(sp));
+            err[0] = '\0';
+            if (lr_api_progress_get(&a->net, b->id, &sp, err,
+                                    sizeof(err)) != 0) {
+                lr_log("app: progress for %d: %s", b->id, err);
+                continue;
+            }
+            has_row = sp.last_read > 0 || sp.chapter_index > 0 ||
+                      sp.chapter_title[0] || sp.chapter_percent > 0 ||
+                      sp.progress_percent > 0 || sp.in_bookshelf;
+            sp.pending = 0;
+            if (has_row) {
+                lr_cache_progress_put(b->id, &sp);
+                b->chapter_index = sp.chapter_index;
+                b->progress_percent = sp.progress_percent;
+                snprintf(b->chapter_title, sizeof(b->chapter_title), "%s",
+                         sp.chapter_title);
+                if (sp.last_read > 0) {
+                    b->last_read = sp.last_read;
+                }
+                b->in_bookshelf = sp.in_bookshelf;
+                updated = 1;
+            } else if (have_local) {
+                /* Server says there is no progress row (404); clear stale
+                 * cached data, but keep whatever the shelf list reported. */
+                lr_cache_progress_put(b->id, &sp);
+            }
         }
-        p.pending = 0;
-        lr_cache_progress_put(b->id, &p);
-        b->chapter_index = p.chapter_index;
-        b->progress_percent = p.progress_percent;
-        snprintf(b->chapter_title, sizeof(b->chapter_title), "%s",
-                 p.chapter_title);
-        lr_log("app: pushed pending progress for %d (ch %d, %.1f%%)", b->id,
-               p.chapter_index, p.progress_percent);
+    }
+    if (updated) {
+        lr_cache_shelf_put(a->books, a->nbooks);
     }
 }
 
@@ -4467,6 +4656,9 @@ static int app_qp_sync(void *ctx, char *msg, size_t cap)
     }
     a->offline = 0;
     sync_pending_progress(a);
+    if (a->shelf_dirty != 1) {
+        a->shelf_dirty = 2;
+    }
     snprintf(msg, cap, "%s", "同步完成");
     return 0;
 }

@@ -332,6 +332,7 @@ static void pv_save_progress(pv_state *s, int force)
         return;
     }
     pv_progress_fill(s, &p);
+    p.last_read = now;
     lr_cache_progress_put(s->book_id, &p);
     *s->prog = p;
     s->saved_ms = now;

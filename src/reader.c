@@ -317,6 +317,7 @@ static void save_progress(rstate *st, int force)
     p.progress_percent = global_percent(st);
     p.scroll_top = 0;
     p.in_bookshelf = st->prog->in_bookshelf;
+    p.last_read = now;
     /* Written as pending before any network I/O: if the process dies mid
      * request (or the push is throttled/fails), the next online session still
      * knows this position has not reached the server. Cleared only on saved. */

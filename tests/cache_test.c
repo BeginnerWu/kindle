@@ -117,6 +117,7 @@ int main(void)
              "第二章");
     books[0].chapter_index = 1;
     books[0].progress_percent = 12.5;
+    books[0].last_read = 1797929950537LL;
     snprintf(books[0].cover, sizeof(books[0].cover), "%s",
              "/images/cover_11.jpg");
     books[0].mtime = 1700000000;
@@ -137,6 +138,9 @@ int main(void)
         expect(bout[0].progress_percent > 12.49 &&
                    bout[0].progress_percent < 12.51,
                "shelf progress");
+        expect(bout[0].last_read == 1797929950537LL,
+               "shelf last_read 64-bit round-trip");
+        expect(bout[1].last_read == 0, "old/missing shelf last_read is zero");
         expect(bout[0].mtime == 1700000000, "shelf mtime");
         expect(bout[0].total_lines == 999, "shelf total lines");
         expect(strcmp(bout[0].cover, "/images/cover_11.jpg") == 0,
@@ -154,6 +158,7 @@ int main(void)
     p.chapter_percent = 37.5;
     p.progress_percent = 23.44;
     p.scroll_top = 0;
+    p.last_read = 1797863704778LL;
     p.pending = 1;
     expect(lr_cache_progress_put(7, &p) == 0, "progress put");
     memset(&pout, 0, sizeof(pout));
@@ -165,6 +170,8 @@ int main(void)
     expect(pout.progress_percent > 23.43 && pout.progress_percent < 23.45,
            "progress percent");
     expect(pout.pending == 1, "progress pending flag");
+    expect(pout.last_read == 1797863704778LL,
+           "progress last_read 64-bit round-trip");
     expect(lr_cache_progress_get(8, &pout) == -1, "progress is per book");
 
     /* Bookmarks: a missing file and a corrupt file are misses; a list with

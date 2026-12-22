@@ -3020,9 +3020,12 @@ static void font_load_ttf(lr_pdf *p, pdf_font *f, pdf_obj *descriptor)
         unsigned char *copy = pdf_alloc(p, len);
 
         memcpy(copy, data, len);
-        if (stbtt_InitFont(&f->ttf, copy, stbtt_GetFontOffsetForIndex(copy, 0))) {
-            f->ttf_data = copy;
-            f->has_ttf = 1;
+        {
+            int off = stbtt_GetFontOffsetForIndexWithSize(copy, len, 0);
+            if (off >= 0 && stbtt_InitFontWithSize(&f->ttf, copy, off, len)) {
+                f->ttf_data = copy;
+                f->has_ttf = 1;
+            }
         }
     }
 }
@@ -3218,9 +3221,11 @@ static int ensure_fallback(lr_pdf *p)
     }
     p->fallback_data = (unsigned char *)data;
     p->fallback_len = len;
-    if (stbtt_InitFont(&p->fallback, p->fallback_data,
-                       stbtt_GetFontOffsetForIndex(p->fallback_data, 0))) {
-        p->fallback_ok = 1;
+    {
+        int off = stbtt_GetFontOffsetForIndexWithSize(p->fallback_data, len, 0);
+        if (off >= 0 && stbtt_InitFontWithSize(&p->fallback, p->fallback_data, off, len)) {
+            p->fallback_ok = 1;
+        }
     }
     return p->fallback_ok;
 }
