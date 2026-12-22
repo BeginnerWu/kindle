@@ -4373,9 +4373,15 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
         st.page = next;
         st.turns++;
         clear_notice(&st);
-        /* Page turns are always partial; full GC16 clears only happen on
-         * chapter changes, the first page and overlays/menus. */
-        repaint_view(&st, 0);
+        {
+            /* Like the stock Kindle reader with Page Refresh off: every page
+             * turn is a partial update, with a GC16 full clear periodically
+             * (full_refresh_every; stock uses about 5-6 pages). */
+            int every = st.cfg->full_refresh_every;
+            int full = every > 0 && (st.turns % every) == 0;
+
+            repaint_view(&st, full);
+        }
         save_progress(&st, 0);
     }
 

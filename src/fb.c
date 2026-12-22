@@ -57,7 +57,7 @@ struct mxcfb_update_marker_data {
 #define WAVEFORM_MODE_A2 4
 #define WAVEFORM_MODE_GL16 5
 #define WAVEFORM_MODE_GL16_FAST 6
-#define WAVEFORM_MODE_REAGL 8
+#define WAVEFORM_MODE_AUTO 257
 
 /* TEMP_USE_AUTO (PW2/PW3): the driver picks the waveform bin from the
  * panel's ambient temperature instead of assuming 0 °C. */
@@ -175,13 +175,13 @@ static int send_update(lr_fb *fb, int x, int y, int w, int h, uint32_t wave,
     ud.waveform_mode = wave;
     ud.update_mode = mode;
     ud.update_marker = ++fb->marker;
-    if (wave == WAVEFORM_MODE_REAGL) {
-        ud.hist_bw_waveform_mode = WAVEFORM_MODE_REAGL;
-        ud.hist_gray_waveform_mode = WAVEFORM_MODE_REAGL;
-    } else {
-        ud.hist_bw_waveform_mode = WAVEFORM_MODE_DU;
-        ud.hist_gray_waveform_mode = WAVEFORM_MODE_GC16_FAST;
-    }
+    /* Histogram hints used when the driver auto-selects a waveform; this is
+     * the same combination the stock Kindle reader uses for text/UI. A true
+     * GC16 clear asks the driver for GC16 gray handling. */
+    ud.hist_bw_waveform_mode = WAVEFORM_MODE_DU;
+    ud.hist_gray_waveform_mode = wave == WAVEFORM_MODE_GC16
+                                     ? WAVEFORM_MODE_GC16
+                                     : WAVEFORM_MODE_GC16_FAST;
     ud.temp = TEMP_USE_AUTO;
     ud.flags = 0;
 
@@ -232,15 +232,13 @@ int lr_fb_update(lr_fb *fb, int x, int y, int w, int h, int full)
         h = fb->h - y;
     }
 
-    /* DU only paints pure black/white pixels, so it skips the reader's
-     * near-black ink on tinted paper. On Carta panels (PW2/PW3) the stock
-     * ghost-compensating partial waveform is REAGL, which must be sent with
-     * UPDATE_MODE_FULL (it still does not flash): it replaces the whole
-     * region cleanly instead of layering the new page over the old one.
-     * If the panel rejects REAGL, fall back to GL16_FAST/GL16 partial, then
-     * GC16_FAST partial; a partial request never escalates to GC16 FULL, so
-     * page turns cannot turn into flashing full refreshes. Explicit full
-     * clears still use GC16 + UPDATE_MODE_FULL. */
+    /* Stock Kindle reading behaviour: normal page turns use a non-flashing
+     * partial update; the reader asks for a full GC16 clear every few pages.
+     * On the Lab126 driver the stock reader lets the kernel pick the partial
+     * waveform (WAVEFORM_MODE_AUTO + histogram hints), which balances speed
+     * and ghosting much better than hard-coding one waveform. If the driver
+     * refuses AUTO, fall back to explicit grayscale partial waveforms; a
+     * partial request never escalates to GC16 FULL. */
     if (full) {
         if (send_update(fb, x, y, w, h, WAVEFORM_MODE_GC16,
                         UPDATE_MODE_FULL) != 0 &&
@@ -249,8 +247,8 @@ int lr_fb_update(lr_fb *fb, int x, int y, int w, int h, int full)
             return -1;
         }
     } else {
-        if (send_update(fb, x, y, w, h, WAVEFORM_MODE_REAGL,
-                        UPDATE_MODE_FULL) != 0 &&
+        if (send_update(fb, x, y, w, h, WAVEFORM_MODE_AUTO,
+                        UPDATE_MODE_PARTIAL) != 0 &&
             send_update(fb, x, y, w, h, WAVEFORM_MODE_GL16_FAST,
                         UPDATE_MODE_PARTIAL) != 0 &&
             send_update(fb, x, y, w, h, WAVEFORM_MODE_GL16,
