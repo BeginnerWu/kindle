@@ -5,6 +5,18 @@
       "priority": 1,
       "action": "sh ./lightreader.sh",
       "status": "enabled"
+    },
+    {
+      "name": "启用开机直达",
+      "priority": 2,
+      "action": "sh ./enable-autostart.sh",
+      "status": "enabled"
+    },
+    {
+      "name": "关闭开机直达",
+      "priority": 3,
+      "action": "sh ./disable-autostart.sh",
+      "status": "enabled"
     }
   ]
 }

@@ -113,8 +113,21 @@ gui_stop() {
 }
 
 gui_stop
-"$DIR/bin/lightreader"
-rc=$?
+while :; do
+    "$DIR/bin/lightreader"
+    rc=$?
+    # 42 = "restart in place" (quick settings -> 重新启动轻阅读). Keep the
+    # Kindle UI stopped and relaunch immediately; no GUI bounce.
+    if [ "$rc" -eq 42 ]; then
+        continue
+    fi
+    break
+done
+# When started by the optional P4 upstart job, leaving the reader (for example
+# "返回 Kindle") must not immediately trigger the job again in the same boot.
+if [ "${LR_AUTOSTART:-0}" = "1" ]; then
+    : > /tmp/lightreader-autostart-done 2>/dev/null || true
+fi
 gui_start
 
 exit "$rc"

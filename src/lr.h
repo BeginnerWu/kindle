@@ -18,6 +18,8 @@
 
 #define LR_APP_NAME "lightreader"
 #define LR_APP_VERSION "0.11.5"
+/* Exit status understood by lightreader.sh: relaunch the binary in place. */
+#define LR_RESTART_CODE 42
 
 /* ---- allocation / paths ----------------------------------------------- */
 

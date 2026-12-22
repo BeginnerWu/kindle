@@ -505,7 +505,22 @@ KUAL →「打开书架 / 阅读器」进入一本书后测试：
 
 P1 之后，`bin/lightreader` 变成真正的阅读器，安装方式不变：**替换 `extensions/lightreader/`，保留 `/mnt/us/lightreader/`**（配置、缓存、进度都在数据目录里，不会被升级覆盖）。
 
-开机直达（P4）会额外改启动脚本，届时单独提供 `enable-autostart.sh` / `disable-autostart.sh`，并且先备份原文件。
+### 4.1 P4 可选开机直达
+
+KUAL 的轻阅读菜单里有「启用开机直达」「关闭开机直达」两项（对应扩展目录下的
+`enable-autostart.sh` / `disable-autostart.sh`，必须通过 KUAL 以 root 运行）：
+
+- **启用**：把 `/etc/upstart/lightreader.conf` 安装到系统分区（临时 `mount -o rw,remount /`，写完恢复只读；
+  若已有同名文件会先备份到 `/mnt/us/lightreader/autostart-backup/`）。下次开机在 `framework_ready`
+  后自动启动 `lightreader.sh`，停掉原厂 UI 并进入书架。
+- **返回 Kindle**：在阅读器快速设置里选择「返回 Kindle」会退出进程并恢复原厂 UI；本次开机由
+  `/tmp/lightreader-autostart-done` 阻止 upstart 立刻再次拉起，重新开机后仍会自动进入轻阅读。
+- **重新启动轻阅读**：在快速设置 → 设置里点「重新启动轻阅读」，进程会退出并立即原地重启（内部退出码 42，
+  由 `lightreader.sh` 循环拉起，期间原厂 UI 不会闪现），回到书架；不影响开机直达状态。
+- **关闭**：删除该 upstart 任务（若之前备份的是别人的同名文件则恢复它），并清掉本次开机标记；
+  KUAL、SSH、`/mnt/us/lightreader` 中的配置/缓存/进度均不受影响。
+- 该功能只新增/删除一个 upstart 任务文件，不修改引导分区；最坏情况可通过 KUAL 或 SSH 运行
+  `disable-autostart.sh` 恢复。
 
 ---
 

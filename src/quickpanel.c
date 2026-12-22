@@ -36,7 +36,7 @@
  * 48 px top strip: the gesture is recognised by where the finger went down. */
 #define QP_SWIPE_ZONE 140
 #define MAIN_PH 928
-#define SETTINGS_PH 1050
+#define SETTINGS_PH 1190
 
 /* Light e-ink palette: pale sheet, white cards and a clearly darker border
  * so every card and page edge reads on the 16-shade panel. */
@@ -870,19 +870,19 @@ static void paint_settings(lr_canvas *c)
     char sub[320];
     char slabel[48];
     char dsize[48];
-    static const char *const titles[6] = {
+    static const char *const titles[7] = {
         "服务器设置", "用户管理", "自动休眠", "离线缓存", "关于本机",
-        "返回 Kindle"
+        "重新启动轻阅读", "返回 Kindle"
     };
-    static const int icons[6] = {IC_SERVER, IC_USER, IC_SLEEP, IC_OFFLINE,
-                                 IC_INFO, IC_KINDLE};
+    static const int icons[7] = {IC_SERVER, IC_USER, IC_SLEEP, IC_OFFLINE,
+                                 IC_INFO, IC_SYNC, IC_KINDLE};
 
     settings_geom(&top, &rh);
     panel_base(c, ph);
     sub_header(c, "设置");
-    fill_rrect(c, m, top, cw, rh * 6, 20, C_CARD);
-    outline_rrect(c, m, top, cw, rh * 6, 20, 2, C_EDGE, C_CARD);
-    for (i = 0; i < 6; i++) {
+    fill_rrect(c, m, top, cw, rh * 7, 20, C_CARD);
+    outline_rrect(c, m, top, cw, rh * 7, 20, 2, C_EDGE, C_CARD);
+    for (i = 0; i < 7; i++) {
         int ry = top + i * rh;
 
         paint_icon(c, icons[i], m + 66, ry + rh / 2, C_TXT, C_CARD);
@@ -914,6 +914,8 @@ static void paint_settings(lr_canvas *c)
             }
         } else if (i == 4) {
             snprintf(sub, sizeof(sub), "%s", "设备信息与存储用量");
+        } else if (i == 5) {
+            snprintf(sub, sizeof(sub), "%s", "退出并重新启动轻阅读，回到书架");
         } else {
             snprintf(sub, sizeof(sub), "%s", "退出阅读器并恢复 Kindle 系统界面");
         }
@@ -922,11 +924,11 @@ static void paint_settings(lr_canvas *c)
         text_left_fit(c, g.fsmall, m + 128, ry + 80, cw - 200, sub,
                       C_MUTED);
         icon_chevron(c, m + cw - 42, ry + rh / 2, C_MUTED, 0);
-        if (i < 5) {
+        if (i < 6) {
             lr_canvas_hline(c, m + 128, ry + rh, cw - 164, 1, C_SEP);
         }
     }
-    footer_line(c, ph, "自动休眠点按切换 · 返回 Kindle 退出阅读器 · 返回键回快速设置");
+    footer_line(c, ph, "自动休眠点按切换 · 返回键回快速设置");
 }
 
 /* ---- server settings ----------------------------------------------------- */
@@ -1877,7 +1879,7 @@ static int settings_tap(int x, int y)
         refresh_wifi_state();
         return 1;
     }
-    if (y >= top && y < top + rh * 6 && x >= m && x < m + cw) {
+    if (y >= top && y < top + rh * 7 && x >= m && x < m + cw) {
         row = (y - top) / rh;
         if (row == 0) {
             g.state = QP_SERVER;
@@ -1909,6 +1911,13 @@ static int settings_tap(int x, int y)
             load_about();
             g.state = QP_ABOUT;
         } else if (row == 5) {
+            if (g.hooks.restart) {
+                g.hooks.restart(g.hooks.ctx);
+                qp_close();
+                return 0;
+            }
+            snprintf(g.notice, sizeof(g.notice), "%s", "重新启动不可用");
+        } else if (row == 6) {
             if (g.hooks.exit_kindle) {
                 g.hooks.exit_kindle(g.hooks.ctx);
                 qp_close();

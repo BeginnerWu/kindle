@@ -30,6 +30,8 @@ typedef struct {
     /* Leave the reader and hand the screen back to the Kindle system UI
      * (Settings -> 返回 Kindle). */
     void (*exit_kindle)(void *ctx);
+    /* Relaunch the reader process (Settings -> 重新启动轻阅读). */
+    void (*restart)(void *ctx);
 } lr_quick_hooks;
 
 void lr_quickpanel_init(lr_screen *scr, lr_config *cfg,

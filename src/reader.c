@@ -172,6 +172,7 @@ static void paint_notes(rstate *st);
 static void paint_note_editor(rstate *st);
 
 static volatile sig_atomic_t g_stop;
+static volatile sig_atomic_t g_restart;
 
 static void on_signal(int sig)
 {
@@ -4390,10 +4391,13 @@ out:
         save_progress(&st, 1);
     }
     /* Leave the panel clean: the Kindle UI repaints on top of whatever is
-     * there, and a white page makes that transition invisible. */
-    lr_canvas_set_ink(&scr->cv, 0);
-    lr_canvas_clear(&scr->cv, 255);
-    lr_screen_present(scr, 1);
+     * there, and a white page makes that transition invisible. Skip it when
+     * restarting in place so the next process can paint over the page. */
+    if (!g_restart) {
+        lr_canvas_set_ink(&scr->cv, 0);
+        lr_canvas_clear(&scr->cv, 255);
+        lr_screen_present(scr, 1);
+    }
 
     lr_api_bookmarks_free(st.bms);
     st.bms = NULL;
@@ -4417,6 +4421,13 @@ static void reader_exit_kindle(void *ctx)
     g_stop = 1;
 }
 
+static void reader_restart(void *ctx)
+{
+    (void)ctx;
+    g_restart = 1;
+    g_stop = 1;
+}
+
 int lr_reader_run(lr_config *cfg)
 {
     lr_screen scr;
@@ -4433,9 +4444,13 @@ int lr_reader_run(lr_config *cfg)
         memset(&qh, 0, sizeof(qh));
         qh.stopped = lr_reader_stopped;
         qh.exit_kindle = reader_exit_kindle;
+        qh.restart = reader_restart;
         lr_quickpanel_init(&scr, cfg, lr_data_path("config.ini"), &qh);
     }
     rc = reader_main(cfg, &scr, NULL, NULL);
+    if (g_restart) {
+        rc = LR_RESTART_CODE;
+    }
     lr_power_shutdown();
     lr_screen_close(&scr);
     return rc;

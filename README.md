@@ -125,12 +125,18 @@ docs/apk-analysis.md                APK / HarmonyOS 工程拆解、功能与 API
 docs/design.md                      备选方案（KOReader），仅作对照
 ```
 
-## 当前进度（P1.0–P1.2 已实现；P2 全部功能 v0.8.3 已实现；v0.9.0 休眠与唤醒；v0.10.0 PDF；v0.11.0 离线缓存合并管理）
+## 当前进度（P1.0–P1.2 已实现；P2 全部功能 v0.8.3 已实现；v0.9.0 休眠与唤醒；v0.10.0 PDF；v0.11.0 离线缓存合并管理；v0.12.0 P4 可选开机直达）
 
 > 离线缓存（P1.2）已实现但真机验收暂缓：此前无法在 Kindle 上开关 Wi-Fi；v0.8.2 快速设置已加入飞行模式与 Wi-Fi 开关，可按 docs/install.md 3.4 复测。
 
 P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_length=1088 / mxc_epdc_fb`，
 触摸 `event1 = cyttsp4_mt`，坐标范围与屏幕一致（不需要坐标变换）。
+
+- [x] **P4 可选开机直达**（v0.12.0，默认不启用）：KUAL 菜单提供「启用开机直达」「关闭开机直达」。
+      启用时把 `/etc/upstart/lightreader.conf` 写入系统分区（先备份任何已有同名文件到
+      `/mnt/us/lightreader/autostart-backup/`），下次开机在 `framework_ready` 后启动轻阅读并停掉原厂 UI；
+      从阅读器选择「返回 Kindle」后本次开机不再自动拉起，重启后恢复自动进入。关闭脚本移除该任务
+      或恢复原文件；不改引导分区，保留 KUAL 与 SSH。
 
 - [x] 交叉编译链路 + CI（`kindlepw2`，soft-float；`readelf` 校验 ABI）
 - [x] 探针程序与 `eips` 结果回显
@@ -368,6 +374,6 @@ P0 已在真机验证：`result: ok`，framebuffer `1072x1448 / 8bpp / line_leng
 | P1.2 | 章节/目录/书架/进度缓存、离线阅读 | 🟡 已实现，待真机复验（暂缓） |
 | P2 | 书库/搜索、封面图片、主题排版、书签、文件夹管理、书架管理、划线与笔记、屏内键盘、字体选择、快速设置、登录页/切换账号、休眠/唤醒 | ✅ v0.9.0 实现，待真机验收 |
 | P3 | PDF、下载管理、离线缓存全本与删除、阅读统计、笔记同步、可选开机直达 | 🟡 v0.11.0 已实现 PDF（内置引擎）与合并的离线缓存管理，待真机验收 |
-| P4 | 开机直达（可选，含恢复脚本） | 1 周 |
+| P4 | 开机直达（可选，含恢复脚本） | 🟡 v0.12.0 已实现，待真机验收 |
 
 详细设计见 [docs/native-design.md](docs/native-design.md)。

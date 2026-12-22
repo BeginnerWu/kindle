@@ -1260,15 +1260,21 @@ result: ok
 - [x] 第五轮真机反馈：飞行模式仅开关响应点按、Wi-Fi 已连接显示正确 SSID（v0.11.5，待真机验收）
 - [ ] 阅读统计（本地）
 - [~] 服务端笔记同步（在线 CRUD 已有；离线只读，待做离线 outbox）
-- [ ] 可选：开机直达、KPM 打包
+- [x] 可选：开机直达（v0.12.0，KUAL 启用/关闭脚本，upstart `framework_ready` 单次启动，自动备份/恢复）
+- [ ] KPM 打包
 
 **验收**：50 MB PDF 可打开、翻页 < 1.5 s；休眠唤醒正常。
 
 ### P4 · 可选“接管系统”（风险项）
 
-- upstart 自启、隐藏原厂首页、恢复脚本
-- OTA 屏蔽
-- 安装包/升级机制
+- [x] upstart 自启、隐藏原厂首页、恢复脚本（v0.12.0）
+  - `package/extensions/lightreader/enable-autostart.sh` 写入 `/etc/upstart/lightreader.conf`
+    （`start on framework_ready`，`task`，单次运行；启动 `lightreader.sh` 时设置 `LR_AUTOSTART=1`）；
+  - 已有同名文件先备份到 `/mnt/us/lightreader/autostart-backup/`，`disable-autostart.sh` 删除或恢复；
+  - `lightreader.sh` 退出前写 `/tmp/lightreader-autostart-done`，防止「返回 Kindle」后同一开机周期内再次拉起；
+  - 不改引导分区，保留 KUAL/SSH；写系统分区时临时 remount rw，结束恢复 ro。
+- [ ] OTA 屏蔽
+- [ ] 安装包/升级机制（KPM）
 
 **验收**：开机 10 秒内进入轻阅读；可一键恢复原系统。
 

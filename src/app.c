@@ -126,6 +126,7 @@ static int app_qp_offline(void *ctx);
 static int open_pdf_book(app *a, lr_book *book, lr_toc *toc, lr_progress *prog);
 
 static volatile sig_atomic_t g_quit;
+static volatile sig_atomic_t g_restart;
 
 static void on_signal(int sig)
 {
@@ -4240,6 +4241,17 @@ static void app_qp_exit_kindle(void *ctx)
     lr_reader_request_stop();
 }
 
+/* Settings -> 重新启动轻阅读: leave cleanly with LR_RESTART_CODE so the
+ * launcher restarts the binary immediately while keeping the GUI stopped. */
+static void app_qp_restart(void *ctx)
+{
+    (void)ctx;
+    lr_log("app: restart requested");
+    g_restart = 1;
+    g_quit = 1;
+    lr_reader_request_stop();
+}
+
 static int open_book_screen(app *a, lr_book *book)
 {
     lr_progress prog;
@@ -4784,6 +4796,7 @@ int lr_app_run(lr_config *cfg)
         qh.stopped = app_stopped;
         qh.open_offline = app_qp_offline;
         qh.exit_kindle = app_qp_exit_kindle;
+        qh.restart = app_qp_restart;
         lr_quickpanel_init(&a.scr, cfg, lr_data_path("config.ini"), &qh);
     }
 
@@ -4884,7 +4897,7 @@ int lr_app_run(lr_config *cfg)
     }
 
 done:
-    if (a.scr.canvas) {
+    if (a.scr.canvas && !g_restart) {
         lr_canvas_clear(&a.scr.cv, 255);
         lr_screen_present(&a.scr, 1);
     }
@@ -4916,5 +4929,8 @@ done:
     }
     lr_power_shutdown();
     lr_screen_close(&a.scr);
+    if (g_restart) {
+        return LR_RESTART_CODE;
+    }
     return rc;
 }
