@@ -5,6 +5,12 @@
       "priority": 1,
       "action": "sh ./lightreader.sh",
       "status": "enabled"
+    },
+    {
+      "name": "诊断导出（临时）",
+      "priority": 2,
+      "action": "sh ./diag.sh",
+      "status": "enabled"
     }
   ]
 }

@@ -87,6 +87,7 @@ add_executable(lightreader
     src/quickpanel.c
     src/login.c
     src/app.c
+    src/diag.c
 )
 
 target_include_directories(lightreader PRIVATE src)
