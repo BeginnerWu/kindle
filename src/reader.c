@@ -146,6 +146,8 @@ typedef struct {
     /* Typography settings use a compact fixed-size face instead of the
      * reading size, so the panel stays usable at 72 px body text. */
     lr_font *ui_font;
+    /* Top chapter/progress header matches the shelf subtitle size. */
+    lr_font *header_font;
     int fonts_loaded;
     lr_font_entry fonts[READER_MAX_FONTS];
     int nfonts;
@@ -204,6 +206,24 @@ static long long now_ms(void)
 
     gettimeofday(&tv, NULL);
     return (long long)tv.tv_sec * 1000LL + tv.tv_usec / 1000;
+}
+
+static lr_font *header_font_of(rstate *st)
+{
+    return st->header_font ? st->header_font : st->scr->font;
+}
+
+static void refresh_header_font(rstate *st)
+{
+    int px = lr_shelf_small_px_for(lr_shelf_px_for(st->cfg->font_size));
+    lr_font *nf = lr_font_open(st->scr->font_path, px);
+
+    if (nf) {
+        lr_font_close(st->header_font);
+        st->header_font = nf;
+    } else {
+        lr_log("reader: header font at %d px failed; using reading font", px);
+    }
 }
 
 static void compute_metrics(rstate *st)
@@ -1028,7 +1048,6 @@ static void paint_page(rstate *st)
 {
     const lr_theme *th = lr_theme_get(st->cfg->theme);
     lr_canvas *c = &st->scr->cv;
-    lr_font *f = st->scr->font;
     int mh = st->cfg->margin_h;
     int right = st->scr->fb.w - mh;
     int justify = strcmp(st->cfg->align, "left") != 0;
@@ -1057,6 +1076,7 @@ static void paint_page(rstate *st)
         int info_w;
         int title_w;
         char htitle[sizeof(st->title) + 16];
+        lr_font *hf = header_font_of(st);
 
         if (st->book) {
             snprintf(full, sizeof(full), "%d/%d · 全书 %d%% · 本章 %d%%",
@@ -1073,13 +1093,13 @@ static void paint_page(rstate *st)
         }
         max_info = st->width * 66 / 100;
         info = plain;
-        if (lr_measure(f, full, 0, strlen(full)) <= max_info) {
+        if (lr_measure(hf, full, 0, strlen(full)) <= max_info) {
             info = full;
-        } else if (lr_measure(f, compact, 0, strlen(compact)) <= max_info) {
+        } else if (lr_measure(hf, compact, 0, strlen(compact)) <= max_info) {
             info = compact;
         }
-        info_w = lr_measure(f, info, 0, strlen(info));
-        lr_draw_text_right(c, f, right, st->header_base, info);
+        info_w = lr_measure(hf, info, 0, strlen(info));
+        lr_draw_text_right(c, hf, right, st->header_base, info);
 
         if (st->book && st->book->offline) {
             snprintf(htitle, sizeof(htitle), "%s（离线）", st->title);
@@ -1088,7 +1108,7 @@ static void paint_page(rstate *st)
         }
         title_w = st->width - info_w - 20;
         if (title_w > 0) {
-            lr_draw_fit(c, f, mh, st->header_base, title_w, htitle);
+            lr_draw_fit(c, hf, mh, st->header_base, title_w, htitle);
         }
     }
     lr_canvas_hline(c, mh, st->sep_top, st->width, 1, th->muted);
@@ -2016,6 +2036,7 @@ static int change_style(rstate *st, int key, int delta)
             st->line_h = 1;
         }
         st->scr->line_h = st->line_h;
+        refresh_header_font(st);
         compute_metrics(st);
         if (lr_layout_run(&nl, st->text, st->text_len, reader_advance,
                           st->scr->font, st->width, st->line_h, st->body_h,
@@ -2037,6 +2058,7 @@ static int change_style(rstate *st, int key, int delta)
             st->line_h = old_line_h;
             st->scr->line_h = old_line_h;
             st->indent = old_indent;
+            refresh_header_font(st);
             compute_metrics(st);
             return 0;
         }
@@ -4120,6 +4142,9 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
                st.lay.npages, st.lines_per_page);
     }
 
+    refresh_header_font(&st);
+    compute_metrics(&st);
+
     if (!scr->touch_open) {
         /* Still show the first page, but the user cannot turn it. */
         lr_log("reader: touch unavailable; showing one page");
@@ -4350,6 +4375,8 @@ out:
     free_images(&st);
     lr_font_close(st.ui_font);
     st.ui_font = NULL;
+    lr_font_close(st.header_font);
+    st.header_font = NULL;
     lr_layout_free(&st.lay);
     free(st.text);
     return rc;

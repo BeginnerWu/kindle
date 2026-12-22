@@ -3345,6 +3345,23 @@ static unsigned char gray_to_screen(const rctx *r, float g)
     return (unsigned char)clampf(v + 0.5f, 0.0f, 255.0f);
 }
 
+/* PDF text is drawn a little stronger than the theme body ink: pure black
+ * text becomes true black on paper themes (or near-white on the dark theme),
+ * and mid-tones/anti-aliased edges are pulled toward ink so embedded serif
+ * and small print does not look washed out. Backgrounds and images keep the
+ * ordinary gray_to_screen mapping. */
+static unsigned char gray_to_text(const rctx *r, float g)
+{
+    float strong;
+    float v;
+
+    g = clampf(g, 0.0f, 1.0f);
+    strong = r->ink > r->paper ? 255.0f : 0.0f;
+    g = g * g;
+    v = strong + ((float)r->paper - strong) * g;
+    return (unsigned char)clampf(v + 0.5f, 0.0f, 255.0f);
+}
+
 static void blend_px(rctx *r, int x, int y, unsigned char col, float cov)
 {
     unsigned char *p;
@@ -4643,7 +4660,7 @@ static void blit_glyph(rctx *r, gstate *gs, const stbtt_fontinfo *fi, int gid,
     }
     bm = lr_xmalloc((size_t)w * (size_t)h);
     stbtt_MakeGlyphBitmapSubpixel(fi, bm, w, h, w, sx, sy, 0.0f, 0.0f, gid);
-    col = gray_to_screen(r, gs->fill_g);
+    col = gray_to_text(r, gs->fill_g);
     {
         int ox = (int)floorf(devx) + x0;
         int oy = (int)floorf(devy) + y0;

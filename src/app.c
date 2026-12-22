@@ -174,19 +174,11 @@ static void list_geometry(app *a, int row_h, int *body_top, int *rows,
     }
 }
 
-/* The shelf uses a slightly smaller face than the reading page so long book
- * titles wrap onto a second line instead of being cut with an ellipsis. */
+/* Shelf sizes live in ui.c so the reader header can match the shelf
+ * subtitle exactly. */
 static int shelf_px_for(int font_px)
 {
-    int px = font_px * 3 / 4;
-
-    if (px < 20) {
-        px = 20;
-    }
-    if (px > 48) {
-        px = 48;
-    }
-    return px;
+    return lr_shelf_px_for(font_px);
 }
 
 static int small_px_for(int font_px)
@@ -204,15 +196,7 @@ static int small_px_for(int font_px)
 
 static int shelf_small_px_for(int shelf_px)
 {
-    int px = shelf_px * 2 / 3;
-
-    if (px < 18) {
-        px = 18;
-    }
-    if (px > 36) {
-        px = 36;
-    }
-    return px;
+    return lr_shelf_small_px_for(shelf_px);
 }
 
 static lr_font *shelf_font_of(const app *a)
@@ -1104,7 +1088,7 @@ static void paint_shelf_grid(app *a, int page)
         shelf_draw_title(c, sf, cx, cx + cell_w / 2, 1, ty, sh, cell_w, t,
                          2);
         base = ty + nlines * sh + (slh - ssasc - ssdesc) / 2 + ssasc;
-        lr_canvas_set_ink(c, th->muted);
+        lr_canvas_set_ink(c, lr_theme_subink(th));
         if (b->author[0]) {
             snprintf(buf, sizeof(buf), "%.0f%% · %s", b->progress_percent,
                      b->author);
@@ -1204,7 +1188,7 @@ static void paint_shelf(app *a, int page, int rows)
         shelf_draw_title(c, sf, tx, tx + maxw / 2, 0, ty, sh, maxw, t, 2);
 
         base = ty + nlines * sh + (slh - ssasc - ssdesc) / 2 + ssasc;
-        lr_canvas_set_ink(c, th->muted);
+        lr_canvas_set_ink(c, lr_theme_subink(th));
         lr_draw_fit(c, ssf, tx, base, maxw, b->author[0] ? b->author : " ");
         base += slh;
 
@@ -1587,7 +1571,7 @@ static void paint_manage(app *a, int page, int rows, int ftop)
                  shelf_folder_name(a, b->bookshelf_folder_id, fname,
                                    sizeof(fname)),
                  b->progress_percent);
-        lr_canvas_set_ink(c, th->muted);
+        lr_canvas_set_ink(c, lr_theme_subink(th));
         lr_draw_fit(c, f, tx, base2, right - tx, fname);
         lr_canvas_set_ink(c, th->ink);
         if (idx + 1 < a->nbooks && i + 1 < rows) {
@@ -2050,7 +2034,7 @@ static int shelf_folders_screen(app *a)
             lr_draw_fit(c, f, mh, base1, opt.x - 16 - mh,
                         a->folders[idx].name[0] ? a->folders[idx].name
                                                 : "(未命名)");
-            lr_canvas_set_ink(c, th->muted);
+            lr_canvas_set_ink(c, lr_theme_subink(th));
             if (a->folders[idx].count > 0) {
                 snprintf(buf, sizeof(buf), "文件夹 · %d 本",
                          a->folders[idx].count);
@@ -2660,14 +2644,14 @@ static void paint_library(app *a, int page, int rows, int top, int ftop,
             lib_folder_info(a, k, &name, &second);
             lr_draw_fit(c, f, mh, base1, opt.x - 16 - mh,
                         name[0] ? name : "(未命名)");
-            lr_canvas_set_ink(c, th->muted);
+            lr_canvas_set_ink(c, lr_theme_subink(th));
             lr_draw_fit(c, f, mh, base2, opt.x - 16 - mh, second);
         } else {
             lr_book *b = &a->lib_books[k - nf];
 
             lr_draw_fit(c, f, mh, base1, opt.x - 16 - mh,
                         b->title[0] ? b->title : "(no title)");
-            lr_canvas_set_ink(c, th->muted);
+            lr_canvas_set_ink(c, lr_theme_subink(th));
             if (b->chapter_title[0]) {
                 snprintf(meta, sizeof(meta), "%.0f%% · %s",
                          b->progress_percent, b->chapter_title);
@@ -3998,7 +3982,7 @@ static void off_paint_manager(app *a, const lr_offline_item *items, int n,
         }
         dl_fmt_size((long)lr_offline_total_bytes(), s1, sizeof(s1));
         snprintf(line, sizeof(line), "已缓存 %d 本 · 共占 %s", done, s1);
-        lr_canvas_set_ink(c, th->muted);
+        lr_canvas_set_ink(c, lr_theme_subink(th));
         lr_draw_fit_right(c, sf, w - 32, header_small_base, 520, line);
     }
     lr_canvas_hline(c, 0, 104, w, 2, th->muted);
@@ -4007,7 +3991,7 @@ static void off_paint_manager(app *a, const lr_offline_item *items, int n,
         lr_canvas_set_ink(c, th->ink);
         lr_draw_fit_center(c, f, w / 2, h / 2 - 30, w - 160,
                            "暂无可缓存的书籍");
-        lr_canvas_set_ink(c, th->muted);
+        lr_canvas_set_ink(c, lr_theme_subink(th));
         lr_draw_fit_center(c, f, w / 2, h / 2 + 40, w - 160,
                            "联网刷新书架后，点条目缓存全本");
     }
@@ -4029,7 +4013,7 @@ static void off_paint_manager(app *a, const lr_offline_item *items, int n,
         lr_canvas_set_ink(c, th->ink);
         lr_draw_fit(c, f, 56, ry + 58, w - 56 - 250 - 40, it->title);
         off_status_line(it, line, sizeof(line));
-        lr_canvas_set_ink(c, th->muted);
+        lr_canvas_set_ink(c, lr_theme_subink(th));
         lr_draw_fit(c, sf, 56, ry + 104, w - 56 - 250 - 40, line);
         bx = w - 32 - 200;
         by = ry + 37;
@@ -4048,7 +4032,7 @@ static void off_paint_manager(app *a, const lr_offline_item *items, int n,
         lr_canvas_set_ink(c, th->ink);
         lr_draw_fit_center(c, sf, w / 2, h - 44, w - 80, notice);
     } else {
-        lr_canvas_set_ink(c, th->muted);
+        lr_canvas_set_ink(c, lr_theme_subink(th));
         lr_draw_fit_center(c, sf, w / 2, h - 44, w - 80,
                            "点条目缓存/继续 · 点两次删除 · 左右滑翻页 · 长按返回");
     }

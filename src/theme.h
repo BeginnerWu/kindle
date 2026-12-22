@@ -33,4 +33,9 @@ const lr_theme *lr_theme_at(int index);
 /* Blend paper -> ink by pct (0..100), for secondary text. */
 unsigned char lr_theme_shade(const lr_theme *t, int ink_pct);
 
+/* Darker secondary text used for list subtitles (author, progress, folder).
+ * Kept separate from muted rules/borders so text gets more contrast without
+ * turning every divider black. */
+unsigned char lr_theme_subink(const lr_theme *t);
+
 #endif /* LR_THEME_H */

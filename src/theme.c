@@ -104,6 +104,13 @@ const lr_theme *lr_theme_prev(const char *id)
     return lr_theme_at((theme_index(id) + n - 1) % n);
 }
 
+unsigned char lr_theme_subink(const lr_theme *t)
+{
+    /* 70% toward ink on paper themes; on the dark theme the same blend makes
+     * the subtitle brighter against the dark paper. */
+    return lr_theme_shade(t, 70);
+}
+
 unsigned char lr_theme_shade(const lr_theme *t, int ink_pct)
 {
     int v;

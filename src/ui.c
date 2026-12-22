@@ -4,6 +4,32 @@
 #include <emmintrin.h>
 #endif
 
+int lr_shelf_px_for(int font_px)
+{
+    int px = font_px * 3 / 4;
+
+    if (px < 20) {
+        px = 20;
+    }
+    if (px > 48) {
+        px = 48;
+    }
+    return px;
+}
+
+int lr_shelf_small_px_for(int shelf_px)
+{
+    int px = shelf_px * 2 / 3;
+
+    if (px < 18) {
+        px = 18;
+    }
+    if (px > 36) {
+        px = 36;
+    }
+    return px;
+}
+
 void lr_canvas_init(lr_canvas *c, unsigned char *px, int w, int h)
 {
     c->px = px;

@@ -99,7 +99,7 @@ static void pv_draw_header(pv_state *s)
     pv_mode_label(s, mode, sizeof(mode));
     snprintf(right, sizeof(right), "%d / %d · %s", s->page + 1, s->npages,
              mode);
-    lr_canvas_set_ink(c, s->th->muted);
+    lr_canvas_set_ink(c, lr_theme_subink(s->th));
     lr_draw_fit_right(c, hf, w - 24, 46, 260, right);
 }
 

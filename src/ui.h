@@ -20,6 +20,11 @@ typedef struct {
     unsigned char paper; /* nominal background, for callers that clear */
 } lr_canvas;
 
+/* Shared shelf typography sizes: the list title face and its smaller
+ * author/progress subtitle face (also used by the reader header). */
+int lr_shelf_px_for(int font_px);
+int lr_shelf_small_px_for(int shelf_px);
+
 void lr_canvas_init(lr_canvas *c, unsigned char *px, int w, int h);
 void lr_canvas_clear(lr_canvas *c, unsigned char v);
 void lr_canvas_set_ink(lr_canvas *c, unsigned char ink);
