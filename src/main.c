@@ -11,7 +11,6 @@
 
 #include "app.h"
 #include "config.h"
-#include "diag.h"
 #include "lr.h"
 #include "reader.h"
 
@@ -32,10 +31,6 @@ int main(int argc, char **argv)
 
     init_env();
     lr_config_load(&cfg, lr_data_path("config.ini"));
-
-    if (argc >= 2 && strcmp(argv[1], "--diag") == 0) {
-        return lr_diag_run(&cfg, argc >= 3 ? argv[2] : lr_data_path("diag.txt"));
-    }
 
     /* With a configured server this is the shelf; without one the local text
      * file still works. */
