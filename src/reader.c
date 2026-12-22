@@ -92,10 +92,12 @@ typedef struct {
     int ascent;
     int descent;
     int header_base;
+    int sep_top;      /* reading page header separator */
+    int menu_top;     /* sub-view list top (keeps full-size header buttons) */
+    int menu_sep_top;
     int body_top;
     int body_h;
     int body_bottom;
-    int sep_top;
     int lines_per_page;
 
     int page;
@@ -230,17 +232,43 @@ static void compute_metrics(rstate *st)
 {
     int gap = st->line_h / 3;
     int h = st->scr->fb.h;
+    lr_font *hf = header_font_of(st);
+    int ha = lr_font_ascent(hf);
+    int hd = lr_font_descent(hf);
+    int hpad = gap / 4;
+    int bottom_margin;
 
     st->ascent = lr_font_ascent(st->scr->font);
     st->descent = lr_font_descent(st->scr->font);
     st->width = st->scr->fb.w - 2 * st->cfg->margin_h;
 
-    st->header_base = st->cfg->margin_v + st->ascent;
-    st->body_top = st->cfg->margin_v + st->line_h + gap;
-    st->body_bottom = h - st->cfg->margin_v;
-    st->sep_top = st->body_top - gap / 2;
+    /* The reading header only needs the compact header face's height plus a
+     * small padding, not a full body line. Sub-views (bookmarks/notes) keep
+     * their full-size header area and list top. */
+    if (hpad < 4) {
+        hpad = 4;
+    }
+    if (hpad > 14) {
+        hpad = 14;
+    }
+    st->menu_top = st->cfg->margin_v + st->line_h + gap;
+    st->menu_sep_top = st->menu_top - gap / 2;
 
-    /* No footer: the body runs all the way down to the bottom margin. */
+    st->header_base = st->cfg->margin_v + ha;
+    st->sep_top = st->header_base + hd + hpad;
+    st->body_top = st->sep_top + gap / 2;
+
+    /* Reclaim some of the bottom margin as well; the body still ends well
+     * above the screen edge. */
+    bottom_margin = st->cfg->margin_v / 2;
+    if (bottom_margin < 8) {
+        bottom_margin = 8;
+    }
+    if (bottom_margin > st->cfg->margin_v) {
+        bottom_margin = st->cfg->margin_v;
+    }
+    st->body_bottom = h - bottom_margin;
+
     st->body_h = st->body_bottom - st->body_top;
     if (st->body_h < st->line_h) {
         st->body_h = st->line_h;
@@ -1062,12 +1090,11 @@ static void paint_page(rstate *st)
     lr_canvas_set_ink(c, th->ink);
     lr_canvas_clear(c, th->paper);
 
-    /* Header: chapter title on the left; page counter and reading progress on
-     * the right. When the type is too large for both percentages, drop the
-     * chapter one first and then the labels, keeping the title readable. */
+    /* Header: title on the left; page counter and overall percentage on the
+     * right (chapter percentage is omitted because the page counter already
+     * shows progress within the chapter). */
     {
         int pct = (int)(global_percent(st) + 0.5);
-        int cpct = (int)(chapter_percent_value(st) + 0.5);
         char full[128];
         char compact[96];
         char plain[64];
@@ -1079,10 +1106,9 @@ static void paint_page(rstate *st)
         lr_font *hf = header_font_of(st);
 
         if (st->book) {
-            snprintf(full, sizeof(full), "%d/%d · 全书 %d%% · 本章 %d%%",
-                     st->page + 1, st->lay.npages, pct, cpct);
-            snprintf(compact, sizeof(compact), "%d/%d · 全书 %d%%",
+            snprintf(full, sizeof(full), "%d/%d · 全书 %d%%",
                      st->page + 1, st->lay.npages, pct);
+            snprintf(compact, sizeof(compact), "%s", full);
             snprintf(plain, sizeof(plain), "%d/%d · %d%%",
                      st->page + 1, st->lay.npages, pct);
         } else {
@@ -1575,7 +1601,7 @@ static int bm_row_h(rstate *st)
 
 static int bm_top(rstate *st)
 {
-    return st->body_top;
+    return st->menu_top;
 }
 
 static int bm_rows(rstate *st)
@@ -1672,7 +1698,7 @@ static void paint_bookmarks(rstate *st)
     draw_box_button(st, &manage, st->bm_manage ? "完成" : "管理", th->panel,
                     th->muted);
     draw_box_button(st, &back, "返回", th->panel, th->muted);
-    lr_canvas_hline(c, mh, st->sep_top, width, 1, th->muted);
+    lr_canvas_hline(c, mh, st->menu_sep_top, width, 1, th->muted);
 
     if (st->nbms <= 0) {
         int cy = (top + st->body_bottom) / 2;
@@ -3405,7 +3431,7 @@ static void paint_notes(rstate *st)
     draw_box_button(st, &manage, st->note_manage ? "完成" : "管理", th->panel,
                     th->muted);
     draw_box_button(st, &back, "返回", th->panel, th->muted);
-    lr_canvas_hline(c, mh, st->sep_top, width, 1, th->muted);
+    lr_canvas_hline(c, mh, st->menu_sep_top, width, 1, th->muted);
 
     if (st->nnotes <= 0) {
         int cy = (top + st->body_bottom) / 2;
@@ -3698,7 +3724,7 @@ static void paint_note_editor(rstate *st)
                  note_style_label(nt->style));
         lr_draw_text_right(c, f, right, base, stylebuf);
     }
-    lr_canvas_hline(c, mh, st->sep_top, width, 1, th->muted);
+    lr_canvas_hline(c, mh, st->menu_sep_top, width, 1, th->muted);
 
     note_edit_btn_rects(st, btns);
     btntop = btns[0].y;

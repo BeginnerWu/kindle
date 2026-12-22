@@ -106,6 +106,14 @@ void lr_screen_present(lr_screen *s, int full)
     lr_fb_update(&s->fb, 0, 0, s->fb.w, s->fb.h, full);
 }
 
+void lr_screen_present_rect(lr_screen *s, int x, int y, int w, int h, int full)
+{
+    if (s->cv.px != s->fb.mem) {
+        lr_fb_blit(&s->fb, s->cv.px, 0, 0, s->cv.w, s->cv.h);
+    }
+    lr_fb_update(&s->fb, x, y, w, h, full);
+}
+
 void lr_screen_message(lr_screen *s, const char *l1, const char *l2)
 {
     int maxw = s->fb.w - 160;

@@ -38,6 +38,8 @@ void lr_screen_close(lr_screen *s);
 int lr_screen_set_font(lr_screen *s, int px);
 
 void lr_screen_present(lr_screen *s, int full);
+/* Update only a dirty region (used by download progress bars). */
+void lr_screen_present_rect(lr_screen *s, int x, int y, int w, int h, int full);
 
 /* Two centred lines, clipped to the screen: used for loading, errors and the
  * first-run hint. */

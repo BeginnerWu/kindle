@@ -3345,21 +3345,19 @@ static unsigned char gray_to_screen(const rctx *r, float g)
     return (unsigned char)clampf(v + 0.5f, 0.0f, 255.0f);
 }
 
-/* PDF text is drawn a little stronger than the theme body ink: pure black
- * text becomes true black on paper themes (or near-white on the dark theme),
- * and mid-tones/anti-aliased edges are pulled toward ink so embedded serif
- * and small print does not look washed out. Backgrounds and images keep the
- * ordinary gray_to_screen mapping. */
+/* PDF text is drawn in pure ink: true black on paper/sepia themes and pure
+ * white on the dark theme. Very light text (white-on-dark artwork) keeps the
+ * paper tone so inverted labels stay visible. Backgrounds and images keep
+ * the ordinary gray_to_screen mapping. */
 static unsigned char gray_to_text(const rctx *r, float g)
 {
-    float strong;
-    float v;
-
-    g = clampf(g, 0.0f, 1.0f);
-    strong = r->ink > r->paper ? 255.0f : 0.0f;
-    g = g * g;
-    v = strong + ((float)r->paper - strong) * g;
-    return (unsigned char)clampf(v + 0.5f, 0.0f, 255.0f);
+    if (r->ink > r->paper) {
+        return 255;
+    }
+    if (g > 0.85f) {
+        return r->paper;
+    }
+    return 0;
 }
 
 static void blend_px(rctx *r, int x, int y, unsigned char col, float cov)
@@ -4675,9 +4673,13 @@ static void blit_glyph(rctx *r, gstate *gs, const stbtt_fontinfo *fi, int gid,
                 unsigned char cov = bm[(size_t)py * (size_t)w + (size_t)px];
 
                 if (cov) {
+                    float cf = (float)cov / 255.0f;
+
+                    /* Slightly fatten anti-aliased edges so thin embedded
+                     * strokes stay black instead of washing out to grey. */
+                    cf = sqrtf(cf);
                     x1 = ox + px;
-                    blend_px(r, x1, yy, col,
-                             (float)cov / 255.0f * gs->fill_a);
+                    blend_px(r, x1, yy, col, cf * gs->fill_a);
                 }
             }
         }

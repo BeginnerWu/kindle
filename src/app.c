@@ -3485,9 +3485,16 @@ static void dl_paint_progress(app *a, const lr_dl_item *it, int full)
     }
     lr_canvas_set_ink(c, th->muted);
     lr_draw_fit_center(c, f, w / 2, by + bh + 56, w - 120, line);
-    lr_draw_fit_center(c, f, w / 2, h - 72, w - 120,
-                       "按电源键可休眠 · 中断后保留断点可续传");
-    lr_screen_present(scr, full);
+    if (full) {
+        lr_screen_present(scr, 1);
+    } else {
+        int asc = lr_font_ascent(f);
+        int desc = lr_font_descent(f);
+        int ry = by - 24 - asc - 6;
+        int rh = by + bh + 56 + desc + 6 - ry;
+
+        lr_screen_present_rect(scr, bx - 32, ry, bw + 64, rh, 0);
+    }
 }
 
 typedef struct {
@@ -3521,10 +3528,10 @@ static int dl_progress_cb(void *vctx, const lr_dl_item *item)
             step = 20;
         }
     }
-    /* E-ink progress advances in 5% steps with a full refresh: repainting
-     * partial regions on every byte or second leaves ghost trails. */
+    /* Advance in 5% steps but only partially refresh the progress region:
+     * a full GC16 flash on every step makes the download page flicker. */
     if (step != u->last_step || known != u->last_known) {
-        dl_paint_progress(u->a, &u->item, 1);
+        dl_paint_progress(u->a, &u->item, 0);
         u->last_step = step;
         u->last_known = known;
     }
@@ -3572,7 +3579,7 @@ static int app_download_one_ui(app *a, int book_id)
         if (tries == 0 && (strstr(err, "HTTP 401") || strstr(err, "过期")) &&
             connect_server(a, 3) == 0) {
             tries++;
-            dl_paint_progress(a, &u.item, 1);
+            dl_paint_progress(a, &u.item, 0);
             continue;
         }
         lr_log("app: pdf download failed book=%d: %s", book_id, err);
@@ -3658,9 +3665,16 @@ static void off_paint_progress(app *a, const lr_offline_progress *p, int full)
     if (p->stage[0]) {
         lr_draw_fit_center(c, f, w / 2, by + bh + 126, w - 120, p->stage);
     }
-    lr_draw_fit_center(c, f, w / 2, h - 72, w - 120,
-                       "按电源键可休眠 · 中断后保留已缓存部分可继续");
-    lr_screen_present(scr, full);
+    if (full) {
+        lr_screen_present(scr, 1);
+    } else {
+        int asc = lr_font_ascent(f);
+        int desc = lr_font_descent(f);
+        int ry = by - 24 - asc - 6;
+        int rh = by + bh + 126 + desc + 6 - ry;
+
+        lr_screen_present_rect(scr, bx - 32, ry, bw + 64, rh, 0);
+    }
 }
 
 static int off_progress_cb(void *vctx, const lr_offline_progress *p)
@@ -3684,10 +3698,10 @@ static int off_progress_cb(void *vctx, const lr_offline_progress *p)
         known = 1;
         step = pct / 5;
     }
-    /* Same 5% full-refresh cadence as the PDF download page. */
+    /* Same 5% partial-refresh cadence as the PDF download page. */
     if (!u->started || step != u->last_step || known != u->last_known ||
         p->images_failed != u->last_failed) {
-        off_paint_progress(u->a, p, 1);
+        off_paint_progress(u->a, p, 0);
         u->started = 1;
         u->last_step = step;
         u->last_known = known;
@@ -3797,7 +3811,7 @@ static int app_cache_book_run(app *a, int book_id, const char *title,
         }
         if (tries == 0 && strstr(err, "过期") && connect_server(a, 3) == 0) {
             tries++;
-            off_paint_progress(a, &u.pr, 1);
+            off_paint_progress(a, &u.pr, 0);
             continue;
         }
         lr_log("app: offline cache book %d failed: %s", book_id, err);
