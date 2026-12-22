@@ -4373,12 +4373,9 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
         st.page = next;
         st.turns++;
         clear_notice(&st);
-        {
-            int every = st.cfg->full_refresh_every;
-            int full = every > 0 && (st.turns % every) == 0;
-
-            repaint_view(&st, full);
-        }
+        /* Page turns are always partial; full GC16 clears only happen on
+         * chapter changes, the first page and overlays/menus. */
+        repaint_view(&st, 0);
         save_progress(&st, 0);
     }
 

@@ -56,6 +56,7 @@ struct mxcfb_update_marker_data {
 #define WAVEFORM_MODE_GC16_FAST 3
 #define WAVEFORM_MODE_A2 4
 #define WAVEFORM_MODE_GL16 5
+#define WAVEFORM_MODE_GL16_FAST 6
 
 /* TEMP_USE_AUTO (PW2/PW3): the driver picks the waveform bin from the
  * panel's ambient temperature instead of assuming 0 °C. */
@@ -225,14 +226,13 @@ int lr_fb_update(lr_fb *fb, int x, int y, int w, int h, int full)
         h = fb->h - y;
     }
 
-    /* DU only paints pixels whose new value is pure black or white; anything
-     * else is left as-is on the panel. The themes use near-black ink on
-     * tinted paper (e.g. 31 on 249), so DU page turns did not change a single
-     * pixel even though the reader had already advanced the page and saved
-     * progress. Page turns now use the grayscale fast waveform with a partial
-     * update (changed pixels only, no full-screen flash); the periodic clear
-     * still uses GC16 with UPDATE_MODE_FULL. The caller has already blitted
-     * the whole canvas, and lab126_gui is stopped while we own the screen. */
+    /* DU only paints pure black/white pixels, so it skips the reader's
+     * near-black ink on tinted paper. For partial updates prefer the GL16
+     * family: it is the grayscale "from white" waveform that updates text
+     * without a black/white flash. GC16_FAST/GC16 partial are fallbacks, but
+     * a partial request must never escalate to UPDATE_MODE_FULL: that made
+     * every page turn flash like a full refresh. Full GC16 + FULL remains
+     * reserved for explicit clears (initial page, chapter change, menus). */
     if (full) {
         if (send_update(fb, x, y, w, h, WAVEFORM_MODE_GC16,
                         UPDATE_MODE_FULL) != 0 &&
@@ -241,12 +241,14 @@ int lr_fb_update(lr_fb *fb, int x, int y, int w, int h, int full)
             return -1;
         }
     } else {
-        if (send_update(fb, x, y, w, h, WAVEFORM_MODE_GC16_FAST,
+        if (send_update(fb, x, y, w, h, WAVEFORM_MODE_GL16_FAST,
+                        UPDATE_MODE_PARTIAL) != 0 &&
+            send_update(fb, x, y, w, h, WAVEFORM_MODE_GL16,
+                        UPDATE_MODE_PARTIAL) != 0 &&
+            send_update(fb, x, y, w, h, WAVEFORM_MODE_GC16_FAST,
                         UPDATE_MODE_PARTIAL) != 0 &&
             send_update(fb, x, y, w, h, WAVEFORM_MODE_GC16,
-                        UPDATE_MODE_PARTIAL) != 0 &&
-            send_update(fb, x, y, w, h, WAVEFORM_MODE_GC16,
-                        UPDATE_MODE_FULL) != 0) {
+                        UPDATE_MODE_PARTIAL) != 0) {
             return -1;
         }
     }
