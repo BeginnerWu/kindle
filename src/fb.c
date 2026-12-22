@@ -232,12 +232,11 @@ int lr_fb_update(lr_fb *fb, int x, int y, int w, int h, int full)
         h = fb->h - y;
     }
 
-    /* Stock Kindle reading behaviour: normal page turns use a non-flashing
-     * partial update; the reader asks for a full GC16 clear every few pages.
-     * On the Lab126 driver the stock reader lets the kernel pick the partial
-     * waveform (WAVEFORM_MODE_AUTO + histogram hints), which balances speed
-     * and ghosting much better than hard-coding one waveform. If the driver
-     * refuses AUTO, fall back to explicit grayscale partial waveforms; a
+    /* Stock Kindle-like reading: normal page turns use a non-flashing
+     * grayscale partial waveform; the reader still asks for a GC16 full clear
+     * every few pages. Prefer GL16 (high fidelity from white transition): it
+     * is slower than GL16_FAST but leaves much less previous-page ghosting.
+     * AUTO/GL16_FAST were tried and ghosted too visibly on this panel. A
      * partial request never escalates to GC16 FULL. */
     if (full) {
         if (send_update(fb, x, y, w, h, WAVEFORM_MODE_GC16,
@@ -247,11 +246,9 @@ int lr_fb_update(lr_fb *fb, int x, int y, int w, int h, int full)
             return -1;
         }
     } else {
-        if (send_update(fb, x, y, w, h, WAVEFORM_MODE_AUTO,
+        if (send_update(fb, x, y, w, h, WAVEFORM_MODE_GL16,
                         UPDATE_MODE_PARTIAL) != 0 &&
             send_update(fb, x, y, w, h, WAVEFORM_MODE_GL16_FAST,
-                        UPDATE_MODE_PARTIAL) != 0 &&
-            send_update(fb, x, y, w, h, WAVEFORM_MODE_GL16,
                         UPDATE_MODE_PARTIAL) != 0 &&
             send_update(fb, x, y, w, h, WAVEFORM_MODE_GC16_FAST,
                         UPDATE_MODE_PARTIAL) != 0) {
