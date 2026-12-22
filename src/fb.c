@@ -57,6 +57,7 @@ struct mxcfb_update_marker_data {
 #define WAVEFORM_MODE_A2 4
 #define WAVEFORM_MODE_GL16 5
 #define WAVEFORM_MODE_GL16_FAST 6
+#define WAVEFORM_MODE_REAGL 8
 
 /* TEMP_USE_AUTO (PW2/PW3): the driver picks the waveform bin from the
  * panel's ambient temperature instead of assuming 0 °C. */
@@ -174,8 +175,13 @@ static int send_update(lr_fb *fb, int x, int y, int w, int h, uint32_t wave,
     ud.waveform_mode = wave;
     ud.update_mode = mode;
     ud.update_marker = ++fb->marker;
-    ud.hist_bw_waveform_mode = WAVEFORM_MODE_DU;
-    ud.hist_gray_waveform_mode = WAVEFORM_MODE_GC16_FAST;
+    if (wave == WAVEFORM_MODE_REAGL) {
+        ud.hist_bw_waveform_mode = WAVEFORM_MODE_REAGL;
+        ud.hist_gray_waveform_mode = WAVEFORM_MODE_REAGL;
+    } else {
+        ud.hist_bw_waveform_mode = WAVEFORM_MODE_DU;
+        ud.hist_gray_waveform_mode = WAVEFORM_MODE_GC16_FAST;
+    }
     ud.temp = TEMP_USE_AUTO;
     ud.flags = 0;
 
@@ -227,12 +233,14 @@ int lr_fb_update(lr_fb *fb, int x, int y, int w, int h, int full)
     }
 
     /* DU only paints pure black/white pixels, so it skips the reader's
-     * near-black ink on tinted paper. For partial updates prefer the GL16
-     * family: it is the grayscale "from white" waveform that updates text
-     * without a black/white flash. GC16_FAST/GC16 partial are fallbacks, but
-     * a partial request must never escalate to UPDATE_MODE_FULL: that made
-     * every page turn flash like a full refresh. Full GC16 + FULL remains
-     * reserved for explicit clears (initial page, chapter change, menus). */
+     * near-black ink on tinted paper. On Carta panels (PW2/PW3) the stock
+     * ghost-compensating partial waveform is REAGL, which must be sent with
+     * UPDATE_MODE_FULL (it still does not flash): it replaces the whole
+     * region cleanly instead of layering the new page over the old one.
+     * If the panel rejects REAGL, fall back to GL16_FAST/GL16 partial, then
+     * GC16_FAST partial; a partial request never escalates to GC16 FULL, so
+     * page turns cannot turn into flashing full refreshes. Explicit full
+     * clears still use GC16 + UPDATE_MODE_FULL. */
     if (full) {
         if (send_update(fb, x, y, w, h, WAVEFORM_MODE_GC16,
                         UPDATE_MODE_FULL) != 0 &&
@@ -241,13 +249,13 @@ int lr_fb_update(lr_fb *fb, int x, int y, int w, int h, int full)
             return -1;
         }
     } else {
-        if (send_update(fb, x, y, w, h, WAVEFORM_MODE_GL16_FAST,
+        if (send_update(fb, x, y, w, h, WAVEFORM_MODE_REAGL,
+                        UPDATE_MODE_FULL) != 0 &&
+            send_update(fb, x, y, w, h, WAVEFORM_MODE_GL16_FAST,
                         UPDATE_MODE_PARTIAL) != 0 &&
             send_update(fb, x, y, w, h, WAVEFORM_MODE_GL16,
                         UPDATE_MODE_PARTIAL) != 0 &&
             send_update(fb, x, y, w, h, WAVEFORM_MODE_GC16_FAST,
-                        UPDATE_MODE_PARTIAL) != 0 &&
-            send_update(fb, x, y, w, h, WAVEFORM_MODE_GC16,
                         UPDATE_MODE_PARTIAL) != 0) {
             return -1;
         }
