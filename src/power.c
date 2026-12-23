@@ -52,6 +52,7 @@ typedef struct {
 
     long long last_active_ms;
     long long last_tick_ms;
+    unsigned int wake_count;
 
     int prev_ss;
     int hall_prev_enable;
@@ -224,6 +225,7 @@ static void power_sleep_now(const char *why)
         p.last_active_ms = now_ms();
         p.last_tick_ms = p.last_active_ms;
         p.hall_count = 0;
+        p.wake_count++;
         lr_log("power: sleep aborted (external suspend during prep)");
         return;
     }
@@ -312,6 +314,7 @@ static void power_sleep_now(const char *why)
             p.hall_last = v;
         }
     }
+    p.wake_count++;
     lr_log("power: awake after %lld ms", (long long)(now_ms() - t0));
 }
 
@@ -427,6 +430,7 @@ void lr_power_idle_tick(void)
         p.last_active_ms = now;
         p.last_tick_ms = now;
         p.hall_count = 0;
+        p.wake_count++;
         powerkey_drain();
         return;
     }
@@ -458,4 +462,9 @@ void lr_power_idle_tick(void)
 int lr_power_is_asleep(void)
 {
     return p.asleep;
+}
+
+unsigned int lr_power_wake_count(void)
+{
+    return p.wake_count;
 }

@@ -1,8 +1,8 @@
 /*
- * offline_test.c — full-book offline cache against a local fake server:
- * chapters + declared illustrations + TOC + best-effort cover/bookmarks/notes,
- * resume semantics, PDF detection, unified status and content-preserving
- * deletion (progress.json survives).
+ * offline_test.c — offline cache against a local fake server: current-chapter
+ * onward range, chapters + declared illustrations + TOC + best-effort
+ * cover/bookmarks/notes, resume semantics, PDF detection, unified status and
+ * content-preserving deletion (progress.json survives).
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -229,8 +229,8 @@ int main(void)
                strncmp(b64, "/api/books/7/image?path=", 24) == 0,
            "relative image maps to book image API");
 
-    /* Full cache of book 7 (2 chapters + 2 images + cover + bookmarks +
-     * notes; the external image in chapter 2 is skipped). */
+    /* No local progress: full cache of book 7 (2 chapters + 2 images + cover +
+     * bookmarks + notes; the external image in chapter 2 is skipped). */
     err[0] = '\0';
     expect(lr_offline_cache_book(&net, 7, "Offline Book", "Author",
                                  "/images/cover_7.jpg", NULL, NULL, NULL, err,
@@ -252,6 +252,7 @@ int main(void)
     snprintf(book.title, sizeof(book.title), "%s", "Offline Book");
     expect(lr_offline_get(&book, 7, &st) == 0, "status of cached book");
     expect(st.state == LR_OFF_CACHE_COMPLETE, "state complete");
+    expect(st.start_chapter == 0, "no progress starts at chapter 0");
     expect(st.chapters_total == 2 && st.chapters_done == 2,
            "chapter counts");
     expect(st.images_done == 2 && st.images_failed == 0, "image counts");
@@ -306,6 +307,79 @@ int main(void)
     expect(lr_cache_chapter_exists(8, 0) == 0, "book 8 untouched");
 
     pthread_join(th, NULL);
+
+    /* Current-chapter range: progress.json still says chapter 1, so the next
+     * cache run starts there and never requests chapter 0 or its image. */
+    {
+        fake_server srv2;
+        fake_server srv3;
+        pthread_t th2;
+        pthread_t th3;
+        lr_net net2;
+        lr_net net3;
+        lr_progress p;
+
+        if (start_server(&srv2, &th2, 6) != 0) {
+            printf("offline_test: cannot start range server\n");
+            return 1;
+        }
+        snprintf(server, sizeof(server), "127.0.0.1:%d", srv2.port);
+        expect(lr_net_init(&net2, server, "tok", 2, 5) == 0,
+               "range net init");
+        err[0] = '\0';
+        expect(lr_offline_cache_book(&net2, 7, "Offline Book", "Author",
+                                     "/images/cover_7.jpg", NULL, NULL, NULL,
+                                     err, sizeof(err)) == LR_OFFLINE_OK,
+               "cache from current chapter");
+        expect(!lr_cache_chapter_exists(7, 0), "earlier chapter skipped");
+        expect(lr_cache_chapter_exists(7, 1), "current chapter cached");
+        lr_image_cache_name(crel, name, sizeof(name));
+        expect(!lr_cache_blob_exists(7, name), "earlier image skipped");
+        lr_image_cache_name(crel2, name, sizeof(name));
+        expect(lr_cache_blob_exists(7, name), "current image cached");
+        memset(&book, 0, sizeof(book));
+        book.id = 7;
+        expect(lr_offline_get(&book, 7, &st) == 0, "range status");
+        expect(st.state == LR_OFF_CACHE_COMPLETE && st.start_chapter == 1,
+               "range complete from chapter 1");
+        expect(st.chapters_total == 1 && st.chapters_done == 1 &&
+                   st.images_done == 1 && st.images_failed == 0,
+               "range counts relative to start");
+        pthread_join(th2, NULL);
+
+        /* Moving the reader back before the cached range makes the item
+         * actionable again; caching then extends the range from chapter 0. */
+        memset(&p, 0, sizeof(p));
+        p.chapter_index = 0;
+        expect(lr_cache_progress_put(7, &p) == 0, "move progress earlier");
+        expect(lr_offline_get(&book, 7, &st) == 0 &&
+                   st.state == LR_OFF_CACHE_PARTIAL &&
+                   st.start_chapter == 1 && st.chapters_done == 1 &&
+                   st.chapters_total == 1,
+               "earlier progress exposes complete range as partial");
+
+        if (start_server(&srv3, &th3, 4) != 0) {
+            printf("offline_test: cannot start extend server\n");
+            return 1;
+        }
+        snprintf(server, sizeof(server), "127.0.0.1:%d", srv3.port);
+        expect(lr_net_init(&net3, server, "tok", 2, 5) == 0,
+               "extend net init");
+        err[0] = '\0';
+        expect(lr_offline_cache_book(&net3, 7, "Offline Book", "Author",
+                                     "/images/cover_7.jpg", NULL, NULL, NULL,
+                                     err, sizeof(err)) == LR_OFFLINE_OK,
+               "extend cache from earlier chapter");
+        expect(lr_cache_chapter_exists(7, 0), "earlier chapter now cached");
+        lr_image_cache_name(crel, name, sizeof(name));
+        expect(lr_cache_blob_exists(7, name), "earlier image now cached");
+        expect(lr_offline_get(&book, 7, &st) == 0 &&
+                   st.state == LR_OFF_CACHE_COMPLETE &&
+                   st.start_chapter == 0 && st.chapters_total == 2 &&
+                   st.chapters_done == 2 && st.images_done == 2,
+               "extended range complete from chapter 0");
+        pthread_join(th3, NULL);
+    }
 
     if (g_fail) {
         printf("offline_test: %d failure(s)\n", g_fail);

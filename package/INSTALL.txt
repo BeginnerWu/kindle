@@ -1,5 +1,5 @@
-lightreader 0.11.0 - offline cache (full-book cache + PDF downloads), PDF reader, sleep/wake, quick settings (KUAL)
-=====================================================================================================================
+lightreader 0.11.6 - offline cache (current-chapter-onward cache + PDF downloads), wake sync, PDF reader, sleep/wake, quick settings (KUAL)
+===========================================================================================================================================================
 
 Target: Kindle Paperwhite 3 (KPW3, 7th gen), armel, firmware 5.16.2.1.1
 Requires: jailbreak + KUAL. Nothing here touches the system partition.
@@ -11,9 +11,11 @@ folders, notes/highlights, quick settings with flight mode/Wi-Fi/brightness/
 sync/sleep/offline cache, saved auto-login and account switching) and caches
 the shelf, TOC, chapters, progress, bookmarks, notes, image bytes and
 downloaded PDFs under /mnt/us/lightreader/cache/ so already-fetched books can
-be read with no network. 0.11.0 added manual full-book offline caching and
-deletion, and merged PDF downloads with offline caching into one "离线缓存"
-manager; 0.10.0 added a built-in PDF reader and the download manager; 0.9.0
+be read with no network. 0.11.6 caches text books from the current reading
+chapter through the end and syncs server progress after every wake; 0.11.0
+added manual offline caching and deletion, and merged PDF downloads with
+offline caching into one "离线缓存" manager; 0.10.0 added a built-in PDF reader
+and the download manager; 0.9.0
 added auto sleep, manual sleep, magnetic-cover sleep and wake-up; 0.8.3 added
 the login page and account switching; 0.8.2 added the global quick settings
 panel; 0.8.1 removed all footers and made Close return to the shelf; 0.8.0
@@ -24,8 +26,31 @@ added the progress header and the typography redesign; 0.7.0 completed P2
 progress units/throttle; 0.3.0 connected the network path; 0.2.0 was the local
 text kernel.
 
-New in 0.11.0:
-- Offline cache is now the single entry for both full-book text caching and
+New in 0.11.6:
+- Text offline caching now starts at the local reading chapter: chapters before
+  progress.json's chapter_index are skipped, chapters from there through the
+  end are cached with their illustrations. Without local progress the range
+  starts at chapter 1. offline.json records start_chapter and the chapter
+  counts are relative to that range. If the reader later moves to an earlier
+  chapter, a complete range is shown as partial/继续缓存 so tapping it fills the
+  missing earlier chapters (previously cached chapters are reused). PDF books
+  keep the whole-file Range resume. The manager shows 已缓存第 N 章起 ·
+  size, and the progress page/library menu use 当前章起 wording.
+- Wake progress sync: lr_power_wake_count() counts real wakes (sleep loop,
+  external-suspend abort, wall-clock resume in the idle tick). While the reader
+  page is active, each wake triggers one GET /api/books/{id}/progress (after a
+  quick-settings panel closes too). If another device moved away from the last
+  server-known position, the reader opens that chapter/page, caches it with
+  pending=0 (no echo POST) and fully refreshes with a notice; if the server
+  still matches the baseline, newer local unsynced page turns are kept and
+  force-pushed instead. A row equal to the cached local position just clears
+  pending without jumping; a row no newer than local unsynced changes is
+  treated as our own earlier write whose response was lost and is force-pushed.
+  Without a server baseline, timestamps decide so local pending changes are
+  not lost unless the server row is strictly newer.
+
+New in 0.11.0 (0.11.6 changed the text cache range to current chapter onward):
+- Offline cache is now the single entry for both text caching and
   PDF downloads; the separate 下载管理 row is gone. Quick settings -> 设置 ->
   离线缓存 opens the merged manager (the settings row shows how much space
   offline content occupies). Its list contains shelf books in shelf order plus
@@ -572,19 +597,28 @@ KUAL -> 轻阅读 -> "打开书架 / 阅读器"
   comes back fully refreshed and the wake press/gesture is swallowed so it
   does not tap a button or immediately sleep again. Tapping the screen also
   wakes when the suspend request did not really power down the device.
+  Wake sync (0.11.6): when reading a text book online, waking fetches the
+  server progress row; if it moved away from the pre-sleep server position,
+  the reader jumps to the new chapter/page and fully refreshes the screen with
+  a "已同步其他设备的阅读进度" notice. If the server did not move, local
+  unsynced page turns are kept and pushed.
   PDF books (0.10.0): opening a format=pdf book downloads it first when needed
   (progress page, resumable), then shows the page. Left/right 2/5 of the
   screen or horizontal swipes turn pages; the centre opens the PDF menu
   (缩放 适合页面/适合宽度, 裁边, 跳页, 关闭); up/down swipes pan tall fit-width
   pages; the top 72 px header opens quick settings. Downloaded PDFs stay in
-  cache/books/<id>/book.pdf and open offline. Offline cache (0.11.0): Quick
-  settings -> 设置 -> 离线缓存 is the merged manager for full-book text cache
-  and PDF downloads. Tap a row to cache/continue: text books fetch missing
-  chapters + images (progress page with chapter/image/failure counts), PDFs
-  use Range resume; the right button shows 缓存 on uncached rows and
-  删除 -> 确认删除 on cached rows. Deletion removes the book's offline content
-  (including downloaded PDF files) but keeps progress.json. The library book
-  menu also has 缓存全本/继续缓存/已缓存全本 and 删除缓存.
+  cache/books/<id>/book.pdf and open offline. Offline cache: Quick settings ->
+  设置 -> 离线缓存 is the merged manager for text cache and PDF downloads.
+  Tap a row to cache/continue: text books cache the current reading chapter
+  and everything after it (chapters + images, plus best-effort cover,
+  bookmarks and notes) with a progress page showing counts relative to that
+  range; PDFs use whole-file Range resume. If local progress moves back before
+  the cached range, the row becomes partial again so earlier chapters can be
+  filled in. The right button shows 缓存 on uncached rows and 删除 -> 确认删除
+  on cached rows. Deletion removes the book's offline content (including
+  downloaded PDF files) but keeps progress.json. The library book menu also
+  has 缓存当前章起/继续缓存/已缓存当前章起 (已缓存全本 from chapter 1) and
+  删除缓存.
   In Settings -> 用户管理 -> 切换账号 the login page opens again (titled
   "切换账号", with a "返回" button); cancel keeps the current account and a
   successful login saves the new one and reloads the shelf.

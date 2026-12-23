@@ -8,6 +8,7 @@
 #include "api.h"
 #include "cache.h"
 #include "html.h"
+#include "hw.h"
 #include "image.h"
 #include "ime.h"
 #include "offline.h"
@@ -110,6 +111,15 @@ typedef struct {
     int saved_page;
     long long saved_ms;
     long long retry_at_ms; /* server throttle (or failure) backoff */
+    /* Last server-known/accepted progress. Comparing a fresh GET against this
+     * tells us whether another device moved on while the reader slept, without
+     * confusing our own unsaved local page turns with a remote update. */
+    lr_progress saved_pos;
+    int saved_pos_valid;
+    /* Set while open_chapter() is applying a server row from wake sync so it
+     * caches the position locally without echoing a POST back to the server. */
+    int remote_apply;
+    lr_progress remote_prog;
 
     rmode mode;
     int go_toc; /* menu "目录" asks the caller to show the TOC */
@@ -411,6 +421,8 @@ static void save_progress(rstate *st, int force)
         *st->prog = p;
         st->saved_chapter = st->chapter;
         st->saved_page = st->page;
+        st->saved_pos = p;
+        st->saved_pos_valid = 1;
         st->retry_at_ms = 0;
         lr_log("reader: progress saved chapter=%d page=%d (%.1f%% of book)",
                p.chapter_index, st->page, p.progress_percent);
@@ -424,6 +436,33 @@ static void save_progress(rstate *st, int force)
         st->retry_at_ms = now + 10000;
         lr_log("reader: progress save failed: %s", err);
     }
+}
+
+/* open_chapter() just laid out a chapter selected by wake sync. Publish the
+ * server row to the caller and disk cache as already-synced; do not POST it
+ * back, which would change the server's last_read for a position we merely
+ * adopted from another device. */
+static void apply_remote_progress(rstate *st)
+{
+    lr_progress p = st->remote_prog;
+
+    if (!st->book || !st->prog) {
+        return;
+    }
+    p.pending = 0;
+    if (!p.chapter_title[0] && st->chapter >= 0 &&
+        st->chapter < st->book->toc->count) {
+        snprintf(p.chapter_title, sizeof(p.chapter_title), "%s",
+                 st->book->toc->items[st->chapter].title);
+    }
+    *st->prog = p;
+    lr_cache_progress_put(st->book->id, &p);
+    st->saved_pos = p;
+    st->saved_pos_valid = 1;
+    st->saved_chapter = st->chapter;
+    st->saved_page = st->page;
+    st->saved_ms = now_ms();
+    st->retry_at_ms = 0;
 }
 
 /* ---- illustrations ----------------------------------------------------- */
@@ -2266,7 +2305,11 @@ static int open_chapter(rstate *st, int idx, double pct)
 
     lr_log("reader: chapter %d \"%s\" %lu bytes, %d lines, %d pages", idx,
            st->title, (unsigned long)tlen, lay.nlines, lay.npages);
-    save_progress(st, 1);
+    if (st->remote_apply) {
+        apply_remote_progress(st);
+    } else {
+        save_progress(st, 1);
+    }
     return 0;
 }
 
@@ -4094,6 +4137,177 @@ static void show_cjk_hint(rstate *st)
     lr_screen_wait_touch(st->scr, 30000);
 }
 
+static int progress_same_pos(const lr_progress *a, const lr_progress *b)
+{
+    double d = a->chapter_percent - b->chapter_percent;
+
+    if (a->chapter_index != b->chapter_index) {
+        return 0;
+    }
+    if (d < 0) {
+        d = -d;
+    }
+    return d <= 0.11;
+}
+
+/* Called once after a real wake while the reading page is active. Fetch the
+ * server row and adopt it when another device moved on:
+ *  - a row equal to the locally cached position means both sides agree (or
+ *    our own pending push reached the server before its response was lost):
+ *    clear pending instead of jumping, and push newer live page turns.
+ *  - with a known baseline, a server row equal to the baseline means nobody
+ *    else wrote; local unsynced page turns are pushed instead of overwritten.
+ *    A different row that is newer than local pending changes is another
+ *    device's position and wins; a row no newer than local pending is our
+ *    own earlier write whose response was lost, so the local page is pushed.
+ *  - without a baseline (local pending from an earlier failed push), only a
+ *    timestamp comparison can order the two rows; a clear server-side row is
+ *    adopted unless the local pending timestamp is newer.
+ * On failure or when there is nothing to adopt the old page stays intact. */
+static int wake_sync_book(rstate *st)
+{
+    lr_book_session *book = st->book;
+    lr_progress sp;
+    char err[256];
+    char lerr[256];
+    int rc;
+    int idx;
+    int has_row;
+    int page_dirty;
+    int local_dirty;
+
+    if (!book || !st->prog || book->offline || !book->net || !book->toc ||
+        book->toc->count <= 0) {
+        return 0;
+    }
+    if (lr_hw_wifi_enabled() == 0) {
+        lr_log("reader: wake sync skipped (Wi-Fi off)");
+        return 0;
+    }
+    page_dirty = st->saved_chapter != st->chapter ||
+                 st->saved_page != st->page;
+    local_dirty = st->prog->pending || page_dirty;
+
+    memset(&sp, 0, sizeof(sp));
+    err[0] = '\0';
+    rc = lr_api_progress_get(book->net, book->id, &sp, err, sizeof(err));
+    if (rc != 0 && strstr(err, "过期")) {
+        if (relogin(st, lerr, sizeof(lerr)) == 0) {
+            err[0] = '\0';
+            rc = lr_api_progress_get(book->net, book->id, &sp, err,
+                                     sizeof(err));
+        } else {
+            snprintf(err, sizeof(err), "%s", lerr);
+        }
+    }
+    if (rc != 0) {
+        lr_log("reader: wake sync progress failed: %s", err);
+        return 0;
+    }
+    has_row = sp.last_read > 0 || sp.chapter_index > 0 ||
+              sp.chapter_title[0] || sp.chapter_percent > 0 ||
+              sp.progress_percent > 0 || sp.in_bookshelf;
+    if (!has_row) {
+        if (local_dirty) {
+            save_progress(st, 1);
+        } else {
+            lr_log("reader: wake sync found no server progress; keeping local");
+        }
+        return 0;
+    }
+    sp.pending = 0;
+    idx = sp.chapter_index;
+    if (idx < 0) {
+        idx = 0;
+    }
+    if (idx >= book->toc->count) {
+        idx = book->toc->count - 1;
+    }
+    sp.chapter_index = idx;
+    if (!sp.chapter_title[0] && book->toc->items[idx].title[0]) {
+        snprintf(sp.chapter_title, sizeof(sp.chapter_title), "%s",
+                 book->toc->items[idx].title);
+    }
+
+    /* Server already holds the position cached locally: either an earlier
+     * push reached it after the response was lost, or both devices are at
+     * the same spot. Never jump; clear pending and adopt the server's
+     * timestamp, but still publish live page turns not yet in the cache. */
+    if (progress_same_pos(&sp, st->prog)) {
+        lr_progress p = *st->prog;
+
+        if (page_dirty) {
+            save_progress(st, 1);
+            return 0;
+        }
+        p.pending = 0;
+        if (sp.last_read > 0) {
+            p.last_read = sp.last_read;
+        }
+        *st->prog = p;
+        st->saved_pos = p;
+        st->saved_pos_valid = 1;
+        st->saved_chapter = st->chapter;
+        st->saved_page = st->page;
+        lr_cache_progress_put(book->id, &p);
+        return 0;
+    }
+
+    if (st->saved_pos_valid) {
+        if (progress_same_pos(&sp, &st->saved_pos)) {
+            /* Server still matches the basis we last knew about: do not let
+             * it replace newer local page turns; publish them right away. */
+            if (sp.last_read > 0) {
+                st->saved_pos.last_read = sp.last_read;
+            }
+            if (local_dirty) {
+                save_progress(st, 1);
+            }
+            return 0;
+        }
+        if (local_dirty && sp.last_read > 0 &&
+            st->prog->last_read > 0 &&
+            sp.last_read <= st->prog->last_read) {
+            /* The server row is no newer than our unsynced local changes (an
+             * earlier pending push reached the server before its response was
+             * lost). Keep the local page and force-push it. */
+            save_progress(st, 1);
+            return 0;
+        }
+        /* Different from the baseline and newer: another device wrote while
+         * we slept, so the server row wins below. */
+    } else {
+        /* No accepted baseline and the row differs from the cached position:
+         * only timestamps can order the two pending rows. A clear server row
+         * is adopted unless the local pending write is newer. */
+        if (sp.last_read <= 0 ||
+            (st->prog->last_read > 0 &&
+             sp.last_read <= st->prog->last_read)) {
+            save_progress(st, 1);
+            return 0;
+        }
+        /* A newer server row exists: it wins below. */
+    }
+
+    /* Lay out the server chapter/page, cache it locally under pending=0
+     * (without echoing a POST) and refresh the panel. */
+    st->remote_prog = sp;
+    st->remote_apply = 1;
+    rc = open_chapter(st, idx, sp.chapter_percent / 100.0);
+    st->remote_apply = 0;
+    if (rc != 0) {
+        lr_log("reader: wake sync could not open chapter %d", idx);
+        set_notice(st, "同步进度失败，请稍后重试", 2500);
+        repaint_view(st, 1);
+        return 0;
+    }
+    lr_log("reader: wake sync applied chapter=%d page=%d (%.1f%% of book)",
+           sp.chapter_index, st->page, sp.progress_percent);
+    set_notice(st, "已同步其他设备的阅读进度", 3000);
+    repaint_view(st, 1);
+    return 1;
+}
+
 static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
                        lr_progress *prog)
 {
@@ -4101,6 +4315,8 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
     int rc = 0;
     int chapter = 0;
     double restore_pct = 0;
+    unsigned int wake_seen;
+    int wake_pending = 0;
 
     memset(&st, 0, sizeof(st));
     st.cfg = cfg;
@@ -4125,6 +4341,8 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
             return 3;
         }
         if (prog) {
+            st.saved_pos = *prog;
+            st.saved_pos_valid = !prog->pending;
             chapter = prog->chapter_index;
             restore_pct = prog->chapter_percent / 100.0;
             if (restore_pct < 0) {
@@ -4186,15 +4404,40 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
     signal(SIGHUP, on_signal);
 
     repaint_view(&st, 1);
+    /* Absorb any wall-clock gap from opening the book (network timeout etc.)
+     * before taking the wake baseline; open_book_screen just synced progress. */
+    lr_power_idle_tick();
+    wake_seen = lr_power_wake_count();
 
     while (!g_stop) {
         lr_touch_ev ev;
-        int got = lr_touch_wait(&scr->touch, 500, &ev);
-        int next = st.page;
+        int got;
+        int next;
 
+        if (book && lr_power_wake_count() != wake_seen) {
+            wake_seen = lr_power_wake_count();
+            wake_pending = 1;
+        }
+        if (wake_pending && st.mode == RM_PAGE) {
+            wake_pending = 0;
+            wake_sync_book(&st);
+        }
+        got = lr_touch_wait(&scr->touch, 500, &ev);
         if (got < 0) {
             break;
         }
+        if (book && lr_power_wake_count() != wake_seen) {
+            wake_seen = lr_power_wake_count();
+            wake_pending = 1;
+        }
+        if (wake_pending && st.mode == RM_PAGE) {
+            wake_pending = 0;
+            wake_sync_book(&st);
+            if (!got) {
+                continue;
+            }
+        }
+        next = st.page;
         if (!got) {
             /* Clear an expired toast even without a touch, then keep the
              * overlay background clean. */

@@ -34,4 +34,10 @@ void lr_power_idle_tick(void);
 
 int lr_power_is_asleep(void);
 
+/* Monotonic counter bumped after each real wake (our sleep loop, an aborted
+ * prep after an external suspend, or a wall-clock resume detected by the idle
+ * tick). Screens compare snapshots to notice that they should refresh from the
+ * server after the device wakes. */
+unsigned int lr_power_wake_count(void);
+
 #endif /* LR_POWER_H */

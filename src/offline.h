@@ -1,9 +1,11 @@
 /*
- * offline.h — manual full-book offline cache + unified cache status.
+ * offline.h — manual offline cache + unified cache status.
  *
  * One record covers both strategies:
- *   - text / EPUB / TXT books: toc.json + every ch<i>.html + every illustration
- *     (img_<hash>.bin) + best-effort cover / bookmarks / notes;
+ *   - text / EPUB / TXT books: toc.json + ch<i>.html from the current reading
+ *     chapter onward (earlier chapters are not needed for offline reading) +
+ *     their illustrations (img_<hash>.bin) + best-effort cover / bookmarks /
+ *     notes; without local progress the range starts at chapter 0;
  *   - PDF books: the existing Range-resumable book.pdf download.
  *
  * Progress is recorded in cache/books/<id>/offline.json for text books; PDF
@@ -46,6 +48,7 @@ typedef struct {
     int format;  /* LR_OFF_FMT_* */
     int state;   /* LR_OFF_CACHE_* */
     int pdf_state; /* LR_DL_* when the PDF record exists, 0 otherwise */
+    int start_chapter; /* first cached chapter, 0-based (0 for old manifests) */
     int chapters_total;
     int chapters_done;
     int images_done;
@@ -81,9 +84,11 @@ int lr_offline_get(const lr_book *book, int book_id, lr_offline_item *out);
 int lr_offline_list(const lr_book *shelf, int nshelf, lr_offline_item **out);
 void lr_offline_list_free(lr_offline_item *items);
 
-/* Caches the whole text/EPUB/TXT book. Resumes from chapters/images already
- * on disk. Returns LR_OFFLINE_IS_PDF (without failing) when the TOC says the
- * book is a PDF; the caller then runs download.c's PDF flow. */
+/* Caches a text/EPUB/TXT book from the current local reading chapter (from
+ * progress.json) through the end; earlier chapters are skipped. When there is
+ * no local progress the range starts at chapter 0. Resumes from chapters and
+ * images already on disk. Returns LR_OFFLINE_IS_PDF (without failing) when the
+ * TOC says the book is a PDF; the caller then runs download.c's PDF flow. */
 int lr_offline_cache_book(lr_net *net, int book_id, const char *title,
                           const char *author, const char *cover,
                           lr_offline_progress_fn cb, void *ctx,

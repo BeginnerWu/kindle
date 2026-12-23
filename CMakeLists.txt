@@ -267,8 +267,8 @@ if(LR_BUILD_TESTS)
     add_test(NAME pdf
              COMMAND lr_pdf_test ${CMAKE_SOURCE_DIR}/package/fonts/wqy-microhei.ttc)
 
-    # Full-book offline cache against a local fake server: chapters/images,
-    # resume, PDF detection, unified status and content-preserving deletion.
+    # Offline cache against a local fake server: current-chapter-onward range,
+    # chapters/images, resume, PDF detection, unified status and deletion.
     add_executable(lr_offline_test tests/offline_test.c src/offline.c
                    src/download.c src/api.c src/net.c src/tls.c src/json.c
                    src/html.c src/cache.c src/util.c)

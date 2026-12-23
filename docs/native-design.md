@@ -1,6 +1,6 @@
 # 轻阅读 Kindle 原生版 · 技术设计
 
-版本：v0.11.5（2026-12-19；飞行模式仅开关响应点按、修复 Wi-Fi 已连接 SSID 名称识别）
+版本：v0.11.6（2026-12-23；离线缓存改为当前章起到书末、唤醒后自动同步服务器进度）
 路线：**从零写原生阅读器（C/C++）**
 设备假设：**Kindle Paperwhite 3（KPW3，第 7 代，2015）**，固件 **5.16.2.1.1**
 服务端：**不能改**，只适配现有 HTTP API
@@ -9,7 +9,7 @@
 
 ---
 
-## 0. 实现状态与偏差（2026-12-19 更新）
+## 0. 实现状态与偏差（2026-12-23 更新）
 
 P0 已在真机（KPW3 / 5.16.2.1.1）验证通过：framebuffer 为 `1072x1448, 8bpp, line_length=1088, mxc_epdc_fb`，
 触摸为 `/dev/input/event1`（`cyttsp4_mt`，坐标范围与屏幕一致，无需变换）。
@@ -39,12 +39,13 @@ v0.10.0（2026-12-19）实现 P3 的 PDF 与下载管理（`src/pdf.c`、`src/pd
 → 设置新增「下载管理」（开始/续传、两次点按删除、显示已完成大小）。
 
 v0.11.0（2026-12-19）实现手动离线缓存全本并合并下载管理（`src/offline.c`、`src/cache.c` 扩展、
-`src/app.c`、`src/quickpanel.c`）：设置页只保留一行「离线缓存」（显示全本缓存与 PDF 下载已占空间），
+`src/app.c`、`src/quickpanel.c`）：设置页只保留一行「离线缓存」（显示离线缓存与 PDF 下载已占空间），
 统一管理页列出书架书与已缓存书；文字/EPUB/TXT 书点按/继续时逐章缓存 `ch<i>.html` 并按阅读页同一
 FNV 哈希/路径规则下载缺失插图、best-effort 缓存封面/书签/笔记，状态写入 `offline.json`，中断后
 只补缺失；PDF 书复用 Range 下载流程；有缓存行显示「删除 → 确认删除」，删除移除该书所有离线内容
 （含 PDF/`.part`/`pdf.json`）但保留 `progress.json`；未缓存行显示「缓存」；书库三点菜单同步增加
-「缓存全本/继续缓存/已缓存全本」与「删除缓存」；`reader.c` 的图片哈希/路径逻辑抽出为共享辅助函数。
+「缓存当前章起/继续缓存/已缓存当前章起」与「删除缓存」（v0.11.6 起文字书范围改为当前章起到书末，
+并新增唤醒后自动同步服务器进度，见下方 v0.11.6）；`reader.c` 的图片哈希/路径逻辑抽出为共享辅助函数。
 
 v0.4.1 修正了两处进度同步问题：
 - `chapter_percent` 与 App 一样是 **0..100 的百分数**（一位小数，
@@ -67,7 +68,7 @@ books/<id>/notes.json          整本笔记/划线（空数组也是命中）
 books/<id>/ch<index>.html     服务端原文，逐字节保存
 books/<id>/cover.img          封面原始压缩字节
 books/<id>/img_<fnv32>.bin    章节插图原始压缩字节
-books/<id>/offline.json       文字书全本缓存清单（v0.11.0）：章节/图片计数、状态与错误
+books/<id>/offline.json       文字书离线缓存清单（v0.11.0；v0.11.6 起含 start_chapter）：当前章起范围、章节/图片计数、状态与错误
 books/<id>/book.pdf           已完成的 PDF 原文件；.part 为断点，pdf.json 为下载记录（v0.10.0）
 ```
 
@@ -502,6 +503,38 @@ v0.11.5（2026-12-19 第五轮真机反馈）：
   匹配的 `wpa_status_value()`，仅在 `wpa_state=COMPLETED` 且行首 `ssid=` 非空时采用，
   否则回退 lipc `ssid` / `currentEssid`。
 
+v0.11.6（2026-12-23 当前章起离线缓存与唤醒进度同步）：
+- 离线范围（`src/offline.c` / `offline.h`）：`lr_offline_cache_book()` 每次运行都从本地
+  `progress.json` 的 `chapter_index` 重新推导起点（负数或缺失按 0，越界钳制到最后一章），只
+  循环缓存该章起到书末的章节与插图；`offline.json` 新增 `start_chapter`（旧清单缺省 0），
+  `chapters_total/done` 与进度页文案均相对当前范围。已落盘的章节/插图继续跳过复用，所以翻回
+  更早章节后再次点按只补前面缺失的章节与图片，不会重下已缓存内容。`lr_offline_get()` 在清单为
+  `COMPLETE` 且 `start_chapter > 0` 时检查本地进度：进度章更早或本地进度缺失则降级为 `PARTIAL`，
+  管理页/书库菜单变为可继续缓存（`已缓存第 N 章起 · 点按继续缓存前面` / `继续缓存`）；起点为
+  第 1 章或 PDF 仍沿用「全本」措辞。PDF 书仍走整本 Range 断点续传。
+- 唤醒计数（`src/power.c` / `power.h`）：新增 `lr_power_wake_count()`，在柔性休眠循环返回后、
+  准备阶段被外部挂起打断后的恢复、以及 `lr_power_idle_tick()` 检测到整机冻结后恢复三处递增；
+  阅读页据此区分真实唤醒与普通超时轮询。
+- 阅读页唤醒同步（`src/reader.c`）：`rstate` 增加睡前服务器已知位置基线
+  `saved_pos`/`saved_pos_valid`（打开书时 `open_book_screen()` 已同步；`pending` 本地进度不算
+  基线，每次被接受的保存与远端应用都会更新）以及远端应用暂存 `remote_prog`/`remote_apply`。
+  阅读循环在 `lr_touch_wait()` 前后比较唤醒计数，检测到真实唤醒且处于阅读页时运行一次
+  `wake_sync_book()`（快速设置面板打开时先记下，关闭回到阅读页后再同步）：离线书、飞行模式、
+  无目录时跳过；GET `/api/books/{id}/progress` 返回过期时重新登录重试一次；失败或服务器无进度行
+  时保持当前页，仅在有未同步本地改动时强制补推。服务器行与本地缓存位置一致（自己的 pending
+  已落库但响应丢失，或两端位置相同）时清除 pending 并采用服务器 `last_read`，当前页还有未缓存
+  翻页则补推；服务器行仍等于睡前基线时保留本地未同步翻页并强制补推；否则若服务器行比本地
+  pending 更新（或本地无有效时间戳）则采用服务器进度：经 `remote_apply` 让 `open_chapter()`
+  跳到新章节/页，`apply_remote_progress()` 以 `pending=0` 写回 `progress.json`（不回发 POST，
+  不改变服务器 `last_read`），整屏刷新并提示「已同步其他设备的阅读进度」；服务器行不比本地
+  pending 新时仍补推本地，避免丢失自己的未同步翻页。
+- `src/app.c` / `src/quickpanel.c` / `src/cache.h`：离线缓存状态行、进度页标题
+  （`正在缓存当前章起` / 第 1 章起为 `正在缓存全本`）、空态提示、书库菜单动作标签与设置页副标题
+  随范围更新；`lr_offline_item` 增加 `start_chapter`。
+- 测试：`tests/offline_test.c` 增加当前章起缓存（本地进度章为 1 时只请求第 2 章与其插图，计数与
+  起点相对该范围）、翻回更早章节后完整状态降级为部分、再从更早章节补缓存并复用已缓存章节/
+  目录/封面等用例；原有无进度缓存、PDF 检测与删除保留 `progress.json` 用例保留。
+
 HTTP 是自写的 socket 客户端（`src/net.c`），只支持 `http://`：Kindle 固件里没有可链接的
 TLS 库；现已内置 mbedTLS 客户端与 Mozilla 根证书支持 `https://`。
 
@@ -671,7 +704,7 @@ kindle-native/
 │   │   ├── pdf.c / pdf.h          -- 内置轻量 PDF 解析与灰度渲染（无第三方库）
 │   │   ├── pdfview.c / .h         -- PDF 阅读界面（翻页/缩放/裁边/跳页/进度）
 │   │   ├── download.c / .h        -- PDF Range 断点续传下载与队列
-│   │   └── offline.c / .h         -- 文字书全本缓存、统一离线状态、图片哈希/路径与删除
+│   │   └── offline.c / .h         -- 文字书当前章起到书末缓存、统一离线状态、图片哈希/路径与删除
 │   ├── net/
 │   │   ├── http.c / http.h        -- libcurl 封装
 │   │   ├── api.c / api.h          -- 轻阅读 API
@@ -1004,7 +1037,7 @@ v0.10.0 起按以下方式实现（原 MuPDF 方案未采用，原因见上文�
 
 - 下载：`GET /api/books/{id}/pdf_stream`，流式写入 `cache/books/<id>/book.pdf.part`（不断重试时发
   `Range: bytes=<已有字节>-`，206 追加，200 自动从头重写），完成后改名 `book.pdf`；`pdf.json`
-  保存书名/作者/总大小/状态。v0.11.0 起 PDF 下载与文字书全本缓存合并在「离线缓存」管理页
+  保存书名/作者/总大小/状态。v0.11.0 起 PDF 下载与文字书离线缓存合并在「离线缓存」管理页
   （`app_offline_screen()`），PDF 条目同样可开始/续传与「删除 → 确认删除」。
 - 渲染：内置 `src/pdf.c`（`lr_pdf_open_file` → `lr_pdf_page_count` / `lr_pdf_page_info` →
   `lr_pdf_render_page`），按调用方给出的 `scale` 与 `(ox, oy)` 直接绘制到 8bpp 画布；文本/图片/
@@ -1040,6 +1073,9 @@ v0.10.0 起按以下方式实现（原 MuPDF 方案未采用，原因见上文�
 - 挂起与唤醒：先备份画布、显示休眠页并整屏刷新，再清 `preventScreenSaver` 并调用
   `lipc-set-prop com.lab126.powerd powerButton 1`（回退 `powerd_test -p`）。唤醒判定综合墙钟跳变、
   `powerd state` 变化、触摸（未真正挂起时）与开盖；唤醒后恢复画布并整屏刷新，丢弃唤醒触摸。
+- 唤醒进度同步（v0.11.6）：`lr_power_wake_count()` 统计真实唤醒；阅读页每次唤醒后 GET 服务器
+  进度，其他设备推进了位置则跳到新章节/页并整屏刷新，否则保留并补推本地未同步翻页（详见第 0 节
+  v0.11.6）。
 - 电量：`lipc-get-prop com.lab126.powerd status` 或 `/sys/class/power_supply/...`（尚未接入 UI）。
 - 时间：`time()` + 本地时区。
 - Wi-Fi：由系统管理；同步前检查 `lipc-get-prop com.lab126.wifid enable`。
@@ -1252,7 +1288,8 @@ result: ok
 ### P3 · PDF 与增强（3–4 周）
 
 - [x] PDF 下载/续传、内置轻量渲染、缩放/裁边（v0.10.0，待真机验收）
-- [x] 离线缓存全本（文字/EPUB/TXT 章节+插图+封面/书签/笔记）与手动删除，合并 PDF 下载管理（v0.11.0，待真机验收）
+- [x] 离线缓存（文字/EPUB/TXT 当前章起到书末的章节+插图，best-effort 封面/书签/笔记）与手动删除，合并 PDF 下载管理（v0.11.0；v0.11.6 改为当前章起，待真机验收）
+- [x] 唤醒进度同步：阅读页每次真正唤醒后拉取服务器进度，其他设备推进则自动跳转并整屏刷新，否则保留并补推本地未同步翻页（v0.11.6，待真机验收）
 - [x] 真机反馈修复：顶部快速设置/下滑、面板圆角底边、5% 步进整屏进度与离线管理页按需重绘、PDF `mmap` 按需读取（v0.11.1，待真机验收）
 - [x] 第二轮真机反馈：PDF 解析按 token 实际长度分配（修复大扫描件 OOM）、`fill_rect` 裁剪与面板底边、按钮居中与小字号副文本（v0.11.2，待真机验收）
 - [x] 第三轮真机反馈：快速设置空白点按不刷新、设置页底部说明、屏内键盘大小写切换（v0.11.3，待真机验收）

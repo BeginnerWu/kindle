@@ -899,7 +899,7 @@ static void paint_settings(lr_canvas *c)
             unsigned long long sz = lr_offline_total_bytes();
 
             if (sz == 0) {
-                snprintf(sub, sizeof(sub), "%s", "全本缓存与 PDF 下载");
+                snprintf(sub, sizeof(sub), "%s", "离线缓存与 PDF 下载");
             } else {
                 if (sz >= 1024ULL * 1024ULL) {
                     snprintf(dsize, sizeof(dsize), "%.1f MB",
@@ -909,7 +909,7 @@ static void paint_settings(lr_canvas *c)
                 } else {
                     snprintf(dsize, sizeof(dsize), "%llu B", sz);
                 }
-                snprintf(sub, sizeof(sub), "全本缓存与 PDF 下载 · 已占 %s",
+                snprintf(sub, sizeof(sub), "离线缓存与 PDF 下载 · 已占 %s",
                          dsize);
             }
         } else if (i == 4) {

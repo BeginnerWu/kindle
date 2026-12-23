@@ -1,6 +1,6 @@
 /*
- * offline.c — manual full-book offline cache (text/EPUB/TXT) and the unified
- * cache status used by the merged "离线缓存" manager.
+ * offline.c — manual current-chapter-onward offline cache (text/EPUB/TXT)
+ * and the unified cache status used by the merged "离线缓存" manager.
  */
 #include "offline.h"
 
@@ -20,6 +20,7 @@ typedef struct {
     char author[LR_BOOK_AUTHOR];
     char cover[256];
     char format[24];
+    int start_chapter;
     int chapters_total;
     int chapters_done;
     int images_done;
@@ -97,10 +98,11 @@ static int off_manifest_save(int book_id, const off_manifest *m)
     lr_buf_adds(&b, ",\"format\":");
     lr_json_escape(&b, m->format);
     lr_buf_addf(&b,
-                ",\"chapters_total\":%d,\"chapters_done\":%d,"
-                "\"images_done\":%d,\"images_failed\":%d,\"err\":",
-                m->chapters_total, m->chapters_done, m->images_done,
-                m->images_failed);
+                ",\"start_chapter\":%d,\"chapters_total\":%d,"
+                "\"chapters_done\":%d,\"images_done\":%d,"
+                "\"images_failed\":%d,\"err\":",
+                m->start_chapter, m->chapters_total, m->chapters_done,
+                m->images_done, m->images_failed);
     lr_json_escape(&b, m->err);
     lr_buf_adds(&b, "}\n");
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
@@ -149,6 +151,10 @@ static int off_manifest_read(int book_id, off_manifest *m)
     off_copy(m->cover, sizeof(m->cover), lr_json_obj_string(v, "cover", ""));
     off_copy(m->format, sizeof(m->format),
              lr_json_obj_string(v, "format", ""));
+    m->start_chapter = (int)lr_json_obj_int(v, "start_chapter", 0);
+    if (m->start_chapter < 0) {
+        m->start_chapter = 0;
+    }
     m->chapters_total = (int)lr_json_obj_int(v, "chapters_total", 0);
     m->chapters_done = (int)lr_json_obj_int(v, "chapters_done", 0);
     m->images_done = (int)lr_json_obj_int(v, "images_done", 0);
@@ -233,6 +239,9 @@ int lr_offline_get(const lr_book *book, int book_id, lr_offline_item *out)
     }
 
     if (off_manifest_read(book_id, &m) == 0) {
+        lr_progress prog;
+        int behind = 0;
+
         out->format = LR_OFF_FMT_TEXT;
         if (!out->title[0]) {
             off_copy(out->title, sizeof(out->title), m.title);
@@ -243,6 +252,7 @@ int lr_offline_get(const lr_book *book, int book_id, lr_offline_item *out)
         if (!out->cover[0]) {
             off_copy(out->cover, sizeof(out->cover), m.cover);
         }
+        out->start_chapter = m.start_chapter;
         out->chapters_total = m.chapters_total;
         out->chapters_done = m.chapters_done;
         out->images_done = m.images_done;
@@ -250,12 +260,21 @@ int lr_offline_get(const lr_book *book, int book_id, lr_offline_item *out)
         off_copy(out->err, sizeof(out->err), m.err);
         out->has_cache = lr_cache_book_has_content(book_id);
         out->bytes = out->has_cache ? lr_cache_book_size(book_id) : 0;
+        /* The range is complete only for its recorded start chapter. If the
+         * reader has since moved to an earlier chapter (or local progress is
+         * gone, so the range would start at chapter 0), earlier chapters are
+         * missing too: expose it as partial and allow caching from there. */
+        if (m.state == LR_OFF_CACHE_COMPLETE && m.start_chapter > 0 &&
+            (lr_cache_progress_get(book_id, &prog) != 0 ||
+             prog.chapter_index < m.start_chapter)) {
+            behind = 1;
+        }
         if (!out->has_cache) {
             out->state = LR_OFF_CACHE_NONE;
         } else if (m.state == LR_OFF_CACHE_COMPLETE &&
                    m.chapters_total > 0 &&
                    m.chapters_done >= m.chapters_total &&
-                   m.images_failed == 0) {
+                   m.images_failed == 0 && !behind) {
             out->state = LR_OFF_CACHE_COMPLETE;
         } else {
             out->state = LR_OFF_CACHE_PARTIAL;
@@ -432,6 +451,7 @@ static void off_progress_sync(lr_offline_progress *pr, const off_manifest *man)
     off_copy(pr->item.title, sizeof(pr->item.title), man->title);
     off_copy(pr->item.author, sizeof(pr->item.author), man->author);
     off_copy(pr->item.cover, sizeof(pr->item.cover), man->cover);
+    pr->item.start_chapter = man->start_chapter;
     pr->item.chapters_total = man->chapters_total;
     pr->item.chapters_done = man->chapters_done;
     pr->item.images_done = man->images_done;
@@ -453,6 +473,9 @@ int lr_offline_cache_book(lr_net *net, int book_id, const char *title,
     char *plain = NULL;
     size_t hlen = 0;
     size_t tlen = 0;
+    lr_progress prog;
+    int range_start = 0;
+    int range_total;
     int i;
     int rc = LR_OFFLINE_ERR;
 
@@ -527,8 +550,26 @@ int lr_offline_cache_book(lr_net *net, int book_id, const char *title,
         }
     }
     off_copy(man.format, sizeof(man.format), toc.format);
-    man.chapters_total = toc.count;
+    /* Start from where this device is currently reading; earlier chapters do
+     * not need to be cached. Without local progress keep the old chapter-0
+     * behaviour. Always derive the range freshly so resuming after reading
+     * ahead naturally skips the no-longer-needed earlier chapters. */
+    if (lr_cache_progress_get(book_id, &prog) == 0) {
+        range_start = prog.chapter_index;
+        if (range_start < 0) {
+            range_start = 0;
+        }
+        if (range_start >= toc.count) {
+            range_start = toc.count - 1;
+        }
+    }
+    range_total = toc.count - range_start;
+    man.start_chapter = range_start;
+    man.chapters_total = range_total;
     man.chapters_done = 0;
+    man.images_done = 0;
+    man.images_failed = 0;
+    man.err[0] = '\0';
     off_manifest_save(book_id, &man);
     off_progress_sync(&pr, &man);
     pr.item.err[0] = '\0';
@@ -540,10 +581,11 @@ int lr_offline_cache_book(lr_net *net, int book_id, const char *title,
         lr_api_toc_free(&toc);
         return LR_OFFLINE_CANCELLED;
     }
-    lr_log("offline: caching book %d \"%s\" (%d chapters)", book_id,
-           man.title, toc.count);
+    lr_log("offline: caching book %d \"%s\" chapters %d..%d (%d chapters)",
+           book_id, man.title, range_start + 1, toc.count, range_total);
 
-    for (i = 0; i < toc.count; i++) {
+    for (i = range_start; i < toc.count; i++) {
+        int done = i - range_start + 1;
         size_t pos;
 
         if (stopped && stopped()) {
@@ -581,7 +623,7 @@ int lr_offline_cache_book(lr_net *net, int book_id, const char *title,
                 goto save_partial;
             }
             snprintf(pr.stage, sizeof(pr.stage), "正在获取第 %d / %d 章",
-                     i + 1, toc.count);
+                     done, range_total);
             if (off_emit(cb, ctx, &pr)) {
                 if (err && cap) {
                     snprintf(err, cap, "已取消");
@@ -594,8 +636,8 @@ int lr_offline_cache_book(lr_net *net, int book_id, const char *title,
             }
             if (lr_api_chapter(net, book_id, i, href, start, end, &html,
                                &hlen, err, cap) != 0) {
-                lr_log("offline: chapter %d/%d failed: %s", i + 1, toc.count,
-                       (err && cap) ? err : "?");
+                lr_log("offline: chapter %d/%d (index %d) failed: %s", done,
+                       range_total, i, (err && cap) ? err : "?");
                 rc = LR_OFFLINE_ERR;
                 goto save_partial;
             }
@@ -713,13 +755,13 @@ int lr_offline_cache_book(lr_net *net, int book_id, const char *title,
             free(plain);
             plain = NULL;
         }
-        man.chapters_done = i + 1;
+        man.chapters_done = done;
         man.images_done = pr.images_done;
         man.images_failed = pr.images_failed;
         off_manifest_save(book_id, &man);
         off_progress_sync(&pr, &man);
-        snprintf(pr.stage, sizeof(pr.stage), "已完成第 %d / %d 章", i + 1,
-                 toc.count);
+        snprintf(pr.stage, sizeof(pr.stage), "已完成第 %d / %d 章", done,
+                 range_total);
         if (off_emit(cb, ctx, &pr)) {
             if (err && cap) {
                 snprintf(err, cap, "已取消");
@@ -772,7 +814,7 @@ int lr_offline_cache_book(lr_net *net, int book_id, const char *title,
         }
     }
 
-    man.chapters_done = toc.count;
+    man.chapters_done = range_total;
     man.images_done = pr.images_done;
     man.images_failed = pr.images_failed;
     if (pr.images_failed > 0) {
@@ -783,16 +825,18 @@ int lr_offline_cache_book(lr_net *net, int book_id, const char *title,
         if (err && cap) {
             snprintf(err, cap, "%d 张图片下载失败", pr.images_failed);
         }
-        lr_log("offline: book %d partial (%d chapters, %d images, %d failed)",
-               book_id, toc.count, pr.images_done, pr.images_failed);
+        lr_log("offline: book %d partial from chapter %d (%d chapters, "
+               "%d images, %d failed)",
+               book_id, range_start + 1, range_total, pr.images_done,
+               pr.images_failed);
         lr_api_toc_free(&toc);
         return LR_OFFLINE_PARTIAL;
     }
     man.state = LR_OFF_CACHE_COMPLETE;
     man.err[0] = '\0';
     off_manifest_save(book_id, &man);
-    lr_log("offline: book %d complete (%d chapters, %d images)", book_id,
-           toc.count, pr.images_done);
+    lr_log("offline: book %d complete from chapter %d (%d chapters, %d images)",
+           book_id, range_start + 1, range_total, pr.images_done);
     lr_api_toc_free(&toc);
     return LR_OFFLINE_OK;
 
@@ -813,9 +857,11 @@ save_partial:
         off_copy(man.err, sizeof(man.err), err);
     }
     off_manifest_save(book_id, &man);
-    lr_log("offline: book %d stopped (%s), %d/%d chapters, %d images",
+    lr_log("offline: book %d stopped (%s) from chapter %d, %d/%d chapters, "
+           "%d images",
            book_id, (err && cap && err[0]) ? err : "partial",
-           pr.chapters_done, toc.count, pr.images_done);
+           range_start + 1, pr.chapters_done, man.chapters_total,
+           pr.images_done);
     lr_api_toc_free(&toc);
     return rc;
 }

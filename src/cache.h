@@ -58,8 +58,8 @@ int lr_cache_blob_put(int book_id, const char *name, const void *data,
 /* ---- per-book offline cache helpers (v0.11.0) --------------------------- */
 
 /* Image cache key for a chapter image src attribute. The reader and the
- * full-book offline downloader both use these, so an image fetched by the
- * downloader is found by the reader (and vice versa). */
+ * offline downloader both use these, so an image fetched by the downloader is
+ * found by the reader (and vice versa). */
 unsigned long lr_image_src_hash(const char *src);
 void lr_image_cache_name(const char *src, char *out, size_t cap);
 

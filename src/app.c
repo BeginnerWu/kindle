@@ -2856,14 +2856,15 @@ static void lib_row_book_actions(app *a, int idx, int *page)
     }
     labels[n] = b->in_bookshelf ? "移出书架" : "加入书架";
     acts[n++] = b->in_bookshelf ? 4 : 3;
-    if (st.state == LR_OFF_CACHE_COMPLETE ||
-        st.state == LR_OFF_CACHE_PDF_DONE) {
+    if (st.state == LR_OFF_CACHE_COMPLETE) {
+        labels[n] = st.start_chapter > 0 ? "已缓存当前章起" : "已缓存全本";
+    } else if (st.state == LR_OFF_CACHE_PDF_DONE) {
         labels[n] = "已缓存全本";
     } else if (st.state == LR_OFF_CACHE_PARTIAL ||
                st.state == LR_OFF_CACHE_PDF_PARTIAL) {
         labels[n] = "继续缓存";
     } else {
-        labels[n] = "缓存全本";
+        labels[n] = "缓存当前章起";
     }
     acts[n++] = 6;
     if (st.has_cache) {
@@ -2959,7 +2960,11 @@ static void lib_row_book_actions(app *a, int idx, int *page)
 
         if (st.state == LR_OFF_CACHE_COMPLETE ||
             st.state == LR_OFF_CACHE_PDF_DONE) {
-            app_flash(a, "已缓存全本", "可在书架打开");
+            app_flash(a, st.state == LR_OFF_CACHE_COMPLETE &&
+                             st.start_chapter > 0
+                             ? "已缓存当前章起"
+                             : "已缓存全本",
+                      "可在书架打开");
             return;
         }
         brc = app_cache_book_run(a, b->id, b->title, b->author, b->cover,
@@ -3605,7 +3610,7 @@ static int is_pdf_format(const char *fmt)
             fmt[3] == '\r' || fmt[3] == '\n');
 }
 
-/* ---- merged offline cache: text full-book progress + dispatcher -------- */
+/* ---- merged offline cache: text range progress + dispatcher ----------- */
 
 typedef struct {
     app *a;
@@ -3644,7 +3649,9 @@ static void off_paint_progress(app *a, const lr_offline_progress *p, int full)
     lr_canvas_set_ink(c, th->paper);
     lr_canvas_clear(c, th->paper);
     lr_canvas_set_ink(c, th->ink);
-    lr_draw_fit_center(c, f, w / 2, h * 18 / 100, w - 120, "正在缓存全本");
+    lr_draw_fit_center(c, f, w / 2, h * 18 / 100, w - 120,
+                       p->item.start_chapter > 0 ? "正在缓存当前章起"
+                                                 : "正在缓存全本");
     lr_canvas_set_ink(c, th->muted);
     lr_draw_fit_center(c, f, w / 2, h * 18 / 100 + 72, w - 120,
                        p->item.title[0] ? p->item.title : "书籍");
@@ -3901,7 +3908,12 @@ static void off_status_line(const lr_offline_item *it, char *line, size_t cap)
 
     if (it->state == LR_OFF_CACHE_COMPLETE) {
         dl_fmt_size((long)it->bytes, s1, sizeof(s1));
-        snprintf(line, cap, "已缓存全本 · %s", s1);
+        if (it->start_chapter > 0) {
+            snprintf(line, cap, "已缓存第 %d 章起 · %s", it->start_chapter + 1,
+                     s1);
+        } else {
+            snprintf(line, cap, "已缓存全本 · %s", s1);
+        }
         return;
     }
     if (it->state == LR_OFF_CACHE_PDF_DONE) {
@@ -3938,8 +3950,18 @@ static void off_status_line(const lr_offline_item *it, char *line, size_t cap)
         if (it->format == LR_OFF_FMT_PDF) {
             snprintf(line, cap, "%s", "PDF 未下载 · 点按下载");
         } else if (it->chapters_total > 0) {
-            snprintf(line, cap, "部分缓存 %d/%d 章 · %s", it->chapters_done,
-                     it->chapters_total, s1);
+            if (it->chapters_done >= it->chapters_total &&
+                it->images_failed == 0) {
+                if (it->start_chapter > 0) {
+                    snprintf(line, cap, "已缓存第 %d 章起 · 点按继续缓存前面",
+                             it->start_chapter + 1);
+                } else {
+                    snprintf(line, cap, "%s", "已缓存全本 · 点按完成");
+                }
+            } else {
+                snprintf(line, cap, "部分缓存 %d/%d 章 · %s",
+                         it->chapters_done, it->chapters_total, s1);
+            }
         } else {
             snprintf(line, cap, "部分缓存 · %s", s1);
         }
@@ -4008,7 +4030,7 @@ static void off_paint_manager(app *a, const lr_offline_item *items, int n,
                            "暂无可缓存的书籍");
         lr_canvas_set_ink(c, lr_theme_subink(th));
         lr_draw_fit_center(c, f, w / 2, h / 2 + 40, w - 160,
-                           "联网刷新书架后，点条目缓存全本");
+                           "联网刷新书架后，点条目缓存当前章起");
     }
     for (i = 0; i < rows_per; i++) {
         int idx = page * rows_per + i;
@@ -4178,7 +4200,10 @@ static int app_offline_screen(app *a)
                         if (it->state == LR_OFF_CACHE_COMPLETE ||
                             it->state == LR_OFF_CACHE_PDF_DONE) {
                             snprintf(notice, sizeof(notice), "%s",
-                                     "已缓存全本，可在书架打开");
+                                     it->state == LR_OFF_CACHE_COMPLETE &&
+                                             it->start_chapter > 0
+                                         ? "已缓存当前章起，可在书架打开"
+                                         : "已缓存全本，可在书架打开");
                         } else {
                             char title[LR_BOOK_TITLE];
                             char author[LR_BOOK_AUTHOR];
