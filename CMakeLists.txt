@@ -146,6 +146,19 @@ if(LR_BUILD_TESTS)
     )
     add_test(NAME buf COMMAND lr_buf_test)
 
+    # Local-only repaints stay partial except for the periodic GC16 clear.
+    add_executable(lr_refresh_test tests/refresh_test.c src/util.c)
+    target_include_directories(lr_refresh_test PRIVATE src)
+    target_compile_options(lr_refresh_test PRIVATE
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+        -Werror=implicit-function-declaration
+        -Werror=incompatible-pointer-types
+        -Werror=int-conversion
+    )
+    add_test(NAME refresh COMMAND lr_refresh_test)
+
     # The font test runs against the font that actually ships, so a face whose
     # outlines the rasteriser cannot read fails here instead of on the device.
     add_executable(lr_font_test tests/font_test.c src/font.c src/text.c src/util.c)

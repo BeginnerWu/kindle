@@ -1,4 +1,4 @@
-lightreader 0.11.6 - offline cache (current-chapter-onward cache + PDF downloads), wake sync, PDF reader, sleep/wake, quick settings (KUAL)
+lightreader 0.11.7 - local partial refresh tuning, offline cache (current-chapter-onward cache + PDF downloads), wake sync, PDF reader, sleep/wake, quick settings (KUAL)
 ===========================================================================================================================================================
 
 Target: Kindle Paperwhite 3 (KPW3, 7th gen), armel, firmware 5.16.2.1.1
@@ -25,6 +25,24 @@ added the progress header and the typography redesign; 0.7.0 completed P2
 0.5.0 added the reading menu, themes, typography and bookmarks; 0.4.1 fixed
 progress units/throttle; 0.3.0 connected the network path; 0.2.0 was the local
 text kernel.
+
+New in 0.11.7:
+- Local-only interface updates now use a GL16 partial update (UPDATE_MODE_PARTIAL)
+  instead of a full GC16 flash, with a periodic GC16 full clear every
+  full_refresh_every partial updates (config.ini [reader] full_refresh_every,
+  default 8; 0 disables the periodic clear). Shared cadence helper
+  lr_refresh_local_full() in src/util.c, covered by tests/refresh_test.c.
+  Covered screens: quick settings same-panel updates (brightness drag, Wi-Fi
+  list refresh, notices), choice menu page swipes, shelf management selection
+  toggles / page swipes, shelf folder list page swipes, library page swipes,
+  offline cache manager confirm/delete/page/notice updates, and reader notices,
+  bookmark/note add/delete/style updates, text selection taps and
+  bookmarks/notes list page swipes.
+- Full GC16 refreshes are kept for initial screen entry, opening or closing
+  overlays and quick settings, panel state/height changes, list reloads or
+  mode changes, chapter changes and wake-sync jumps, typography/theme/font
+  changes, PDF page renders and progress screens, keyboard return, sleep/wake,
+  app shutdown and every periodic clear.
 
 New in 0.11.6:
 - Text offline caching now starts at the local reading chapter: chapters before

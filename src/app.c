@@ -650,6 +650,11 @@ static void app_flash(app *a, const char *l1, const char *l2)
     lr_screen_wait_touch(&a->scr, 1800);
 }
 
+static int app_refresh_every(const app *a)
+{
+    return a && a->cfg ? a->cfg->full_refresh_every : 8;
+}
+
 static int prompt_text(app *a, const char *title, const char *initial,
                        char *out, size_t cap)
 {
@@ -702,6 +707,8 @@ static int choice_menu(app *a, const char *title,
     int per;
     int pages;
     int page = 0;
+    int updates = 0;
+    int first = 1;
 
     if (n <= 0) {
         return -1;
@@ -745,7 +752,14 @@ static int choice_menu(app *a, const char *title,
                 app_draw_button(a, &r, label, 0);
             }
         }
-        lr_screen_present(&a->scr, 1);
+        {
+            int full = first ? 1
+                             : lr_refresh_local_full(&updates,
+                                                     app_refresh_every(a));
+
+            first = 0;
+            lr_screen_present(&a->scr, full);
+        }
 
         for (;;) {
             lr_touch_ev ev;
@@ -1229,7 +1243,7 @@ static int shelf_screen(app *a)
     shelf_geom g;
     int pages;
     int page;
-    int turns = 0;
+    int updates = 0;
     int total;
     int per;
 
@@ -1369,6 +1383,7 @@ static int shelf_screen(app *a)
                     page = pages - 1;
                 }
                 shelf_show(a, page, g.rows, 1);
+                updates = 0;
                 break;
             }
             {
@@ -1398,13 +1413,17 @@ static int shelf_screen(app *a)
         case LR_GESTURE_SWIPE_LEFT:
             if (page + 1 < pages) {
                 page++;
-                shelf_show(a, page, g.rows, (++turns % 8) == 0);
+                shelf_show(a, page, g.rows,
+                           lr_refresh_local_full(&updates,
+                                                 app_refresh_every(a)));
             }
             break;
         case LR_GESTURE_SWIPE_RIGHT:
             if (page > 0) {
                 page--;
-                shelf_show(a, page, g.rows, (++turns % 8) == 0);
+                shelf_show(a, page, g.rows,
+                           lr_refresh_local_full(&updates,
+                                                 app_refresh_every(a)));
             }
             break;
         default:
@@ -1699,7 +1718,7 @@ static int shelf_folders_refresh(app *a)
 static void shelf_sel_resize(app *a);
 
 static void manage_tap(app *a, const lr_touch_ev *ev, int page, int rows,
-                       int top, int ftop, int *out_page)
+                       int top, int ftop, int *out_page, int *out_local)
 {
     int right = a->scr.fb.w - a->cfg->margin_h;
     int row_h = a->scr.line_h * 2 + a->scr.line_h / 4;
@@ -1712,6 +1731,7 @@ static void manage_tap(app *a, const lr_touch_ev *ev, int page, int rows,
     const char *tlabels[4];
     int i;
 
+    *out_local = 1;
     hlabels[0] = all_label;
     hlabels[1] = "完成";
     app_buttons_right(a->scr.font, right, a->cfg->margin_v, a->scr.line_h,
@@ -1750,6 +1770,7 @@ static void manage_tap(app *a, const lr_touch_ev *ev, int page, int rows,
             int n = shelf_collect_selected(a, ids, (int)(sizeof(ids) /
                                                          sizeof(ids[0])));
 
+            *out_local = 0;
             if (n == 0) {
                 app_flash(a, "请先选择书籍", "点书勾选");
                 return;
@@ -1804,6 +1825,7 @@ static void manage_tap(app *a, const lr_touch_ev *ev, int page, int rows,
             return;
         }
         if (act == 2) {
+            *out_local = 0;
             shelf_folders_screen(a);
             if (!g_quit) {
                 a->shelf_dirty = 1;
@@ -1811,9 +1833,11 @@ static void manage_tap(app *a, const lr_touch_ev *ev, int page, int rows,
             return;
         }
         if (act == 3) {
+            *out_local = 0;
             a->cover_wall = !a->cover_wall;
             return;
         }
+        *out_local = 0;
         lr_quickpanel_open();
         return;
     }
@@ -1858,7 +1882,9 @@ static void shelf_sel_resize(app *a)
 static int manage_screen(app *a)
 {
     int page = a->manage_page;
-    int turns = 0;
+    int updates = 0;
+    int first = 1;
+    int local = 0;
 
     if (a->offline) {
         app_flash(a, "离线，无法管理书架", "联网后再试");
@@ -1903,7 +1929,18 @@ static int manage_screen(app *a)
             page = 0;
         }
         paint_manage(a, page, rows, ftop);
-        lr_screen_present(&a->scr, 1);
+        if (first) {
+            lr_screen_present(&a->scr, 1);
+            first = 0;
+        } else if (local) {
+            lr_screen_present(&a->scr,
+                              lr_refresh_local_full(&updates,
+                                                    app_refresh_every(a)));
+        } else {
+            updates = 0;
+            lr_screen_present(&a->scr, 1);
+        }
+        local = 0;
 
         for (;;) {
             if (g_quit) {
@@ -1920,7 +1957,8 @@ static int manage_screen(app *a)
             if (ev.kind == LR_GESTURE_TAP) {
                 int want = page;
 
-                manage_tap(a, &ev, page, rows, top, ftop, &want);
+                local = 0;
+                manage_tap(a, &ev, page, rows, top, ftop, &want, &local);
                 if (want < 0) {
                     goto done;
                 }
@@ -1928,19 +1966,18 @@ static int manage_screen(app *a)
             }
             if (ev.kind == LR_GESTURE_SWIPE_LEFT && page + 1 < pages) {
                 page++;
-                turns++;
+                local = 1;
                 break;
             }
             if (ev.kind == LR_GESTURE_SWIPE_RIGHT && page > 0) {
                 page--;
-                turns++;
+                local = 1;
                 break;
             }
         }
     }
 done:
     a->manage_page = 0;
-    (void)turns;
     return 0;
 }
 
@@ -1954,6 +1991,9 @@ static int shelf_folders_screen(app *a)
     int rows;
     int ftop;
     int changed = 0;
+    int updates = 0;
+    int first = 1;
+    int local = 0;
 
     if (a->offline) {
         app_flash(a, "离线，无法管理文件夹", NULL);
@@ -2049,7 +2089,18 @@ static int shelf_folders_screen(app *a)
                 lr_canvas_hline(c, mh, rtop + row_h - 1, width, 1, th->muted);
             }
         }
-        lr_screen_present(&a->scr, 1);
+        if (first) {
+            lr_screen_present(&a->scr, 1);
+            first = 0;
+        } else if (local) {
+            lr_screen_present(&a->scr,
+                              lr_refresh_local_full(&updates,
+                                                    app_refresh_every(a)));
+        } else {
+            updates = 0;
+            lr_screen_present(&a->scr, 1);
+        }
+        local = 0;
 
         got = lr_touch_wait(&a->scr.touch, 500, &ev);
         if (got < 0) {
@@ -2060,12 +2111,14 @@ static int shelf_folders_screen(app *a)
             continue;
         }
         if (ev.kind == LR_GESTURE_SWIPE_LEFT) {
+            local = 1;
             if (page + 1 < pages) {
                 page++;
             }
             continue;
         }
         if (ev.kind == LR_GESTURE_SWIPE_RIGHT) {
+            local = 1;
             if (page > 0) {
                 page--;
             }
@@ -2074,6 +2127,7 @@ static int shelf_folders_screen(app *a)
         if (ev.kind != LR_GESTURE_TAP) {
             continue;
         }
+        local = 1;
         if (ev.y < top) {
             if (app_rect_has(&hbtns[1], ev.x, ev.y)) {
                 break;
@@ -2082,6 +2136,7 @@ static int shelf_folders_screen(app *a)
                 char name[LR_FOLDER_NAME];
                 int r;
 
+                local = 0;
                 if (prompt_text(a, "新建书架文件夹", "", name, sizeof(name)) !=
                         1 ||
                     g_quit) {
@@ -2117,6 +2172,7 @@ static int shelf_folders_screen(app *a)
                     app_flash(a, "已新建文件夹", NULL);
                 }
             } else {
+                local = 0;
                 lr_quickpanel_open();
             }
             continue;
@@ -2131,6 +2187,7 @@ static int shelf_folders_screen(app *a)
             if (row < 0 || row >= rows || idx < 0 || idx >= a->nfolders) {
                 continue;
             }
+            local = 0;
             {
                 const char *opts[3] = {"重命名", "删除", "取消"};
                 int pick = choice_menu(a, a->folders[idx].name, opts, 3);
@@ -3021,7 +3078,8 @@ static void lib_row_book_actions(app *a, int idx, int *page)
 static int library_screen(app *a)
 {
     int page;
-    int turns = 0;
+    int updates = 0;
+    int next_partial = 0;
     int dirty = 1;
     int top = 0;
     int rows = 1;
@@ -3070,8 +3128,15 @@ static int library_screen(app *a)
                 page = 0;
             }
             paint_library(a, page, rows, top, ftop, row_h);
-            lr_screen_present(&a->scr, 1);
+            if (next_partial) {
+                next_partial = lr_refresh_local_full(&updates,
+                                                     app_refresh_every(a));
+            } else {
+                updates = 0;
+            }
+            lr_screen_present(&a->scr, next_partial);
             dirty = 0;
+            next_partial = 0;
         }
 
         got = lr_touch_wait(&a->scr.touch, 500, &ev);
@@ -3084,11 +3149,12 @@ static int library_screen(app *a)
         }
         if (ev.kind == LR_GESTURE_SWIPE_LEFT) {
             dirty = 1;
+            next_partial = 1;
             if (page + 1 < pages) {
                 page++;
-                turns++;
             } else if (a->lib_mode == 1 && a->pub_lib[0] &&
                        a->nlib_books < a->lib_total) {
+                next_partial = 0;
                 if (lib_load(a, 0) != 0) {
                     app_flash(a, "加载更多失败", a->err);
                 }
@@ -3097,9 +3163,9 @@ static int library_screen(app *a)
         }
         if (ev.kind == LR_GESTURE_SWIPE_RIGHT) {
             dirty = 1;
+            next_partial = 1;
             if (page > 0) {
                 page--;
-                turns++;
             }
             continue;
         }
@@ -3107,6 +3173,7 @@ static int library_screen(app *a)
             continue;
         }
         dirty = 1;
+        next_partial = 1;
 
         if (ev.y < ftop) {
             int mh = a->cfg->margin_h;
@@ -3137,6 +3204,7 @@ static int library_screen(app *a)
                     return 0;
                 }
                 if (hit == 100 && a->lib_mode != 0) {
+                    next_partial = 0;
                     a->lib_mode = 0;
                     page = 0;
                     lib_clear_books(a);
@@ -3145,6 +3213,7 @@ static int library_screen(app *a)
                         app_flash(a, "书库读取失败", a->err);
                     }
                 } else if (hit == 101) {
+                    next_partial = 0;
                     a->lib_mode = 1;
                     a->pub_lib[0] = '\0';
                     a->pub_path[0] = '\0';
@@ -3156,12 +3225,14 @@ static int library_screen(app *a)
                         app_flash(a, "书库读取失败", a->err);
                     }
                 } else if (hit == 102) {
+                    next_partial = 0;
                     a->lib_sort = (a->lib_sort + 1) % 5;
                     page = 0;
                     if (lib_load(a, 1) != 0) {
                         app_flash(a, "书库读取失败", a->err);
                     }
                 } else if (hit < 0) {
+                    next_partial = 0;
                     lr_quickpanel_open();
                 }
                 continue;
@@ -3176,6 +3247,7 @@ static int library_screen(app *a)
                 }
                 if (act == 1) {
                     char buf[160];
+                    next_partial = 0;
 
                     if (prompt_text(a, "搜索书库", a->lib_search, buf,
                                     sizeof(buf)) != 1 ||
@@ -3194,6 +3266,7 @@ static int library_screen(app *a)
                     }
                 } else if (act == 2) {
                     char name[LR_FOLDER_NAME];
+                    next_partial = 0;
                     int r;
 
                     if (prompt_text(a, "新建文件夹", "", name,
@@ -3228,12 +3301,18 @@ static int library_screen(app *a)
                         app_flash(a, "已新建文件夹", NULL);
                     }
                 } else if (act == 3) {
+                    if ((a->lib_mode == 0 && a->repo_folder != 0) ||
+                        (a->lib_mode != 0 && a->pub_lib[0] != '\0')) {
+                        next_partial = 0;
+                    }
                     lib_up(a, &page);
                 } else if (act == 4) {
+                    next_partial = 0;
                     if (lib_load(a, 1) != 0) {
                         app_flash(a, "书库读取失败", a->err);
                     }
                 } else {
+                    next_partial = 0;
                     lr_quickpanel_open();
                 }
                 continue;
@@ -3251,15 +3330,18 @@ static int library_screen(app *a)
                 app_rect opt = lib_opt_rect(a, rtop, row_h);
 
                 if (app_rect_has(&opt, ev.x, ev.y)) {
+                    next_partial = 0;
                     if (k < nf) {
                         lib_row_folder_actions(a, k, &page);
                     } else {
                         lib_row_book_actions(a, k - nf, &page);
                     }
                 } else if (k < nf) {
+                    next_partial = 0;
                     lib_enter_folder(a, k, &page);
                 } else {
                     lr_book *b = &a->lib_books[k - nf];
+                    next_partial = 0;
 
                     lr_log("app: library open book %d \"%s\"", b->id,
                            b->title);
@@ -3270,7 +3352,6 @@ static int library_screen(app *a)
             }
         }
     }
-    (void)turns;
     return 0;
 }
 
@@ -3339,7 +3420,7 @@ static int toc_screen(app *a, lr_book_session *bs, int current)
     int rows;
     int pages;
     int page;
-    int turns = 0;
+    int updates = 0;
 
     list_geometry(a, row_h, &top, &rows, NULL);
     pages = (bs->toc->count + rows - 1) / rows;
@@ -3391,14 +3472,18 @@ static int toc_screen(app *a, lr_book_session *bs, int current)
             if (page + 1 < pages) {
                 page++;
                 paint_toc(a, bs, current, page, rows);
-                lr_screen_present(&a->scr, (++turns % 8) == 0);
+                lr_screen_present(&a->scr,
+                                  lr_refresh_local_full(&updates,
+                                                        app_refresh_every(a)));
             }
             break;
         case LR_GESTURE_SWIPE_RIGHT:
             if (page > 0) {
                 page--;
                 paint_toc(a, bs, current, page, rows);
-                lr_screen_present(&a->scr, (++turns % 8) == 0);
+                lr_screen_present(&a->scr,
+                                  lr_refresh_local_full(&updates,
+                                                        app_refresh_every(a)));
             }
             break;
         default:
@@ -3978,7 +4063,7 @@ static void off_status_line(const lr_offline_item *it, char *line, size_t cap)
 
 static void off_paint_manager(app *a, const lr_offline_item *items, int n,
                               int page, int rows_per, int confirm_id,
-                              const char *notice)
+                              const char *notice, int full)
 {
     lr_screen *scr = &a->scr;
     const lr_theme *th = lr_theme_get(a->cfg->theme);
@@ -4073,7 +4158,7 @@ static void off_paint_manager(app *a, const lr_offline_item *items, int n,
         lr_draw_fit_center(c, sf, w / 2, h - 44, w - 80,
                            "点条目缓存/继续 · 点两次删除 · 左右滑翻页 · 长按返回");
     }
-    lr_screen_present(scr, 1);
+    lr_screen_present(scr, full);
 }
 
 static int app_offline_screen(app *a)
@@ -4081,6 +4166,9 @@ static int app_offline_screen(app *a)
     int page = 0;
     int confirm_id = -1;
     char notice[240] = "";
+    int updates = 0;
+    int first = 1;
+    int local = 0;
 
     for (;;) {
         lr_offline_item *items = NULL;
@@ -4102,7 +4190,23 @@ static int app_offline_screen(app *a)
         if (page < 0) {
             page = 0;
         }
-        off_paint_manager(a, items, n, page, rows_per, confirm_id, notice);
+        if (first) {
+            off_paint_manager(a, items, n, page, rows_per, confirm_id, notice,
+                              1);
+            first = 0;
+        } else {
+            int full = 0;
+
+            if (local) {
+                full = lr_refresh_local_full(&updates, app_refresh_every(a));
+            } else {
+                updates = 0;
+                full = 1;
+            }
+            off_paint_manager(a, items, n, page, rows_per, confirm_id, notice,
+                              full);
+        }
+        local = 0;
 
         /* Wait inside this loop until something actually changes. A 500 ms
          * timeout must not repaint the manager page: full-screen e-ink
@@ -4125,6 +4229,7 @@ static int app_offline_screen(app *a)
                 continue;
             }
             if (ev.kind == LR_GESTURE_SWIPE_LEFT) {
+                local = 1;
                 if (page < maxpage) {
                     page++;
                     changed = 1;
@@ -4135,6 +4240,7 @@ static int app_offline_screen(app *a)
                     changed = 1;
                 }
             } else if (ev.kind == LR_GESTURE_SWIPE_RIGHT) {
+                local = 1;
                 if (page > 0) {
                     page--;
                     changed = 1;
@@ -4171,6 +4277,7 @@ static int app_offline_screen(app *a)
                     if (ev.x >= bx && ev.x < bx + 200 && ev.y >= by &&
                         ev.y < by + 60) {
                         if (it->has_cache) {
+                            local = 1;
                             if (confirm_id == it->book_id) {
                                 lr_cache_book_remove_content(it->book_id);
                                 confirm_id = -1;
@@ -4188,6 +4295,7 @@ static int app_offline_screen(app *a)
                                ev.y < ry + OFF_ROW_H - 16) {
                         start = 1;
                     } else if (confirm_id != -1) {
+                        local = 1;
                         confirm_id = -1;
                         changed = 1;
                     }
@@ -4195,6 +4303,7 @@ static int app_offline_screen(app *a)
                         int id = it->book_id;
                         int fmt = it->format;
 
+                        local = 1;
                         confirm_id = -1;
                         notice[0] = '\0';
                         if (it->state == LR_OFF_CACHE_COMPLETE ||
@@ -4217,6 +4326,7 @@ static int app_offline_screen(app *a)
                             snprintf(cover, sizeof(cover), "%s", it->cover);
                             free(items);
                             items = NULL;
+                            local = 0;
                             msg[0] = '\0';
                             brc = app_cache_book_run(a, id, title, author,
                                                      cover, fmt, msg,
@@ -4234,6 +4344,7 @@ static int app_offline_screen(app *a)
                         changed = 1;
                     }
                 } else if (confirm_id != -1) {
+                    local = 1;
                     confirm_id = -1;
                     changed = 1;
                 }
@@ -4241,6 +4352,7 @@ static int app_offline_screen(app *a)
             if (changed) {
                 break;
             }
+            local = 0;
         }
         free(items);
     }

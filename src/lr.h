@@ -17,7 +17,7 @@
 #include <string.h>
 
 #define LR_APP_NAME "lightreader"
-#define LR_APP_VERSION "0.11.6"
+#define LR_APP_VERSION "0.11.7"
 /* Exit status understood by lightreader.sh: relaunch the binary in place. */
 #define LR_RESTART_CODE 42
 
@@ -26,6 +26,13 @@
 void *lr_xmalloc(size_t n);
 void *lr_xrealloc(void *p, size_t n);
 char *lr_xstrdup(const char *s);
+
+/* ---- e-ink local refresh cadence -------------------------------------- */
+
+/* Advances a local-only repaint counter and returns 1 when this repaint
+ * should be promoted to a full GC16 clear instead of a GL16 partial update.
+ * every <= 0 disables periodic clears; the counter resets when it fires. */
+int lr_refresh_local_full(int *count, int every);
 
 /* Logging is compiled out in the release build: no log files or debug output. */
 #define lr_log(...) ((void)0)

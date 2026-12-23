@@ -164,6 +164,10 @@ typedef struct {
     lr_font_entry fonts[READER_MAX_FONTS];
     int nfonts;
     int font_sel;
+    /* Local-only repaint cadence (notices, overlay list actions, selection
+     * taps). A full repaint resets it so the periodic GC16 clear never
+     * interrupts an already clean screen. */
+    int local_paints;
 } rstate;
 
 static void repaint_view(rstate *st, int full);
@@ -1194,6 +1198,9 @@ static void paint_page(rstate *st)
 
 static void present(rstate *st, int full)
 {
+    if (full) {
+        st->local_paints = 0;
+    }
     lr_screen_present(st->scr, full);
 }
 
@@ -1918,6 +1925,21 @@ static void repaint_view(rstate *st, int full)
     }
 }
 
+/* Repaint for a local-only change (notice, overlay list update, selection
+ * tap): GL16 partial update, promoted to a full GC16 clear once every
+ * full_refresh_every partials. Mode switches, chapter changes, opening or
+ * leaving an overlay and style/layout changes still call repaint_view(1). */
+static void repaint_local(rstate *st)
+{
+    int every = st->cfg ? st->cfg->full_refresh_every : 8;
+
+    if (lr_refresh_local_full(&st->local_paints, every)) {
+        repaint_view(st, 1);
+    } else {
+        repaint_view(st, 0);
+    }
+}
+
 /* Applies one typography/theme change, keeps the paragraph at the top of the
  * page under the cursor, writes config.ini and repaints. Returns 1 when
  * something changed. The menu theme item and the settings screen buttons all
@@ -2530,12 +2552,12 @@ static void add_current_bookmark(rstate *st)
 
     if (!st->book) {
         set_notice(st, "本地文件没有书签", 4000);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
     if (st->book->offline) {
         set_notice(st, "离线，无法添加书签", 4000);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
 
@@ -2579,7 +2601,7 @@ static void add_current_bookmark(rstate *st)
         lr_log("reader: bookmark add failed: %s", err);
         snprintf(msg, sizeof(msg), "添加书签失败：%s", err);
         set_notice(st, msg, 6000);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
 
@@ -2609,7 +2631,7 @@ static void add_current_bookmark(rstate *st)
         }
     }
     set_notice(st, "已添加书签", 3000);
-    repaint_view(st, 1);
+    repaint_local(st);
 }
 
 static void delete_bookmark_at(rstate *st, int idx)
@@ -2625,13 +2647,13 @@ static void delete_bookmark_at(rstate *st, int idx)
     }
     if (st->book->offline) {
         set_notice(st, "离线，无法删除书签", 4000);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
     id = st->bms[idx].id;
     if (id <= 0) {
         set_notice(st, "书签缺少编号，请刷新列表", 4000);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
     err[0] = '\0';
@@ -2649,7 +2671,7 @@ static void delete_bookmark_at(rstate *st, int idx)
         lr_log("reader: bookmark %d delete failed: %s", id, err);
         snprintf(msg, sizeof(msg), "删除书签失败：%s", err);
         set_notice(st, msg, 6000);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
     if (idx + 1 < st->nbms) {
@@ -2664,7 +2686,7 @@ static void delete_bookmark_at(rstate *st, int idx)
     cache_bookmarks(st);
     lr_log("reader: bookmark %d deleted", id);
     set_notice(st, "书签已删除", 3000);
-    repaint_view(st, 1);
+    repaint_local(st);
 }
 
 static void jump_to_bookmark(rstate *st, int idx)
@@ -2678,7 +2700,7 @@ static void jump_to_bookmark(rstate *st, int idx)
     if (bm->chapter_index < 0 || !st->book->toc ||
         bm->chapter_index >= st->book->toc->count) {
         set_notice(st, "书签章节无效", 4000);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
     lr_log("reader: bookmark %d -> chapter %d %.1f%%", bm->id,
@@ -3038,24 +3060,24 @@ static void create_note_from_selection(rstate *st, const char *style)
 
     if (!st->book) {
         set_notice(st, "本地文件不支持笔记", 4000);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
     if (!st->sel_active) {
         set_notice(st, "请先点选文字", 3000);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
     selection_bounds(st, &lo, &hi);
     nlen = selection_text(st, lo, hi, txt, sizeof(txt));
     if (nlen == 0) {
         set_notice(st, "请先点选文字", 3000);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
     if (st->book->offline) {
         set_notice(st, "离线，无法保存笔记", 4000);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
 
@@ -3101,7 +3123,7 @@ static void create_note_from_selection(rstate *st, const char *style)
         lr_log("reader: note add failed: %s", err);
         snprintf(msg, sizeof(msg), "笔记保存失败：%s", err);
         set_notice(st, msg, 6000);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
 
@@ -3146,13 +3168,13 @@ static void delete_note_at(rstate *st, int idx)
     }
     if (st->book->offline) {
         set_notice(st, "离线，无法删除笔记", 4000);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
     id = st->notes[idx].id;
     if (id <= 0) {
         set_notice(st, "笔记缺少编号，请刷新列表", 4000);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
     err[0] = '\0';
@@ -3170,7 +3192,7 @@ static void delete_note_at(rstate *st, int idx)
         lr_log("reader: note %d delete failed: %s", id, err);
         snprintf(msg, sizeof(msg), "删除笔记失败：%s", err);
         set_notice(st, msg, 6000);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
     if (idx + 1 < st->nnotes) {
@@ -3190,8 +3212,10 @@ static void delete_note_at(rstate *st, int idx)
         st->note_idx = -1;
         st->note_manage = 0;
         st->mode = RM_NOTES;
+        repaint_view(st, 1);
+    } else {
+        repaint_local(st);
     }
-    repaint_view(st, 1);
 }
 
 /* PUT /api/notes/{id} with one re-login retry. */
@@ -3307,13 +3331,13 @@ static void enter_select_mode(rstate *st)
     if (!st->book) {
         set_notice(st, "本地文件不支持笔记", 4000);
         st->mode = back;
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
     if (st->book->offline) {
         set_notice(st, "离线，无法添加笔记", 4000);
         st->mode = back;
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
     st->sel_anchor = 0;
@@ -3386,7 +3410,7 @@ static void select_tap(rstate *st, const lr_touch_ev *ev)
             st->sel_focus = cs;
         }
     }
-    repaint_view(st, 0);
+    repaint_local(st);
 }
 
 /* ---- notes list and editor --------------------------------------------- */
@@ -3573,7 +3597,7 @@ static void notes_tap(rstate *st, const lr_touch_ev *ev)
     if (rect_has(&manage, ev->x, ev->y)) {
         st->note_manage = !st->note_manage;
         clear_notice(st);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
     if (ev->y < top) {
@@ -3855,7 +3879,7 @@ static void note_editor_tap(rstate *st, const lr_touch_ev *ev)
     }
     if (st->book && st->book->offline) {
         set_notice(st, "离线，笔记只读", 4000);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
     if (!st->book) {
@@ -3870,7 +3894,7 @@ static void note_editor_tap(rstate *st, const lr_touch_ev *ev)
             lr_log("reader: note %d style failed: %s", nt->id, err);
             snprintf(msg, sizeof(msg), "修改样式失败：%s", err);
             set_notice(st, msg, 6000);
-            repaint_view(st, 1);
+            repaint_local(st);
             return;
         }
         snprintf(nt->style, sizeof(nt->style), "%s", ns);
@@ -3879,7 +3903,7 @@ static void note_editor_tap(rstate *st, const lr_touch_ev *ev)
         lr_log("reader: note %d style=%s", nt->id, nt->style);
         snprintf(msg, sizeof(msg), "样式已改为：%s", note_style_label(ns));
         set_notice(st, msg, 3000);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
     if (i == 1) { /* 编辑笔记 */
@@ -3943,7 +3967,7 @@ static void menu_tap(rstate *st, const lr_touch_ev *ev)
     case 0: /* 目录 */
         if (!st->book) {
             set_notice(st, "本地文件没有目录", 4000);
-            repaint_view(st, 1);
+            repaint_local(st);
         } else {
             lr_log("reader: menu -> toc");
             st->go_toc = 1;
@@ -4074,7 +4098,7 @@ static void bookmarks_tap(rstate *st, const lr_touch_ev *ev)
     if (rect_has(&manage, ev->x, ev->y)) {
         st->bm_manage = !st->bm_manage;
         clear_notice(st);
-        repaint_view(st, 1);
+        repaint_local(st);
         return;
     }
     if (ev->y < top) {
@@ -4444,7 +4468,7 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
             if (st.notice[0] && st.notice_until != 0 &&
                 now_ms() >= st.notice_until) {
                 clear_notice(&st);
-                repaint_view(&st, 0);
+                repaint_local(&st);
             }
             /* A throttled or failed push is retried once the server's window
              * has passed, even if the reader has not turned another page. */
@@ -4504,7 +4528,7 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
                 if (want != st.bm_page) {
                     st.bm_page = want;
                     clear_notice(&st);
-                    repaint_view(&st, 1);
+                    repaint_local(&st);
                 }
             }
             continue;
@@ -4537,7 +4561,7 @@ static int reader_main(lr_config *cfg, lr_screen *scr, lr_book_session *book,
                 if (want != st.note_page) {
                     st.note_page = want;
                     clear_notice(&st);
-                    repaint_view(&st, 1);
+                    repaint_local(&st);
                 }
             }
             continue;

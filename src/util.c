@@ -47,6 +47,19 @@ char *lr_xstrdup(const char *s)
     return p;
 }
 
+int lr_refresh_local_full(int *count, int every)
+{
+    if (!count || every <= 0) {
+        return 0;
+    }
+    (*count)++;
+    if (*count >= every) {
+        *count = 0;
+        return 1;
+    }
+    return 0;
+}
+
 /* ---- paths ------------------------------------------------------------ */
 
 static const char *g_data_dir = "/mnt/us/lightreader";

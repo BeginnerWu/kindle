@@ -104,6 +104,11 @@ typedef struct {
      * over it); 0: snapshot just taken, not dimmed yet; otherwise the
      * height of the panel currently covering the top of the canvas. */
     int painted_ph;
+    /* Panel state and local-update cadence of the last qp_paint(). A repaint
+     * within the same state and height only changes the panel area, so it can
+     * use a GL16 partial update with a periodic GC16 clear. */
+    int painted_state;
+    int local_paints;
     char notice[192];
 
     int wifi_on;
@@ -1503,10 +1508,13 @@ static void qp_paint(void)
     int w = scr->fb.w;
     int h = scr->fb.h;
     int ph = qp_panel_ph(g.state);
+    int same;
 
     if (!g.bg.buf || !g.bg.len || !scr) {
         return;
     }
+    same = g.painted_ph > 0 && g.painted_ph == ph &&
+           g.painted_state == g.state;
     if (g.painted_ph < 0 || (g.painted_ph > 0 && ph < g.painted_ph)) {
         if (qp_restore_stream(&g.bg, c->px, w, h, h) != 0) {
             return;
@@ -1539,6 +1547,20 @@ static void qp_paint(void)
         break;
     }
     g.painted_ph = ph;
+    g.painted_state = g.state;
+    if (same) {
+        int every = g.cfg ? g.cfg->full_refresh_every : 8;
+
+        if (!lr_refresh_local_full(&g.local_paints, every)) {
+            /* Same page and height: only the panel area changed. Keep the
+             * dimmed backdrop above it untouched and update the panel with
+             * GL16 partial, with the periodic GC16 clear from the cadence. */
+            lr_screen_present_rect(scr, 0, 0, w, ph, 0);
+            return;
+        }
+    } else {
+        g.local_paints = 0;
+    }
     lr_screen_present(scr, 1);
 }
 
