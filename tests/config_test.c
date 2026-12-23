@@ -163,8 +163,16 @@ int main(void)
             expect(cur->paper != cur->ink, "paper and ink differ");
             if (cur->dark) {
                 expect(cur->ink > cur->paper, "dark theme has light ink");
+                expect(cur->ink == 255, "dark body ink is pure white");
             } else {
                 expect(cur->ink < cur->paper, "light theme has dark ink");
+                expect(cur->ink == 0, "paper body ink is pure black");
+            }
+            {
+                unsigned char sub = lr_theme_subink(cur);
+                expect((sub > cur->ink && sub < cur->paper) ||
+                           (sub < cur->ink && sub > cur->paper),
+                       "subink sits one step between ink and paper");
             }
         }
     }

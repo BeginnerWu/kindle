@@ -644,7 +644,7 @@ static void paint_image(rstate *st, size_t start, size_t end)
                           st->body_h);
         return;
     }
-    lr_canvas_set_ink(c, th->muted);
+    lr_canvas_set_ink(c, lr_theme_subink(th));
     if (im && im->loaded == 0) {
         lr_draw_text_center(c, st->scr->font, st->scr->fb.w / 2,
                             st->body_top + st->body_h / 2, "正在加载图片");
@@ -1703,7 +1703,7 @@ static void paint_bookmarks(rstate *st)
     int asc = st->ascent;
     int desc = st->descent;
     unsigned char soft = lr_theme_shade(th, 25);
-    unsigned char shade_ink = lr_theme_shade(th, 68);
+    unsigned char subink = lr_theme_subink(th);
     irect add;
     irect manage;
     irect back;
@@ -1753,7 +1753,7 @@ static void paint_bookmarks(rstate *st)
 
         lr_draw_fit_center(c, f, st->scr->fb.w / 2, cy, width,
                            "还没有书签");
-        lr_canvas_set_ink(c, shade_ink);
+        lr_canvas_set_ink(c, subink);
         lr_draw_fit_center(c, f, st->scr->fb.w / 2, cy2, width,
                            "点右上角添加当前页");
         lr_canvas_set_ink(c, th->ink);
@@ -1802,7 +1802,7 @@ static void paint_bookmarks(rstate *st)
         preview = bm->text_preview[0] ? bm->text_preview
                                       : (bm->anchor_text[0] ? bm->anchor_text
                                                             : "");
-        lr_canvas_set_ink(c, shade_ink);
+        lr_canvas_set_ink(c, subink);
         if (preview[0]) {
             lr_draw_fit(c, f, mh, base2, width - reserve, preview);
         } else {
@@ -3457,7 +3457,7 @@ static void paint_notes(rstate *st)
     int asc = st->ascent;
     int desc = st->descent;
     unsigned char soft = lr_theme_shade(th, 25);
-    unsigned char shade_ink = lr_theme_shade(th, 68);
+    unsigned char subink = lr_theme_subink(th);
     irect pick;
     irect manage;
     irect back;
@@ -3507,7 +3507,7 @@ static void paint_notes(rstate *st)
 
         lr_draw_fit_center(c, f, st->scr->fb.w / 2, cy, width,
                            "还没有笔记或划线");
-        lr_canvas_set_ink(c, shade_ink);
+        lr_canvas_set_ink(c, subink);
         lr_draw_fit_center(c, f, st->scr->fb.w / 2, cy2, width,
                            "阅读时点中间 → 文本选择");
         lr_canvas_set_ink(c, th->ink);
@@ -3547,7 +3547,7 @@ static void paint_notes(rstate *st)
             snprintf(label, sizeof(label), "（%s）",
                      note_style_label(nt->style));
         }
-        lr_canvas_set_ink(c, shade_ink);
+        lr_canvas_set_ink(c, subink);
         lr_draw_fit(c, f, mh, base2, width - reserve, label);
         lr_canvas_set_ink(c, th->ink);
         if (st->note_manage) {
@@ -3770,7 +3770,7 @@ static void paint_note_editor(rstate *st)
     int asc = st->ascent;
     int desc = st->descent;
     int lh = st->line_h;
-    unsigned char soft_ink = lr_theme_shade(th, 60);
+    unsigned char subink = lr_theme_subink(th);
     irect btns[NOTE_EDIT_BTNS];
     const lr_note *nt = NULL;
     char stylebuf[64];
@@ -3798,7 +3798,7 @@ static void paint_note_editor(rstate *st)
     btntop = btns[0].y;
 
     base += lh;
-    lr_canvas_set_ink(c, soft_ink);
+    lr_canvas_set_ink(c, subink);
     lr_draw_text(c, f, mh, base, "原文");
     lr_canvas_set_ink(c, th->ink);
     base += lh;
@@ -3811,7 +3811,7 @@ static void paint_note_editor(rstate *st)
         used = 1;
     }
     base += used * lh;
-    lr_canvas_set_ink(c, soft_ink);
+    lr_canvas_set_ink(c, subink);
     lr_draw_text(c, f, mh, base, "笔记");
     lr_canvas_set_ink(c, th->ink);
     base += lh;
@@ -3826,7 +3826,7 @@ static void paint_note_editor(rstate *st)
         draw_wrapped(c, f, mh, base, width, lh, nt->note_content, max_lines,
                      th->ink);
     } else {
-        lr_canvas_set_ink(c, soft_ink);
+        lr_canvas_set_ink(c, subink);
         lr_draw_fit(c, f, mh, base, width, "（无笔记内容）");
         lr_canvas_set_ink(c, th->ink);
     }

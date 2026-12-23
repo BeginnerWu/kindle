@@ -3552,7 +3552,7 @@ static void dl_paint_progress(app *a, const lr_dl_item *it, int full)
     lr_canvas_clear(c, th->paper);
     lr_canvas_set_ink(c, th->ink);
     lr_draw_fit_center(c, f, w / 2, h * 18 / 100, w - 120, "正在下载 PDF");
-    lr_canvas_set_ink(c, th->muted);
+    lr_canvas_set_ink(c, lr_theme_subink(th));
     lr_draw_fit_center(c, f, w / 2, h * 18 / 100 + 72, w - 120, it->title);
     lr_canvas_set_ink(c, th->muted);
     lr_canvas_fill_rect(c, bx, by, bw, bh, th->muted);
@@ -3574,7 +3574,7 @@ static void dl_paint_progress(app *a, const lr_dl_item *it, int full)
     } else {
         snprintf(line, sizeof(line), "%s", "总大小 获取中");
     }
-    lr_canvas_set_ink(c, th->muted);
+    lr_canvas_set_ink(c, lr_theme_subink(th));
     lr_draw_fit_center(c, f, w / 2, by + bh + 56, w - 120, line);
     if (full) {
         lr_screen_present(scr, 1);
@@ -3737,7 +3737,7 @@ static void off_paint_progress(app *a, const lr_offline_progress *p, int full)
     lr_draw_fit_center(c, f, w / 2, h * 18 / 100, w - 120,
                        p->item.start_chapter > 0 ? "正在缓存当前章起"
                                                  : "正在缓存全本");
-    lr_canvas_set_ink(c, th->muted);
+    lr_canvas_set_ink(c, lr_theme_subink(th));
     lr_draw_fit_center(c, f, w / 2, h * 18 / 100 + 72, w - 120,
                        p->item.title[0] ? p->item.title : "书籍");
     lr_canvas_set_ink(c, th->muted);
@@ -3753,7 +3753,7 @@ static void off_paint_progress(app *a, const lr_offline_progress *p, int full)
     snprintf(line, sizeof(line), "第 %d / %d 章 · 图片 %d · 失败 %d",
              p->chapters_done, p->chapters_total, p->images_done,
              p->images_failed);
-    lr_canvas_set_ink(c, th->muted);
+    lr_canvas_set_ink(c, lr_theme_subink(th));
     lr_draw_fit_center(c, f, w / 2, by + bh + 56, w - 120, line);
     if (p->stage[0]) {
         lr_draw_fit_center(c, f, w / 2, by + bh + 126, w - 120, p->stage);

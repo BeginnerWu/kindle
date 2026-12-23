@@ -43,12 +43,12 @@
 #define C_PANEL 232
 #define C_CARD 252
 #define C_EDGE 112
-#define C_TXT 20
-#define C_MUTED 84
+#define C_TXT 0
+#define C_MUTED 17
 #define C_ACTIVE 252
-#define C_ACTIVE_EDGE 20
-#define C_ACTIVE_FG 20
-#define C_ACTIVE_MUTED 84
+#define C_ACTIVE_EDGE 0
+#define C_ACTIVE_FG 0
+#define C_ACTIVE_MUTED 17
 #define C_TRACK_OFF 176
 #define C_KNOB 252
 #define C_SEP 164

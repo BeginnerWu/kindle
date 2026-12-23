@@ -17,7 +17,7 @@
 #include <string.h>
 
 #define LR_APP_NAME "lightreader"
-#define LR_APP_VERSION "0.11.7"
+#define LR_APP_VERSION "0.11.8"
 /* Exit status understood by lightreader.sh: relaunch the binary in place. */
 #define LR_RESTART_CODE 42
 

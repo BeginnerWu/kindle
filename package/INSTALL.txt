@@ -1,4 +1,4 @@
-lightreader 0.11.7 - local partial refresh tuning, offline cache (current-chapter-onward cache + PDF downloads), wake sync, PDF reader, sleep/wake, quick settings (KUAL)
+lightreader 0.11.8 - pure-ink text contrast, local partial refresh tuning, offline cache (current-chapter-onward cache + PDF downloads), wake sync, PDF reader, sleep/wake, quick settings (KUAL)
 ===========================================================================================================================================================
 
 Target: Kindle Paperwhite 3 (KPW3, 7th gen), armel, firmware 5.16.2.1.1
@@ -25,6 +25,23 @@ added the progress header and the typography redesign; 0.7.0 completed P2
 0.5.0 added the reading menu, themes, typography and bookmarks; 0.4.1 fixed
 progress units/throttle; 0.3.0 connected the network path; 0.2.0 was the local
 text kernel.
+
+New in 0.11.8:
+- Body text now uses pure ink: pure black (0) on the light and sepia themes
+  and pure white (255) on the dark theme. Anti-aliased glyph edges blend
+  against the same ink, so body text no longer looks washed out or foggy.
+- Secondary/subtitle text now uses lr_theme_subink(), one e-ink step lighter
+  than body ink (about 17 on paper themes, 238 on dark) instead of the old
+  mid-gray 70% blend (about 96/115). Applied to shelf/library/offline list
+  subtitles, PDF header page info, download and offline-cache progress
+  subtitles, login subtitle/labels/placeholders, reader image placeholders,
+  bookmark/note previews and note-editor hints, and quick settings/IME
+  secondary labels. Rules and borders still use theme muted.
+- Quick settings and on-screen keyboard palettes now use pure black body
+  text (0, was 20) and 17 for secondary text (was 96 in the IME and 84 in
+  quick settings).
+- tests/config_test.c checks pure body ink and a subink strictly between ink
+  and paper.
 
 New in 0.11.7:
 - Local-only interface updates now use a GL16 partial update (UPDATE_MODE_PARTIAL)

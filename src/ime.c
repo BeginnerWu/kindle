@@ -35,8 +35,8 @@
 #define IME_CELL_BG 208
 #define IME_CARD 252
 #define IME_EDGE 112
-#define IME_TXT 20
-#define IME_MUTED 96
+#define IME_TXT 0
+#define IME_MUTED 17
 
 enum {
     IMEL_PINYIN = 0,

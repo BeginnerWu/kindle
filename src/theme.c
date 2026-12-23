@@ -11,9 +11,9 @@
  * Removed App ids still load, mapped to the nearest surviving palette.
  */
 static const lr_theme THEMES[] = {
-    {"light",   "简白",   249,  31, 170, 255, 0},
-    {"sepia",   "羊皮纸", 234,  64, 150, 222, 0},
-    {"dark",    "夜间",    18, 190, 100,  32, 1},
+    {"light",   "简白",   249,   0, 170, 255, 0},
+    {"sepia",   "羊皮纸", 234,   0, 150, 222, 0},
+    {"dark",    "夜间",    18, 255, 100,  32, 1},
 };
 
 static int same_id(const char *a, const char *b)
@@ -106,9 +106,9 @@ const lr_theme *lr_theme_prev(const char *id)
 
 unsigned char lr_theme_subink(const lr_theme *t)
 {
-    /* 70% toward ink on paper themes; on the dark theme the same blend makes
-     * the subtitle brighter against the dark paper. */
-    return lr_theme_shade(t, 70);
+    /* One e-ink step lighter than body text: about #111111 on the paper
+     * themes (body #000) and #eeeeee on the night theme (body #fff). */
+    return lr_theme_shade(t, 93);
 }
 
 unsigned char lr_theme_shade(const lr_theme *t, int ink_pct)

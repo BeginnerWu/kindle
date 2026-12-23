@@ -17,7 +17,7 @@ typedef struct {
     const char *id;
     const char *label;
     unsigned char paper; /* page background */
-    unsigned char ink;   /* body text */
+    unsigned char ink;   /* body text (pure black on paper themes) */
     unsigned char muted; /* rules and borders */
     unsigned char panel; /* menu / toast background */
     int dark;
@@ -30,12 +30,12 @@ const lr_theme *lr_theme_prev(const char *id);
 int lr_theme_count(void);
 const lr_theme *lr_theme_at(int index);
 
-/* Blend paper -> ink by pct (0..100), for secondary text. */
+/* Blend paper -> ink by pct (0..100), used for tints, rules and subink. */
 unsigned char lr_theme_shade(const lr_theme *t, int ink_pct);
 
-/* Darker secondary text used for list subtitles (author, progress, folder).
- * Kept separate from muted rules/borders so text gets more contrast without
- * turning every divider black. */
+/* Secondary text (list subtitles, hints, placeholders): one e-ink step
+ * lighter than body ink, kept separate from muted rules/borders so subtitles
+ * stay crisp without competing with body copy. */
 unsigned char lr_theme_subink(const lr_theme *t);
 
 #endif /* LR_THEME_H */

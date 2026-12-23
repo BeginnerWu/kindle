@@ -90,7 +90,7 @@ static void draw_field(lr_canvas *c, lr_font *f, int x, int y, int w, int h,
         stars[n] = '\0';
         shown = stars;
     }
-    lr_canvas_set_ink(c, value[0] ? th->ink : th->muted);
+    lr_canvas_set_ink(c, value[0] ? th->ink : lr_theme_subink(th));
     lr_draw_fit(c, f, x + 22, base_mid(f, y + h / 2), w - 44,
                 value[0] ? shown : placeholder);
 }
@@ -112,17 +112,17 @@ static void login_paint(lr_screen *scr, lr_config *cfg, lr_font *ftitle,
 
     lr_canvas_set_ink(c, th->ink);
     lr_draw_fit_center(c, ftitle, w / 2, base_mid(ftitle, 140), g.w, heading);
-    lr_canvas_set_ink(c, th->muted);
+    lr_canvas_set_ink(c, lr_theme_subink(th));
     lr_draw_fit_center(c, fui, w / 2, base_mid(fui, 218), g.w,
                        allow_cancel ? "登录新账号以切换书架与阅读进度"
                                     : "登录账号，同步书架与阅读进度");
 
-    draw_label(c, fui, g.x + 8, 294, "服务器地址", th->muted);
+    draw_label(c, fui, g.x + 8, 294, "服务器地址", lr_theme_subink(th));
     draw_field(c, fui, g.x, g.server_y, g.w, g.h, server,
                "http://192.168.1.10:8080", 0, th);
-    draw_label(c, fui, g.x + 8, 478, "用户名", th->muted);
+    draw_label(c, fui, g.x + 8, 478, "用户名", lr_theme_subink(th));
     draw_field(c, fui, g.x, g.user_y, g.w, g.h, user, "请输入用户名", 0, th);
-    draw_label(c, fui, g.x + 8, 662, "密码", th->muted);
+    draw_label(c, fui, g.x + 8, 662, "密码", lr_theme_subink(th));
     draw_field(c, fui, g.x, g.pass_y, g.w, g.h, pass, "请输入密码", 1, th);
 
     if (msg && msg[0]) {
