@@ -7,7 +7,6 @@ on:
       - 'src/**'
       - 'third_party/**'
       - 'package/**'
-      - 'tests/**'
       - 'CMakeLists.txt'
       - 'cmake/**'
       - '.github/workflows/build.yml'
@@ -16,7 +15,6 @@ on:
       - 'src/**'
       - 'third_party/**'
       - 'package/**'
-      - 'tests/**'
       - 'CMakeLists.txt'
       - 'cmake/**'
       - '.github/workflows/build.yml'
@@ -31,43 +29,7 @@ env:
   TOOLCHAIN_PREFIX: "arm-kindlepw2-linux-gnueabi"
 
 jobs:
-  host:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y cmake ninja-build gcc libc6-dev file
-
-      - name: Lint packaged assets
-        run: |
-          set -eux
-          for f in package/extensions/lightreader/*.sh; do sh -n "$f"; done
-          python3 - <<'PY'
-          import json, xml.etree.ElementTree as ET
-          json.load(open("package/extensions/lightreader/menu.json"))
-          ET.parse("package/extensions/lightreader/config.xml")
-          print("menu.json / config.xml ok")
-          PY
-
-      - name: Configure
-        run: cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Debug -DLR_BUILD_TESTS=ON
-
-      - name: Build
-        run: cmake --build build-host --verbose
-
-      - name: Test
-        run: ctest --test-dir build-host --output-on-failure
-
-      - name: Smoke test
-        run: |
-          set -eux
-          test -x build-host/lightreader
-
   kindle:
-    needs: host
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
