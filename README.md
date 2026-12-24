@@ -32,7 +32,7 @@ Kindle Paperwhite 3（KPW3，第 7 代，armel，固件 5.16.2.1.1）无法安�
 
 ### 2. 安装与升级
 
-1. 从 Release 下载 `lightreader-kindlepw2-v1.0.0.tar.gz`。
+1. 从 Release 下载 `lightreader-kpw3-v1.0.0.tar.gz`。
 2. 用 USB 连接 Kindle，把压缩包解压到 Kindle 根目录，得到 `extensions/lightreader/`。
 3. 升级时直接覆盖 `extensions/lightreader/` 即可；`/mnt/us/lightreader/` 下的 `config.ini`、`cache/` 和 `tmp/` 请保留，不会因覆盖扩展目录而丢失。
 4. 安全弹出 USB 后，在 Kindle 上打开 KUAL → 轻阅读 → **打开书架 / 阅读器**。

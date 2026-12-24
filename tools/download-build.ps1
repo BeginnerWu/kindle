@@ -87,9 +87,9 @@ $sha8 = $run.head_sha.Substring(0, 8)
 Write-Host ("run #{0}  {1}  {2}  {3}" -f $run.run_number, $sha8, $run.created_at, $run.html_url)
 
 $artifacts = (Invoke-GitHub "https://api.github.com/repos/$Repo/actions/runs/$($run.id)/artifacts").artifacts
-$artifact = $artifacts | Where-Object { $_.name -eq "lightreader-kindlepw2" } | Select-Object -First 1
+$artifact = $artifacts | Where-Object { $_.name -eq "lightreader-kpw3" } | Select-Object -First 1
 if (-not $artifact) {
-    throw "Run #$($run.run_number) has no lightreader-kindlepw2 artifact."
+    throw "Run #$($run.run_number) has no lightreader-kpw3 artifact."
 }
 Write-Host ("artifact: {0} KB" -f [math]::Round($artifact.size_in_bytes / 1024))
 
@@ -102,9 +102,9 @@ Write-Host "downloading..."
 Invoke-GitHub "https://api.github.com/repos/$Repo/actions/artifacts/$($artifact.id)/zip" $zip
 
 Expand-Archive -Path $zip -DestinationPath $tmp -Force
-$tarball = Get-ChildItem $tmp -Filter "lightreader-kindlepw2-*.tar.gz" | Select-Object -First 1
+$tarball = Get-ChildItem $tmp -Filter "lightreader-kpw3-*.tar.gz" | Select-Object -First 1
 if (-not $tarball) {
-    throw "The artifact archive did not contain lightreader-kindlepw2-*.tar.gz"
+    throw "The artifact archive did not contain lightreader-kpw3-*.tar.gz"
 }
 
 # Keep the real config.ini across downloads: artifacts only carry the example,

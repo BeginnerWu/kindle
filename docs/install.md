@@ -52,15 +52,15 @@ powershell -ExecutionPolicy Bypass -File tools\download-build.ps1
 
 1. 打开仓库 → **Actions** → `build-kindle`。
 2. 等 `host`（本机编译自检）和 `kindle`（交叉编译）都变绿。
-3. 页面底部 **Artifacts** → 下载 `lightreader-kindlepw2.zip`。
-4. 解压得到 `lightreader-kindlepw2-<sha>.tar.gz`。
+3. 页面底部 **Artifacts** → 下载 `lightreader-kpw3.zip`。
+4. 解压得到 `lightreader-kpw3-<sha>.tar.gz`。
 
 ### 1.3 本地验证产物（可选）
 
 Windows 自带 `tar`，可以先看包内结构：
 
 ```powershell
-tar -tzf .\lightreader-kindlepw2-xxxxxxxx.tar.gz
+tar -tzf .\lightreader-kpw3-xxxxxxxx.tar.gz
 ```
 
 应当看到：

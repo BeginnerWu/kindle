@@ -123,13 +123,13 @@ jobs:
                     "$EXT/disable-autostart.sh" "$EXT/bin/lightreader"
           # Normalise line endings: the launcher must stay LF-only.
           find "$EXT" -name '*.sh' -exec sed -i 's/\r$//' {} +
-          tar -czf "lightreader-kindlepw2-${GITHUB_SHA::8}.tar.gz" -C dist .
-          tar -tzf "lightreader-kindlepw2-${GITHUB_SHA::8}.tar.gz"
+          tar -czf "lightreader-kpw3-${GITHUB_SHA::8}.tar.gz" -C dist .
+          tar -tzf "lightreader-kpw3-${GITHUB_SHA::8}.tar.gz"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: lightreader-kindlepw2
-          path: lightreader-kindlepw2-*.tar.gz
+          name: lightreader-kpw3
+          path: lightreader-kpw3-*.tar.gz
           if-no-files-found: error
           retention-days: 14
