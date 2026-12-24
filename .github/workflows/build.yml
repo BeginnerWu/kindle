@@ -3,7 +3,23 @@ name: build-kindle
 on:
   push:
     branches: [ main, master ]
+    paths:
+      - 'src/**'
+      - 'third_party/**'
+      - 'package/**'
+      - 'tests/**'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - '.github/workflows/build.yml'
   pull_request:
+    paths:
+      - 'src/**'
+      - 'third_party/**'
+      - 'package/**'
+      - 'tests/**'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
 
 permissions:
@@ -15,8 +31,6 @@ env:
   TOOLCHAIN_PREFIX: "arm-kindlepw2-linux-gnueabi"
 
 jobs:
-  # Fast feedback: the same sources must compile with the host compiler before
-  # we spend time on the cross build.
   host:
     runs-on: ubuntu-24.04
     steps:
@@ -51,334 +65,6 @@ jobs:
         run: |
           set -eux
           test -x build-host/lightreader
-
-  kernel:
-    needs: host
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install kernel build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y \
-            build-essential bison flex bc libssl-dev kmod u-boot-tools \
-            zstd file binutils ca-certificates
-
-      - name: Cache Kindle toolchain
-        uses: actions/cache@v6
-        with:
-          path: ${{ github.workspace }}/.toolchain
-          key: koxtoolchain-${{ env.KO_VERSION }}-${{ env.KO_ASSET }}
-
-      - name: Download Kindle toolchain
-        run: |
-          set -eux
-          mkdir -p .toolchain
-
-          find_gcc() {
-            find .toolchain -path "*/x-tools/*/bin/${TOOLCHAIN_PREFIX}-gcc" -print 2>/dev/null | head -n 1
-          }
-
-          GCC=$(find_gcc || true)
-          if [ -z "${GCC:-}" ]; then
-            curl -fL --retry 3 --retry-delay 2 -o toolchain.tar.zst \
-              "https://github.com/koreader/koxtoolchain/releases/download/${KO_VERSION}/${KO_ASSET}"
-            zstd -d -q toolchain.tar.zst -o toolchain.tar
-            tar -xf toolchain.tar -C .toolchain
-            rm -f toolchain.tar toolchain.tar.zst
-            GCC=$(find_gcc || true)
-          fi
-
-          if [ -z "${GCC:-}" ]; then
-            echo "toolchain layout unexpected:" >&2
-            find .toolchain -maxdepth 4 -type d >&2
-            exit 1
-          fi
-          echo "compiler: $GCC"
-          TOOLCHAIN_BIN=$(cd "$(dirname "$GCC")" && pwd)
-          echo "toolchain bin: $TOOLCHAIN_BIN"
-          echo "$TOOLCHAIN_BIN" >> "$GITHUB_PATH"
-
-      - name: Check toolchain
-        run: |
-          set -eux
-          command -v "${TOOLCHAIN_PREFIX}-gcc"
-          "${TOOLCHAIN_PREFIX}-gcc" --version | head -n 1
-
-      - name: Build IPv6 kernel and modules
-        run: bash tools/ipv6_kernel/build.sh build-ipv6-kernel/out
-
-      - name: Inspect kernel image
-        run: |
-          set -eux
-          cat build-ipv6-kernel/out/build-info.txt
-          file build-ipv6-kernel/out/uImage
-          mkimage -l build-ipv6-kernel/out/uImage
-          sha256sum build-ipv6-kernel/out/uImage
-          grep -E '^CONFIG_(IPV6|LOCALVERSION|FB_MXC_EINK)' \
-            build-ipv6-kernel/out/config-ipv6
-          find build-ipv6-kernel/out/modules -name '*.ko' | sort
-          echo "module count: $(find build-ipv6-kernel/out/modules -name '*.ko' | wc -l)"
-
-      - name: Upload IPv6 kernel artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: lightreader-ipv6-kernel
-          path: |
-            build-ipv6-kernel/out/uImage
-            build-ipv6-kernel/out/zImage
-            build-ipv6-kernel/out/config-ipv6
-            build-ipv6-kernel/out/build-info.txt
-            build-ipv6-kernel/out/modules
-          if-no-files-found: error
-
-      - name: Build temporary recovery kernel
-        run: bash tools/recovery_kernel/build.sh build-recovery-kernel/out
-
-      - name: Inspect recovery kernel
-        run: |
-          set -eux
-          cat build-recovery-kernel/out/build-info.txt
-          file build-recovery-kernel/out/uImage
-          mkimage -l build-recovery-kernel/out/uImage
-          grep -E '^CONFIG_(IPV6|LOCALVERSION|INITRAMFS_SOURCE)' \
-            build-recovery-kernel/out/config-recovery
-
-      - name: Upload recovery kernel artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: lightreader-recovery-kernel
-          path: |
-            build-recovery-kernel/out/uImage
-            build-recovery-kernel/out/build-info.txt
-            build-recovery-kernel/out/config-recovery
-          if-no-files-found: error
-
-      - name: Build GCC 14 stock control kernel
-        run: |
-          set -euxo pipefail
-          BUILD_KIND=stock IPV6_KERNEL_WORK=build-gcc14-stock \
-            bash tools/ipv6_kernel/build.sh build-gcc14-stock/out 2>&1 \
-            | tee build-gcc14-stock.log
-
-      - name: Report GCC 14 stock failure tail
-        if: failure()
-        run: |
-          LOG=build-gcc14-stock.log
-          [ -f "$LOG" ] || exit 0
-          echo "::error::GCC 14 stock build failed; error lines follow"
-          grep -nE 'error:|Error [0-9]|undefined reference|No rule|No such file|ERROR:' "$LOG" \
-            | tail -n 10 | sed 's/^/::error::/' || tail -n 15 "$LOG" | sed 's/^/::error::/'
-
-      - name: Inspect GCC 14 stock control kernel
-        run: |
-          set -x
-          OUT=build-gcc14-stock/out
-          cat "$OUT/build-info.txt"
-          ls -la "$OUT/uImage" "$OUT/zImage" "$OUT/config-stock"
-          file "$OUT/uImage" || true
-          mkimage -l "$OUT/uImage" || true
-          grep -E '^(# )?CONFIG_(IPV6|LOCALVERSION|FB_MXC_EINK_REAGL)' "$OUT/config-stock" || true
-
-      - name: Upload GCC 14 stock control kernel artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: lightreader-gcc14-stock-kernel
-          path: |
-            build-gcc14-stock/out/uImage
-            build-gcc14-stock/out/zImage
-            build-gcc14-stock/out/config-stock
-            build-gcc14-stock/out/build-info.txt
-          if-no-files-found: error
-
-  # Control builds with GCC 4.9 (the vendor kernel's compiler generation) to
-  # separate compiler codegen issues from CONFIG_IPV6 issues.  Ubuntu 16.04
-  # provides gcc-4.9-arm-linux-gnueabi 4.9.3, close to the stock 4.9.1.
-  kernel-gcc49:
-    needs: host
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        build_kind: [ stock, ipv6 ]
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install image inspection tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y file u-boot-tools
-
-      - name: Build ${{ matrix.build_kind }} kernel with GCC 4.9
-        env:
-          BUILD_KIND: ${{ matrix.build_kind }}
-        run: |
-          set -euxo pipefail
-          docker pull ubuntu:16.04
-          docker run --rm \
-            -v "$PWD":/work -w /work \
-            -e BUILD_KIND \
-            -e JOBS=4 \
-            ubuntu:16.04 bash /work/.github/scripts/build-gcc49.sh 2>&1 \
-            | tee "build-gcc49-${BUILD_KIND}.log"
-
-      - name: Report GCC 4.9 failure tail
-        if: failure()
-        run: |
-          LOG="build-gcc49-${{ matrix.build_kind }}.log"
-          [ -f "$LOG" ] || exit 0
-          echo "::error::GCC 4.9 ${{ matrix.build_kind }} build failed; log tail follows"
-          tail -n 15 "$LOG" | sed 's/^/::error::/' || true
-
-      - name: Inspect ${{ matrix.build_kind }} GCC 4.9 kernel
-        run: |
-          set -eux
-          OUT="build-gcc49-${{ matrix.build_kind }}/out"
-          cat "$OUT/build-info.txt"
-          while IFS= read -r line; do
-            echo "::notice::[gcc49-${{ matrix.build_kind }}] $line"
-          done < <(head -n 12 "$OUT/build-info.txt")
-          file "$OUT/uImage"
-          mkimage -l "$OUT/uImage"
-          sha256sum "$OUT/uImage"
-          grep -E '^(CONFIG_IPV6=y|# CONFIG_IPV6 is not set|CONFIG_LOCALVERSION=|CONFIG_FB_MXC_EINK_REAGL=)' \
-            "$OUT/config-${{ matrix.build_kind }}"
-          find "$OUT/modules" -name '*.ko' | sort
-
-      - name: Upload ${{ matrix.build_kind }} GCC 4.9 kernel artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: lightreader-gcc49-${{ matrix.build_kind }}-kernel
-          path: |
-            build-gcc49-${{ matrix.build_kind }}/out/uImage
-            build-gcc49-${{ matrix.build_kind }}/out/zImage
-            build-gcc49-${{ matrix.build_kind }}/out/config-${{ matrix.build_kind }}
-            build-gcc49-${{ matrix.build_kind }}/out/build-info.txt
-            build-gcc49-${{ matrix.build_kind }}/out/modules
-          if-no-files-found: error
-
-  # Build the GCC 4.9 rootfs images without any host-generated depmod files:
-  #   ipv6-jailbreak:   official rootfs + LanguageBreak + GCC 4.9 IPv6 modules
-  #   ipv6-plain:       official rootfs + GCC 4.9 IPv6 modules, no jailbreak
-  #   stock-jailbreak:  official rootfs + LanguageBreak + GCC 4.9 stock modules
-  # modules.dep/modules.alias/etc. are intentionally left absent so the
-  # device's own first-boot depmod -ae generates them; host depmod output
-  # caused the boot hang isolated by the A2/A3 control builds.
-  # p3 (/var/local) and p4 (/mnt/us) are not in rootfs.img; jailbreak mode
-  # also emits a small p4 overlay as a fallback backup of /mnt/us/mkk.
-  rootfs-gcc49-controls:
-    needs: kernel-gcc49
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: ipv6-jailbreak
-            build_config: ipv6
-            variant: jailbreak
-            kernel_artifact: lightreader-gcc49-ipv6-kernel
-          - name: ipv6-plain
-            build_config: ipv6
-            variant: plain
-            kernel_artifact: lightreader-gcc49-ipv6-kernel
-          - name: stock-jailbreak
-            build_config: stock
-            variant: jailbreak
-            kernel_artifact: lightreader-gcc49-stock-kernel
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install rootfs build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y \
-            ca-certificates curl e2fsprogs \
-            libarchive13t64 libgmp10 libhogweed6t64 libnettle8t64
-
-      - name: Download GCC 4.9 ${{ matrix.build_config }} kernel artifact
-        uses: actions/download-artifact@v7
-        with:
-          name: ${{ matrix.kernel_artifact }}
-          path: artifacts/kernel
-
-      - name: Download official PW3 firmware
-        run: |
-          set -euxo pipefail
-          mkdir -p work work/lb
-          curl -fL --retry 3 --retry-delay 2 -o work/pw3-5.16.2.1.1.bin \
-            "https://s3.amazonaws.com/firmwaredownloads/update_kindle_all_new_paperwhite_5.16.2.1.1.bin"
-          echo "675bfde17bcd5bc55c97f99e680c60fd  work/pw3-5.16.2.1.1.bin" | md5sum -c -
-          curl -fL --retry 3 --retry-delay 2 -o work/kindletool.tar.gz \
-            "https://github.com/NiLuJe/KindleTool/releases/download/v1.6.6/kindletool_linux-x64.tar.gz"
-          tar -xzf work/kindletool.tar.gz -C work
-          chmod +x work/kindletool
-          work/kindletool extract work/pw3-5.16.2.1.1.bin work/fw
-          if [ -f work/fw/rootfs.img ]; then
-            cp work/fw/rootfs.img work/rootfs.img
-          elif [ -f work/fw/rootfs.img.gz ]; then
-            gzip -dc work/fw/rootfs.img.gz > work/rootfs.img
-          else
-            echo "rootfs image not found in firmware extraction" >&2
-            find work/fw -maxdepth 2 -type f >&2
-            exit 1
-          fi
-          echo "e0b55c15746ae451ebae28d55e741339  work/rootfs.img" | md5sum -c -
-          find artifacts/kernel/modules -name '*.ko' | wc -l
-          ls -l artifacts/kernel/uImage
-
-      - name: Download LanguageBreak
-        if: matrix.variant == 'jailbreak'
-        run: |
-          set -euxo pipefail
-          curl -fL --retry 3 --retry-delay 2 -o work/LanguageBreak-16.11.23.tar.gz \
-            "https://github.com/notmarek/LanguageBreak/releases/download/1.0.2.1/LanguageBreak-16.11.23.tar.gz"
-          echo "b995cd6c687d007a166f0459dbb39d75de32a24e85be09fe3d911a0eb3736b5f  work/LanguageBreak-16.11.23.tar.gz" | sha256sum -c -
-          tar -xzf work/LanguageBreak-16.11.23.tar.gz -C work/lb
-          work/kindletool extract work/lb/Update_hotfix_languagebreak-zh-Hans-CN.bin work/hotfix
-
-      - name: Build ${{ matrix.name }} rootfs
-        run: |
-          set -euxo pipefail
-          if [ "${{ matrix.variant }}" = "jailbreak" ]; then
-            BUILD_CONFIG=${{ matrix.build_config }} KERNEL_UIMAGE=artifacts/kernel/uImage \
-              bash tools/jailbreak_rootfs/build.sh \
-                jailbreak \
-                work \
-                work/rootfs.img \
-                artifacts/kernel/modules \
-                work/lb \
-                work/hotfix
-          else
-            BUILD_CONFIG=${{ matrix.build_config }} KERNEL_UIMAGE=artifacts/kernel/uImage \
-              bash tools/jailbreak_rootfs/build.sh \
-                "${{ matrix.variant }}" \
-                work \
-                work/rootfs.img \
-                artifacts/kernel/modules
-          fi
-
-      - name: Inspect ${{ matrix.name }} rootfs artifact
-        run: |
-          set -eux
-          cat work/build-info.txt
-          IMG="work/rootfs-gcc49-${{ matrix.build_config }}-${{ matrix.variant }}.img"
-          ls -lh "$IMG"
-          sha256sum "$IMG"
-          if [ "${{ matrix.variant }}" = "jailbreak" ]; then
-            ls -lh "work/p4-${{ matrix.build_config }}-jailbreak-overlay.zip"
-          fi
-
-      - name: Upload ${{ matrix.name }} rootfs artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: lightreader-gcc49-${{ matrix.name }}-rootfs
-          path: |
-            work/rootfs-gcc49-${{ matrix.build_config }}-${{ matrix.variant }}.img
-            work/p4-*-overlay.zip
-            work/build-info.txt
-          retention-days: 7
-          if-no-files-found: error
 
   kindle:
     needs: host
@@ -484,3 +170,4 @@ jobs:
           name: lightreader-kindlepw2
           path: lightreader-kindlepw2-*.tar.gz
           if-no-files-found: error
+          retention-days: 14
