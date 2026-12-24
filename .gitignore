@@ -1,8 +1,15 @@
-# build output
+# build output and intermediate objects
 build/
 build-host/
 build-*/
 dist/
+*.o
+*.a
+*.so
+*.elf
+*.map
+*.gcda
+*.gcno
 
 # CI toolchain cache
 .toolchain/
@@ -12,6 +19,11 @@ dist/
 
 # real book samples captured by tools/fetch-sample.ps1
 docs/samples/
+
+# Python caches
+tools/**/__pycache__/
+__pycache__/
+*.pyc
 
 # editor / OS noise
 *.user
