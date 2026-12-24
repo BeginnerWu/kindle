@@ -39,7 +39,7 @@ Kindle Paperwhite 3（KPW3，第 7 代，armel，固件 5.16.2.1.1）无法安�
 
 ### 3. 首次配置
 
-- 首次运行若 `[server]` 账号未填，会进入登录页；用屏内键盘填写服务器地址（例如 `http://192.168.32.10:58082` 或 `https://domain:1006`）、用户名和密码，登录成功后会自动写入 `/mnt/us/lightreader/config.ini`，下次启动自动登录。
+- 首次运行若 `[server]` 账号未填，会进入登录页；用屏内键盘填写服务器地址（例如 `http://ip:端口` 或 `https://domain:端口`）、用户名和密码，登录成功后会自动写入 `/mnt/us/lightreader/config.ini`，下次启动自动登录。
 - 也可以提前用 USB 把 `extensions/lightreader/config.ini.example` 复制为 `/mnt/us/lightreader/config.ini` 并编辑 `[server]` 的 `url`、`username`、`password`。
 - 服务器地址支持 `http://` 与 `https://`；HTTPS 默认校验证书，私有 CA 可设置 `tls_ca`，确认为受信任内网自签服务器时可设置 `insecure_tls = 1`。
 - 程序数据位于 `/mnt/us/lightreader/`：`config.ini` 保存账号与阅读设置，`cache/` 保存离线内容，`tmp/` 保存临时文件。
