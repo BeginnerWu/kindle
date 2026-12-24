@@ -141,7 +141,7 @@ notepad "E:\lightreader\config.ini"
 `[server]` 的 `url` / `username` / `password`：v0.8.3 起 `url` 有值而 `username`/`password` 为空时
 （`config.ini.example` 默认就是这种状态），首次启动会直接显示登录页，用屏内键盘填好三项并登录成功后
 自动把三键写回 `config.ini`，之后启动自动登录、不再询问。仍可提前用 USB 填好这三个键（或只填 `url`，
-到设备上再输入账号密码）。`url` 用局域网 IP（`http://192.168.32.10:58082`），不要写 `lr.local`——
+到设备上再输入账号密码）。`url` 用局域网 IP（`http://192.168.1.10:58082`），不要写 `lr.local`——
 Kindle 的 DNS 可能解析不了；支持 `http://` 和 `https://`（默认用内置 Mozilla CA 校验证书，私有 CA 可配置 `tls_ca`，明确信任的内网自签服务可配置 `insecure_tls = 1` 跳过校验）。若把 `url` 也留空，
 则按本地模式打开 `sample.txt`（`lightreader --local` 同效）。
 
@@ -258,7 +258,7 @@ reader: progress chapter=12 page=7 (4.2% of book)
 ### 3.3 P1.1：联网阅读
 
 先在 `/mnt/us/lightreader/config.ini` 填好 `[server]`（`url` 形如
-`http://192.168.32.10:58082`，只支持 `http://`），然后：
+`http://192.168.1.10:58082`，只支持 `http://`），然后：
 
 1. KUAL →「接口自检（显示日志）」。屏幕上应依次出现 `api: login pass=... user=...`、
    `net: 200 ... POST /api/auth/login`、`api: login ok`、`api: shelf has N book(s)`、
@@ -564,7 +564,7 @@ KUAL 的轻阅读菜单里有「启用开机直达」「关闭开机直达」两
 说明请求本身没问题，是回来的那份东西不像登录响应。日志里有三行可以直接区分：
 
 ```
-net: connected to 192.168.32.10:58082
+net: connected to 192.168.1.10:58082
 net: 200 523B POST /api/auth/login
 api: login 200 523B, starts with: ...
 ```

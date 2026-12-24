@@ -13,7 +13,7 @@
 ; and checks the host name. For a private CA or self-signed certificate,
 ; set tls_ca to a PEM file on the Kindle (or use insecure_tls = 1 to
 ; explicitly skip verification on a trusted LAN server).
-url = http://192.168.32.10:58082
+url = http://192.168.1.10:58082
 username =
 password =
 ; optional extra PEM CA / self-signed certificate path

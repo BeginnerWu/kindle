@@ -323,9 +323,9 @@ static void test_url_parse(void)
 {
     lr_url u;
 
-    expect(lr_url_parse("192.168.32.10:58082", &u) == 0, "bare host:port");
+    expect(lr_url_parse("192.168.1.10:58082", &u) == 0, "bare host:port");
     expect(u.tls == 0 && u.port == 58082, "bare host:port fields");
-    expect(strcmp(u.host, "192.168.32.10") == 0, "bare host");
+    expect(strcmp(u.host, "192.168.1.10") == 0, "bare host");
     expect(strcmp(u.path, "/") == 0, "bare path");
 
     expect(lr_url_parse("http://h:8000/api/", &u) == 0, "http url");

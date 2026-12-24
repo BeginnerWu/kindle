@@ -561,7 +561,7 @@ config.ini; later starts log in automatically with no login page. You can
 still edit /mnt/us/lightreader/config.ini over USB.
 
     [server]
-    url = http://192.168.32.10:58082
+    url = http://192.168.1.10:58082
     username = your-account
     password = your-password
 
